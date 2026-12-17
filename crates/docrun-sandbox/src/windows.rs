@@ -1,7 +1,6 @@
 use std::env;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::os::windows::io::AsRawHandle;
 use std::process::Stdio;
 use std::sync::Arc;
 
