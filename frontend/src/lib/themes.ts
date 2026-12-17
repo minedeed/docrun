@@ -341,6 +341,94 @@ export function isEinkEdition(): boolean {
 }
 
 /**
+ * True whenever ALL animations, transitions, and smooth scrolling must be completely disabled
+ * (either inside the standalone DocRun Ink APK OR whenever the `eink` theme is active).
+ */
+export function isNoMotionMode(): boolean {
+  if (isEinkEdition()) return true;
+  if (typeof document !== "undefined") {
+    const ds = document.documentElement.dataset;
+    if (ds.eink === "true" || ds.theme === "eink") return true;
+  }
+  return false;
+}
+
+let einkRuntimeInstalled = false;
+
+/**
+ * Mark `<html data-eink="true">` before first paint in DocRun Ink APK and intercept
+ * any JS `{ behavior: "smooth" }` scroll calls globally so E-Ink devices never smear frames.
+ */
+export function installEinkNoMotionRuntime(): void {
+  if (einkRuntimeInstalled || typeof window === "undefined") return;
+  einkRuntimeInstalled = true;
+
+  if (isEinkEdition() && typeof document !== "undefined") {
+    document.documentElement.dataset.eink = "true";
+  }
+
+  const normalizeOpts = <T,>(arg: T): T => {
+    if (
+      isNoMotionMode() &&
+      arg &&
+      typeof arg === "object" &&
+      "behavior" in (arg as Record<string, unknown>) &&
+      (arg as Record<string, unknown>).behavior === "smooth"
+    ) {
+      return { ...(arg as Record<string, unknown>), behavior: "auto" } as T;
+    }
+    return arg;
+  };
+
+  if (typeof Element !== "undefined") {
+    const origIntoView = Element.prototype.scrollIntoView;
+    if (typeof origIntoView === "function") {
+      Element.prototype.scrollIntoView = function (
+        this: Element,
+        arg?: boolean | ScrollIntoViewOptions
+      ) {
+        return origIntoView.call(this, normalizeOpts(arg));
+      };
+    }
+
+    const origElScrollTo = Element.prototype.scrollTo as (
+      ...a: unknown[]
+    ) => void;
+    if (typeof origElScrollTo === "function") {
+      Element.prototype.scrollTo = function (
+        this: Element,
+        ...args: unknown[]
+      ) {
+        if (args.length === 1 && typeof args[0] === "object") {
+          return origElScrollTo.call(this, normalizeOpts(args[0]));
+        }
+        return origElScrollTo.apply(this, args);
+      } as typeof Element.prototype.scrollTo;
+    }
+
+    const origElScroll = Element.prototype.scroll as (...a: unknown[]) => void;
+    if (typeof origElScroll === "function") {
+      Element.prototype.scroll = function (this: Element, ...args: unknown[]) {
+        if (args.length === 1 && typeof args[0] === "object") {
+          return origElScroll.call(this, normalizeOpts(args[0]));
+        }
+        return origElScroll.apply(this, args);
+      } as typeof Element.prototype.scroll;
+    }
+  }
+
+  const origWinScrollTo = window.scrollTo as (...a: unknown[]) => void;
+  if (typeof origWinScrollTo === "function") {
+    window.scrollTo = function (...args: unknown[]) {
+      if (args.length === 1 && typeof args[0] === "object") {
+        return origWinScrollTo.call(window, normalizeOpts(args[0]));
+      }
+      return origWinScrollTo.apply(window, args);
+    } as typeof window.scrollTo;
+  }
+}
+
+/**
  * Sync Android native status/navigation bar color + icon contrast and PWA `<meta name="theme-color">`
  * so system bars blend seamlessly with the active DocRun theme.
  */

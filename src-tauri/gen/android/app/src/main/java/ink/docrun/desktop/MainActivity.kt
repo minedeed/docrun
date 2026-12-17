@@ -29,6 +29,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -101,6 +102,10 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+
+    if (BuildConfig.EINK_EDITION) {
+      window.setWindowAnimations(0)
+    }
 
     onBackPressedDispatcher.addCallback(this, overlayBackCallback)
 
@@ -324,12 +329,23 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun finish() {
+    super.finish()
+    if (BuildConfig.EINK_EDITION) {
+      @Suppress("DEPRECATION")
+      overridePendingTransition(0, 0)
+    }
+  }
+
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     mainWebView = webView
     webView.addJavascriptInterface(AndroidBridge(), "DocRunAndroid")
     if (BuildConfig.EINK_EDITION) {
       webView.overScrollMode = View.OVER_SCROLL_NEVER
+      webView.isVerticalFadingEdgeEnabled = false
+      webView.isHorizontalFadingEdgeEnabled = false
+      webView.isScrollbarFadingEnabled = false
     }
   }
 
@@ -472,6 +488,12 @@ class MainActivity : TauriActivity() {
         0,
         1f
       )
+      if (BuildConfig.EINK_EDITION) {
+        overScrollMode = View.OVER_SCROLL_NEVER
+        isVerticalFadingEdgeEnabled = false
+        isHorizontalFadingEdgeEnabled = false
+        isScrollbarFadingEnabled = false
+      }
       settings.javaScriptEnabled = true
       settings.domStorageEnabled = true
       @Suppress("DEPRECATION")
@@ -726,6 +748,34 @@ class MainActivity : TauriActivity() {
       val payload = pendingIncomingIntent ?: return ""
       pendingIncomingIntent = null
       return payload.toString()
+    }
+
+    @JavascriptInterface
+    fun installApk(filePath: String): Boolean {
+      return try {
+        val file = File(filePath)
+        if (!file.exists()) return false
+        val uri = FileProvider.getUriForFile(
+          this@MainActivity,
+          "${BuildConfig.APPLICATION_ID}.fileprovider",
+          file
+        )
+        runOnUiThread {
+          try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+              setDataAndType(uri, "application/vnd.android.package-archive")
+              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+          } catch (_: Throwable) {
+            // Ignore if installer cannot launch
+          }
+        }
+        true
+      } catch (_: Throwable) {
+        false
+      }
     }
 
     @JavascriptInterface

@@ -34,7 +34,12 @@ import {
   type EbookChapterPayload,
   type EbookProgressState,
 } from "../lib/ipc";
-import { isEinkEdition, THEME_BY_ID, type AppTheme } from "../lib/themes";
+import {
+  isEinkEdition,
+  isNoMotionMode,
+  THEME_BY_ID,
+  type AppTheme,
+} from "../lib/themes";
 import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
@@ -165,6 +170,7 @@ function buildShadowBookStyles(params: {
   } = params;
   const pal = THEME_BOOK_COLORS[theme] ?? THEME_BOOK_COLORS.light;
   const isDark = THEME_BY_ID[theme]?.group === "dark";
+  const noMotion = theme === "eink" || isEinkEdition();
   const origCss = chapter.styles.map(scopeBookCssForShadow).join("\n");
 
   const padX = viewportWidth < 480 ? 20 : 32;
@@ -191,8 +197,8 @@ function buildShadowBookStyles(params: {
   column-width: ${colW}px !important;
   column-gap: ${padX * 2}px !important;
   column-fill: auto !important;
-  transition: ${theme === "eink" ? "none" : "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"};
-  will-change: transform;
+  transition: ${noMotion ? "none !important" : "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"};
+  will-change: ${noMotion ? "auto" : "transform"};
   background-color: transparent !important;
   color: ${pal.fg} !important;
   font-size: ${fontSize}px !important;
@@ -310,6 +316,21 @@ ${
   border-top: 1px solid ${pal.border};
   margin: 20px 0;
 }
+${
+  noMotion
+    ? `
+*, *::before, *::after {
+  animation: none !important;
+  animation-duration: 0s !important;
+  transition: none !important;
+  transition-duration: 0s !important;
+  box-shadow: none !important;
+  scroll-behavior: auto !important;
+  will-change: auto !important;
+}
+`
+    : ""
+}
 `;
 }
 
@@ -408,7 +429,7 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
         e.preventDefault();
         const id = rawHref.slice(1);
         shadow.getElementById(id)?.scrollIntoView({
-          behavior: "smooth",
+          behavior: isNoMotionMode() ? "auto" : "smooth",
           block: "start",
         });
         return;
@@ -1716,7 +1737,7 @@ export default function EbookReaderView({
               <span>摘录到笔记</span>
             </button>
           )}
-          {readMode === "scroll" && (
+          {readMode === "scroll" && !isNoMotionMode() && (
             <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
               <button
                 type="button"

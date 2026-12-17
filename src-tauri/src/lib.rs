@@ -8,9 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod companion;
+pub mod updater;
 
 use companion::{
     start_companion_server, CompanionHandle, CompanionStatus, DEFAULT_COMPANION_PORT,
+};
+use updater::{
+    check_github_update, download_update_asset, open_downloaded_file, AppUpdateDownloadResult,
+    AppUpdateInfo,
 };
 
 use docrun_reader::{
@@ -2071,6 +2076,25 @@ async fn read_local_text_file(path: String, max_bytes: Option<usize>) -> Result<
     .map_err(|e| format!("read_local_text_file failed: {e}"))?
 }
 
+#[tauri::command]
+async fn app_check_update(edition: Option<String>) -> Result<AppUpdateInfo, String> {
+    check_github_update(edition).await
+}
+
+#[tauri::command]
+async fn app_download_update(
+    app: AppHandle,
+    download_url: String,
+    file_name: String,
+) -> Result<AppUpdateDownloadResult, String> {
+    download_update_asset(&app, &download_url, &file_name).await
+}
+
+#[tauri::command]
+fn app_open_downloaded_update(path: String) -> Result<(), String> {
+    open_downloaded_file(&path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2157,7 +2181,10 @@ pub fn run() {
             inspect_base64_cmd,
             list_system_fonts,
             set_ui_zoom,
-            read_local_text_file
+            read_local_text_file,
+            app_check_update,
+            app_download_update,
+            app_open_downloaded_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running DocRun");

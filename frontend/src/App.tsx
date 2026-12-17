@@ -56,6 +56,11 @@ import TextWorkbenchModal, {
   type WorkbenchTab,
 } from "./components/TextWorkbenchModal";
 import TitleBar, { type WorkspaceViewMode } from "./components/TitleBar";
+import {
+  getAutoCheckUpdateEnabled,
+  UpdateAvailableModal,
+  UpdateCheckCard,
+} from "./components/UpdatePanel";
 import { getToolchainGuide } from "./lib/diagnostics";
 import {
   dumpBase64TextToBinaryFile,
@@ -66,6 +71,7 @@ import { loadSavedMacros, runJsMacro } from "./lib/macros";
 import { matchesShortcut } from "./lib/settings";
 import {
   APP_THEMES,
+  isEinkEdition,
   THEME_BY_ID,
   syncSystemBarsWithTheme,
 } from "./lib/themes";
@@ -79,6 +85,7 @@ import {
   exportNoteAsPdf,
 } from "./lib/exporter";
 import {
+  appCheckUpdate,
   consumeAndroidPendingIntent,
   createVaultNote,
   deleteVaultNote,
@@ -106,6 +113,7 @@ import {
   vaultResolveWikilink,
   writeVaultNote,
   type AndroidIncomingIntent,
+  type AppUpdateInfo,
   type BacklinkItem,
   type EbookBookMeta,
   type NoteEntry,
@@ -381,6 +389,28 @@ export default function App() {
   const [draftMacroCode, setDraftMacroCode] = useState<string | null>(null);
   const [macroListVersion, setMacroListVersion] = useState(0);
   const [appCtxMenu, setAppCtxMenu] = useState<ContextMenuState | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(
+    null
+  );
+
+  // Silent startup update check (delayed 4s so app launch stays instant)
+  useEffect(() => {
+    if (!isTauriRuntime() || !getAutoCheckUpdateEnabled()) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void appCheckUpdate(isEinkEdition() ? "eink" : "standard")
+        .then((info) => {
+          if (!cancelled && info.has_update) {
+            setAvailableUpdate(info);
+          }
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   // Suppress native WebKit/Chromium browser menu ("后退/前进/重新加载/检查元素") outside plain text inputs
   useEffect(() => {
@@ -3276,6 +3306,10 @@ export default function App() {
                     )}
                   </div>
                 )}
+                <UpdateCheckCard
+                  initialInfo={availableUpdate}
+                  onShowToast={showToast}
+                />
               </div>
             )}
             <div className="mt-4 flex justify-end">
@@ -3290,6 +3324,13 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Auto-Detected New Release Update Modal */}
+      <UpdateAvailableModal
+        info={availableUpdate}
+        onClose={() => setAvailableUpdate(null)}
+        onShowToast={showToast}
+      />
 
       {/* Global Sidebar & Tab Context Menu */}
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />

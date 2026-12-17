@@ -1034,6 +1034,7 @@ export async function stopCodeRun(runId: string): Promise<boolean> {
 interface DocRunAndroidNativeBridge {
   isEinkEdition?: () => boolean;
   setVolumePagingEnabled?: (enabled: boolean) => void;
+  installApk?: (filePath: string) => boolean;
   consumePendingIntent?: () => string;
   openExternalUrl?: (url: string) => void;
   readerOpenWebview?: (url: string) => void;
@@ -2350,4 +2351,103 @@ export async function listSystemFonts(): Promise<SystemFontInfo[]> {
     }
   }
   return [];
+}
+
+// --- Application Update Check & Auto-Download ---
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number;
+}
+
+export interface AppUpdateProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+export interface AppUpdateDownloadResult {
+  saved_path: string;
+  file_name: string;
+  byte_size: number;
+}
+
+export async function appCheckUpdate(
+  edition: "standard" | "eink"
+): Promise<AppUpdateInfo> {
+  if (!isTauriRuntime()) {
+    const resp = await fetch(
+      "https://api.github.com/repos/minedeed/docrun/releases/latest",
+      { headers: { Accept: "application/vnd.github+json" } }
+    );
+    if (!resp.ok) {
+      throw new Error(`检查更新失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as {
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+    };
+    const latest = (data.tag_name ?? "0.1.0").replace(/^v/i, "");
+    return {
+      current_version: "0.1.0",
+      latest_version: latest,
+      has_update: latest !== "0.1.0",
+      release_name: data.name || data.tag_name || latest,
+      release_notes: data.body || "",
+      release_url: data.html_url || "https://github.com/minedeed/docrun/releases",
+      published_at: data.published_at || "",
+      asset_name: null,
+      asset_url: null,
+      asset_size: 0,
+    };
+  }
+  return invoke<AppUpdateInfo>("app_check_update", { edition });
+}
+
+export async function appDownloadUpdate(
+  downloadUrl: string,
+  fileName: string
+): Promise<AppUpdateDownloadResult> {
+  if (!isTauriRuntime()) {
+    window.open(downloadUrl, "_blank", "noopener,noreferrer");
+    return { saved_path: "", file_name: fileName, byte_size: 0 };
+  }
+  return invoke<AppUpdateDownloadResult>("app_download_update", {
+    downloadUrl,
+    fileName,
+  });
+}
+
+export async function appInstallDownloadedUpdate(
+  savedPath: string
+): Promise<boolean> {
+  const bridge = getAndroidNativeBridge();
+  if (bridge?.installApk) {
+    return bridge.installApk(savedPath);
+  }
+  if (!isTauriRuntime()) return false;
+  await invoke("app_open_downloaded_update", { path: savedPath });
+  return true;
+}
+
+export async function onAppUpdateProgress(
+  handler: (progress: AppUpdateProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<AppUpdateProgress>("app://update-progress", (e) => {
+    handler(e.payload);
+  });
 }

@@ -39,7 +39,12 @@ import {
 import type { EditorMode } from "./MarkdownEditor";
 import { useT } from "../lib/i18n";
 import { isMobilePlatform, isTauriRuntime, type AppStatus } from "../lib/ipc";
-import { APP_THEMES, THEME_BY_ID, type AppTheme } from "../lib/themes";
+import {
+  APP_THEMES,
+  isNoMotionMode,
+  THEME_BY_ID,
+  type AppTheme,
+} from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
 
 type MenuId = "file" | "edit" | "view" | "tools" | "help";
@@ -704,6 +709,7 @@ export default function TitleBar({
 
         {/* Left Slide-Out Navigation Drawer (Mobile < md) */}
         {typeof document !== "undefined" &&
+          (!isNoMotionMode() || mobileMenuOpen) &&
           createPortal(
             <div
               className={`fixed inset-0 z-50 md:hidden ${

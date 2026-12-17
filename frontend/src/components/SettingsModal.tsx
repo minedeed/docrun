@@ -47,6 +47,7 @@ import {
 } from "../lib/settings";
 import { APP_THEMES } from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
+import { UpdateCheckCard } from "./UpdatePanel";
 
 type SettingsTab =
   | "general"
@@ -540,6 +541,8 @@ export default function SettingsModal({
                     className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
                   />
                 </SettingRow>
+
+                <UpdateCheckCard isEn={isEn} onShowToast={onShowToast} />
               </div>
             )}
 
@@ -548,7 +551,9 @@ export default function SettingsModal({
               <div className="space-y-5">
                 <div>
                   <div className="mb-2 text-xs font-semibold text-slate-200">
-                    {isEn ? "Color Theme (8 Presets)" : "全局配色主题（8 款预设）"}
+                    {isEn
+                      ? `Color Theme (${APP_THEMES.length} Presets)`
+                      : `全局配色主题（${APP_THEMES.length} 款预设）`}
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     {APP_THEMES.map((t) => {
