@@ -14,6 +14,7 @@ import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -45,7 +46,8 @@ class MainActivity : TauriActivity() {
     private const val PREFS_NAME = "docrun_system_bars"
     private const val KEY_BG = "bar_bg"
     private const val KEY_LIGHT = "bar_light"
-    private const val DEFAULT_BG = "#f4f7fb"
+    private val DEFAULT_BG: String
+      get() = if (BuildConfig.EINK_EDITION) "#ffffff" else "#f4f7fb"
 
     private const val SNAPSHOT_JS = """
       (function() {
@@ -82,6 +84,8 @@ class MainActivity : TauriActivity() {
   private var pendingSettleRunnable: Runnable? = null
   private var pendingTimeoutRunnable: Runnable? = null
   private var pendingIncomingIntent: JSONObject? = null
+  @Volatile
+  private var volumePagingEnabled: Boolean = BuildConfig.EINK_EDITION
 
   private val overlayBackCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() {
@@ -324,6 +328,33 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     mainWebView = webView
     webView.addJavascriptInterface(AndroidBridge(), "DocRunAndroid")
+    if (BuildConfig.EINK_EDITION) {
+      webView.overScrollMode = View.OVER_SCROLL_NEVER
+    }
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    val isOverlayOpen = readerOverlay?.visibility == View.VISIBLE
+    if (!isOverlayOpen && (volumePagingEnabled || BuildConfig.EINK_EDITION)) {
+      val code = event.keyCode
+      val delta = when (code) {
+        KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> 1
+        KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_PAGE_UP -> -1
+        else -> 0
+      }
+      if (delta != 0) {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+          runOnUiThread {
+            mainWebView?.evaluateJavascript(
+              "window.__docrunHardwarePageTurn && window.__docrunHardwarePageTurn($delta);",
+              null
+            )
+          }
+        }
+        return true
+      }
+    }
+    return super.dispatchKeyEvent(event)
   }
 
   private fun dp(value: Int): Int {
@@ -678,6 +709,16 @@ class MainActivity : TauriActivity() {
       runOnUiThread {
         applySystemBarStyle(bgHex, isLight)
       }
+    }
+
+    @JavascriptInterface
+    fun isEinkEdition(): Boolean {
+      return BuildConfig.EINK_EDITION
+    }
+
+    @JavascriptInterface
+    fun setVolumePagingEnabled(enabled: Boolean) {
+      volumePagingEnabled = enabled || BuildConfig.EINK_EDITION
     }
 
     @JavascriptInterface

@@ -37,6 +37,7 @@ import {
 import {
   ebookListBooks,
   isTauriRuntime,
+  onAndroidHardwarePageTurn,
   onAndroidReaderPush,
   openExternalUrl,
   pickAndImportBookToShelf,
@@ -303,6 +304,17 @@ const ReaderPane = memo(function ReaderPane({
       progressLabelRef.current.textContent = `${pct}%`;
     }
   };
+
+  // Hardware volume-key page jump in SimpRead article view (zero-ghosting E-Ink reading)
+  useEffect(() => {
+    if (panelView !== "article" || !article) return;
+    return onAndroidHardwarePageTurn((delta) => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const step = Math.max(120, Math.round(el.clientHeight * 0.85));
+      el.scrollTop += delta * step;
+    });
+  }, [panelView, article]);
 
   // Restore saved reading scroll position when switching articles
   useEffect(() => {

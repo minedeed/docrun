@@ -1,0 +1,116 @@
+name: Build Android & DocRun Ink APKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: "选择要构建的 APK 版本 (both / standard / eink)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - eink
+          - standard
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "crates/**"
+      - "src-tauri/**"
+      - "package.json"
+      - "Cargo.toml"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apks:
+    name: Build Android APKs (Standard & Ink E-Ink)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 13114758
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            ndk;27.3.13750724
+
+      - name: Configure NDK environment
+        run: |
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Setup Rust with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo & Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Install frontend dependencies & build web bundle
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      - name: Prepare output directory
+        run: mkdir -p dist-apk
+
+      - name: Build Standard DocRun APK (arm64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.edition == 'both' || inputs.edition == 'standard' }}
+        run: |
+          pnpm tauri android build --apk --target aarch64
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-android-arm64.apk
+
+      - name: Build DocRun Ink E-Ink APK (arm64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.edition == 'both' || inputs.edition == 'eink' }}
+        env:
+          DOCRUN_EDITION: eink
+        run: |
+          pnpm tauri android build --apk --target aarch64
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-Ink-android-arm64.apk
+
+      - name: Verify generated APKs
+        run: ls -lh dist-apk/
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: docrun-android-apks
+          path: dist-apk/*.apk
+          retention-days: 30

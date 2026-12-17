@@ -4,6 +4,7 @@ export type AppTheme =
   | "forest"
   | "espresso"
   | "light"
+  | "eink"
   | "sepia"
   | "matcha"
   | "rose";
@@ -68,6 +69,35 @@ export const APP_THEMES: readonly ThemeOption[] = [
       tertiaryColor: "#ffffff",
       lineColor: "#475569",
       textColor: "#1e293b",
+    },
+  },
+  {
+    id: "eink",
+    name: "水墨纯黑",
+    shortName: "水墨",
+    group: "light",
+    description: "纯白高对比 · 零动画无残影",
+    swatchBg: "#ffffff",
+    swatchAccent: "#000000",
+    systemBarBg: "#ffffff",
+    highlightSkyLabel: "深墨高亮",
+    reader: {
+      bg: "bg-[#ffffff]",
+      text: "text-[#000000]",
+      muted: "text-[#333333]",
+      border: "border-[#111111]",
+      cardBg: "bg-[#ffffff]",
+    },
+    mermaid: {
+      darkMode: false,
+      background: "#ffffff",
+      primaryColor: "#ffffff",
+      primaryTextColor: "#000000",
+      primaryBorderColor: "#000000",
+      secondaryColor: "#f5f5f5",
+      tertiaryColor: "#ffffff",
+      lineColor: "#000000",
+      textColor: "#000000",
     },
   },
   {
@@ -292,6 +322,22 @@ export function isAppTheme(value: unknown): value is AppTheme {
 
 interface DocRunAndroidBridge {
   setSystemBars?: (bgHex: string, isLight: boolean) => void;
+  isEinkEdition?: () => boolean;
+}
+
+/**
+ * Detect whether the app is running inside the dedicated DocRun Ink (E-Ink) Android APK.
+ */
+export function isEinkEdition(): boolean {
+  if (typeof window === "undefined") return false;
+  const bridge = (window as unknown as { DocRunAndroid?: DocRunAndroidBridge })
+    .DocRunAndroid;
+  try {
+    if (bridge?.isEinkEdition?.() === true) return true;
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 /**

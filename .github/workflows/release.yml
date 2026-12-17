@@ -60,7 +60,72 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "DocRun v__VERSION__"
-          releaseBody: "Local-first Markdown notes × SimpRead-style clean reader × multi-language local sandbox."
+          releaseBody: "Local-first Markdown notes × Immersive Reader (Web / RSS / EPUB & AZW3) × Multi-language Sandbox. Includes Android & DocRun Ink (E-Ink) APKs."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-android:
+    name: Build & Publish Android + DocRun Ink APKs
+    runs-on: ubuntu-latest
+    needs: publish-tauri
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 13114758
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            ndk;27.3.13750724
+
+      - name: Configure NDK environment
+        run: |
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install dependencies & build Standard + Ink APKs
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          mkdir -p dist-apk
+          pnpm tauri android build --apk --target aarch64
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-android-arm64.apk
+          DOCRUN_EDITION=eink pnpm tauri android build --apk --target aarch64
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-Ink-android-arm64.apk
+          ls -lh dist-apk/
+
+      - name: Upload Android APKs Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docrun-release-android-apks
+          path: dist-apk/*.apk
+
+      - name: Attach Android APKs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-apk/*.apk
+          draft: true

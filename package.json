@@ -11,7 +11,8 @@
     "tauri:build": "tauri build",
     "tauri:android:init": "tauri android init",
     "tauri:android:dev": "tauri android dev",
-    "tauri:android:build": "tauri android build"
+    "tauri:android:build": "tauri android build --apk --target aarch64",
+    "tauri:android:build:ink": "DOCRUN_EDITION=eink tauri android build --apk --target aarch64"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

@@ -14,16 +14,25 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val isEinkEdition = (
+    project.findProperty("docrunEdition")?.toString()
+        ?: System.getenv("DOCRUN_EDITION")
+        ?: ""
+).equals("eink", ignoreCase = true)
+
 android {
-    compileSdk = 37
+    compileSdk = 36
     namespace = "ink.docrun.desktop"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "true"
-        applicationId = "ink.docrun.desktop"
+        applicationId = if (isEinkEdition) "ink.docrun.desktop.eink" else "ink.docrun.desktop"
         minSdk = 24
-        targetSdk = 37
+        targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        resValue("string", "app_name", if (isEinkEdition) "DocRun Ink" else "DocRun")
+        resValue("string", "main_activity_title", if (isEinkEdition) "DocRun Ink" else "DocRun")
+        buildConfigField("boolean", "EINK_EDITION", isEinkEdition.toString())
     }
     buildTypes {
         getByName("debug") {
@@ -57,6 +66,7 @@ android {
     }
     buildFeatures {
         buildConfig = true
+        resValues = true
     }
 }
 

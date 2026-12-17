@@ -1250,3 +1250,119 @@ button:not(:disabled):active {
     scroll-behavior: auto !important;
   }
 }
+
+/* ==========================================================================
+   E-Ink Pure High-Contrast Theme (`eink` — 水墨纯黑)
+   - Pure #FFFFFF background + pure #000000 ink text for maximum crispness
+   - High-contrast 1px solid borders (no soft gray washes or muddy gradients)
+   - Zero animations, zero transitions, zero blur, zero shadows (eliminates E-Ink ghosting)
+   ========================================================================== */
+html[data-theme="eink"] {
+  color-scheme: light;
+  --color-slate-950: #ffffff;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #222222;
+  --color-slate-700: #111111;
+  --color-slate-600: #333333;
+  --color-slate-500: #444444;
+  --color-slate-400: #222222;
+  --color-slate-300: #111111;
+  --color-slate-200: #000000;
+  --color-slate-100: #000000;
+  --color-slate-50: #000000;
+
+  /* Pure Ink monochrome accents */
+  --color-sky-100: #000000;
+  --color-sky-200: #000000;
+  --color-sky-300: #000000;
+  --color-sky-400: #000000;
+  --color-sky-500: #111111;
+
+  --color-emerald-200: #000000;
+  --color-emerald-300: #000000;
+  --color-emerald-400: #111111;
+  --color-emerald-500: #111111;
+
+  --color-amber-100: #000000;
+  --color-amber-200: #000000;
+  --color-amber-300: #111111;
+  --color-amber-400: #111111;
+  --color-amber-500: #222222;
+
+  --color-violet-200: #000000;
+  --color-violet-300: #000000;
+  --color-violet-400: #111111;
+  --color-violet-500: #111111;
+
+  --color-rose-100: #000000;
+  --color-rose-200: #000000;
+  --color-rose-300: #000000;
+  --color-rose-400: #111111;
+  --color-rose-500: #111111;
+
+  --docrun-backdrop: rgba(0, 0, 0, 0.28);
+  --docrun-popover-bg: #ffffff;
+  --docrun-popover-shadow: none;
+  --docrun-code-bg: #f6f6f6;
+  --docrun-code-header: #eeeeee;
+  --docrun-inline-code-bg: #efefef;
+  --docrun-inline-code-fg: #000000;
+
+  /* Crisp monochrome CodeMirror syntax */
+  --cm-meta: #333333;
+  --cm-keyword: #000000;
+  --cm-atom: #111111;
+  --cm-number: #111111;
+  --cm-string: #222222;
+  --cm-regexp: #111111;
+  --cm-func: #000000;
+  --cm-var: #000000;
+  --cm-type: #000000;
+  --cm-prop: #111111;
+  --cm-comment: #555555;
+  --cm-invalid: #000000;
+}
+
+/* Kill ALL animations, transitions, shadows, blur & scaling in E-Ink mode for zero ghosting */
+html[data-theme="eink"] *,
+html[data-theme="eink"] *::before,
+html[data-theme="eink"] *::after {
+  animation: none !important;
+  transition: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-theme="eink"] button:not(:disabled):active {
+  transform: none !important;
+}
+
+html[data-theme="eink"] .docrun-popover {
+  border: 2px solid #000000 !important;
+  background-color: #ffffff !important;
+}
+
+html[data-theme="eink"] .docrun-prose,
+html[data-theme="eink"] .docrun-reader-prose {
+  color: #000000 !important;
+  -webkit-font-smoothing: none;
+}
+
+html[data-theme="eink"] .docrun-prose a,
+html[data-theme="eink"] .docrun-reader-prose a {
+  color: #000000 !important;
+  text-decoration: underline !important;
+}
+
+html[data-theme="eink"] .docrun-prose mark,
+html[data-theme="eink"] .docrun-reader-prose mark {
+  background: #e5e5e5 !important;
+  color: #000000 !important;
+  border-bottom: 2px solid #000000 !important;
+}
+
+html[data-theme="eink"] img {
+  filter: contrast(1.06);
+}

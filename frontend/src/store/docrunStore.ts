@@ -8,7 +8,7 @@ import {
   persistSettings,
   type AppSettings,
 } from "../lib/settings";
-import { isAppTheme, type AppTheme } from "../lib/themes";
+import { isAppTheme, isEinkEdition, type AppTheme } from "../lib/themes";
 
 export type { AppTheme, AppSettings };
 
@@ -24,12 +24,14 @@ export interface CodeRunSnapshot {
 const THEME_STORAGE_KEY = "docrun_app_theme_v1";
 
 function loadInitialTheme(): AppTheme {
-  if (typeof localStorage === "undefined") return "dark";
+  if (typeof localStorage === "undefined") {
+    return isEinkEdition() ? "eink" : "dark";
+  }
   const saved = localStorage.getItem(THEME_STORAGE_KEY);
   if (isAppTheme(saved)) {
     return saved;
   }
-  return "dark";
+  return isEinkEdition() ? "eink" : "dark";
 }
 
 interface DocRunState {

@@ -28,12 +28,13 @@ import {
   ebookDeleteBook,
   ebookGetChapter,
   ebookUpdateProgress,
+  onAndroidHardwarePageTurn,
   openExternalUrl,
   type EbookBookMeta,
   type EbookChapterPayload,
   type EbookProgressState,
 } from "../lib/ipc";
-import { THEME_BY_ID, type AppTheme } from "../lib/themes";
+import { isEinkEdition, THEME_BY_ID, type AppTheme } from "../lib/themes";
 import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
@@ -65,6 +66,13 @@ const THEME_BOOK_COLORS: Record<
     muted: "#64748b",
     accent: "#0284c7",
     border: "#e2e8f0",
+  },
+  eink: {
+    bg: "#ffffff",
+    fg: "#000000",
+    muted: "#222222",
+    accent: "#000000",
+    border: "#111111",
   },
   sepia: {
     bg: "#fbf6ec",
@@ -183,7 +191,7 @@ function buildShadowBookStyles(params: {
   column-width: ${colW}px !important;
   column-gap: ${padX * 2}px !important;
   column-fill: auto !important;
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: ${theme === "eink" ? "none" : "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"};
   will-change: transform;
   background-color: transparent !important;
   color: ${pal.fg} !important;
@@ -509,10 +517,13 @@ export default function EbookReaderView({
   const [chapterError, setChapterError] = useState<string | null>(null);
   const [tocOpen, setTocOpen] = useState(false);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
-    if (typeof localStorage === "undefined") return "scroll";
-    return localStorage.getItem("docrun_ebook_mode_v1") === "paginated"
-      ? "paginated"
-      : "scroll";
+    if (typeof localStorage === "undefined") {
+      return isEinkEdition() ? "paginated" : "scroll";
+    }
+    const saved = localStorage.getItem("docrun_ebook_mode_v1");
+    if (saved === "paginated") return "paginated";
+    if (saved === "scroll") return "scroll";
+    return isEinkEdition() ? "paginated" : "scroll";
   });
   const [autoScrollOn, setAutoScrollOn] = useState(false);
   const [autoScrollSpeed, setAutoScrollSpeed] = useState<number>(() => {
@@ -1448,6 +1459,21 @@ export default function EbookReaderView({
 
   const openEbookContextMenuRef = useRef(openEbookContextMenu);
   openEbookContextMenuRef.current = openEbookContextMenu;
+
+  // Hardware volume-key / E-Ink physical page-turn button support
+  useEffect(() => {
+    if (!activeBookId) return;
+    return onAndroidHardwarePageTurn((delta) => {
+      if (readModeRef.current === "paginated") {
+        handleTurnPage(delta);
+        return;
+      }
+      const scroller = scrollContainerRef.current;
+      if (!scroller) return;
+      const jump = Math.max(120, Math.round(scroller.clientHeight * 0.85));
+      scroller.scrollTop += delta * jump;
+    });
+  }, [activeBookId, handleTurnPage]);
 
   // Keyboard arrow navigation in paginated mode
   useEffect(() => {

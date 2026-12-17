@@ -1032,6 +1032,8 @@ export async function stopCodeRun(runId: string): Promise<boolean> {
 // --- Android Native In-App Reader WebView Bridge ---
 
 interface DocRunAndroidNativeBridge {
+  isEinkEdition?: () => boolean;
+  setVolumePagingEnabled?: (enabled: boolean) => void;
   consumePendingIntent?: () => string;
   openExternalUrl?: (url: string) => void;
   readerOpenWebview?: (url: string) => void;
@@ -1055,6 +1057,7 @@ const androidReaderPushListeners = new Set<
 const androidIntentListeners = new Set<
   (intent: AndroidIncomingIntent) => void
 >();
+const androidHardwarePageTurnListeners = new Set<(delta: -1 | 1) => void>();
 let androidReaderBridgeWired = false;
 
 function getAndroidNativeBridge(): DocRunAndroidNativeBridge | null {
@@ -1067,6 +1070,7 @@ function getAndroidNativeBridge(): DocRunAndroidNativeBridge | null {
     ) => void;
     __docrunPushAndroidReader?: (res: WebviewFetchResult) => void;
     __docrunAndroidIntent?: (intent: AndroidIncomingIntent) => void;
+    __docrunHardwarePageTurn?: (delta: number) => void;
   };
   if (!androidReaderBridgeWired && w.DocRunAndroid) {
     androidReaderBridgeWired = true;
@@ -1087,8 +1091,36 @@ function getAndroidNativeBridge(): DocRunAndroidNativeBridge | null {
         listener(intent);
       }
     };
+    w.__docrunHardwarePageTurn = (delta) => {
+      const dir: -1 | 1 = delta < 0 ? -1 : 1;
+      for (const listener of androidHardwarePageTurnListeners) {
+        listener(dir);
+      }
+    };
   }
   return w.DocRunAndroid ?? null;
+}
+
+export function onAndroidHardwarePageTurn(
+  handler: (delta: -1 | 1) => void
+): () => void {
+  const bridge = getAndroidNativeBridge();
+  androidHardwarePageTurnListeners.add(handler);
+  try {
+    bridge?.setVolumePagingEnabled?.(true);
+  } catch {
+    // ignore
+  }
+  return () => {
+    androidHardwarePageTurnListeners.delete(handler);
+    if (androidHardwarePageTurnListeners.size === 0) {
+      try {
+        bridge?.setVolumePagingEnabled?.(false);
+      } catch {
+        // ignore
+      }
+    }
+  };
 }
 
 export function consumeAndroidPendingIntent(): AndroidIncomingIntent | null {

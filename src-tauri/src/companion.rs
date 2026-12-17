@@ -248,6 +248,7 @@ fn score_lan_candidate(ip: Ipv4Addr, iface: Option<&str>) -> i32 {
     score
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_linux_ip_addr_output(stdout: &str) -> Vec<(String, Ipv4Addr)> {
     let mut out = Vec::new();
     for line in stdout.lines() {
