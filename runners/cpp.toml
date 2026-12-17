@@ -1,0 +1,9 @@
+id = "cpp"
+display_name = "C++ (G++)"
+aliases = ["c++", "cc", "cxx"]
+file_ext = "cpp"
+compile = ["g++", "-std=c++20", "-O1", "-Wall", "{file}", "-o", "{out}"]
+run = ["{out}"]
+timeout_secs = 10
+memory_mb = 256
+allow_network = false

@@ -1,0 +1,213 @@
+import katex from "katex";
+import { exportSaveFile } from "./ipc";
+import { markdownToHtml } from "./markdown";
+import { codeOutputKey, type CodeRunSnapshot } from "../store/docrunStore";
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * Optionally embed latest sandbox run outputs right after matching fenced code blocks
+ * so exported Markdown preserves both code and verified execution results cleanly.
+ */
+export function buildMarkdownWithOutputs(
+  markdown: string,
+  codeOutputs: Record<string, CodeRunSnapshot>,
+  includeOutputs: boolean
+): string {
+  if (!includeOutputs || Object.keys(codeOutputs).length === 0) {
+    return markdown;
+  }
+
+  return markdown.replace(
+    /^([ \t]*)(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)^\1\2[ \t]*$/gm,
+    (fullMatch, _indent: string, _fence: string, info: string, body: string) => {
+      const lang = info.trim().split(/\s+/)[0] ?? "";
+      if (!lang || lang.toLowerCase() === "mermaid") return fullMatch;
+      const snap = codeOutputs[codeOutputKey(lang, body)];
+      if (!snap || (!snap.stdout.trim() && !snap.stderr.trim())) {
+        return fullMatch;
+      }
+
+      const combined = [
+        snap.stdout.trimEnd(),
+        snap.stderr.trimEnd() ? `[stderr]\n${snap.stderr.trimEnd()}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const statusText =
+        snap.exitCode === 0
+          ? `exit 0 · ${snap.elapsedMs}ms`
+          : `exit ${snap.exitCode ?? "?"} · ${snap.elapsedMs}ms`;
+
+      return `${fullMatch}\n\n> **运行输出**（\`${statusText}\`）\n>\n> \`\`\`text\n${combined
+        .split(/\r?\n/)
+        .map((l) => `> ${l}`)
+        .join("\n")}\n> \`\`\``;
+    }
+  );
+}
+
+/**
+ * Render Markdown + KaTeX math (+ optional code outputs) into a clean, self-contained HTML document.
+ */
+export function buildStandaloneHtml(params: {
+  title: string;
+  markdown: string;
+  codeOutputs?: Record<string, CodeRunSnapshot>;
+  includeOutputs?: boolean;
+}): string {
+  const md = buildMarkdownWithOutputs(
+    params.markdown,
+    params.codeOutputs ?? {},
+    Boolean(params.includeOutputs)
+  );
+  let bodyHtml = markdownToHtml(md);
+
+  // Render KaTeX nodes into static HTML math markup so the exported HTML displays math cleanly offline
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(
+      `<div id="root">${bodyHtml}</div>`,
+      "text/html"
+    );
+    const root = doc.getElementById("root");
+    if (root) {
+      root.querySelectorAll('div[data-type="math-block"]').forEach((el) => {
+        const latex = el.getAttribute("data-latex") || el.textContent || "";
+        el.innerHTML = katex.renderToString(latex, {
+          displayMode: true,
+          throwOnError: false,
+          output: "mathml",
+        });
+      });
+      root.querySelectorAll('span[data-type="math-inline"]').forEach((el) => {
+        const latex = el.getAttribute("data-latex") || el.textContent || "";
+        el.innerHTML = katex.renderToString(latex, {
+          displayMode: false,
+          throwOnError: false,
+          output: "mathml",
+        });
+      });
+      bodyHtml = root.innerHTML;
+    }
+  }
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(params.title)} — DocRun</title>
+  <style>
+    :root { color-scheme: light; }
+    body {
+      max-width: 820px;
+      margin: 2.5rem auto;
+      padding: 0 1.5rem 4rem;
+      font-family: "Inter", "Noto Sans CJK SC", "PingFang SC", system-ui, -apple-system, sans-serif;
+      line-height: 1.78;
+      color: #0f172a;
+      background: #ffffff;
+    }
+    h1, h2, h3 { line-height: 1.35; margin-top: 1.6em; color: #020617; }
+    h1 { border-bottom: 1px solid #e2e8f0; padding-bottom: 0.35rem; }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 1rem 1.2rem;
+      border-radius: 0.65rem;
+      overflow-x: auto;
+      font-size: 0.9rem;
+      line-height: 1.6;
+    }
+    code {
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88em;
+    }
+    p code, li code {
+      background: #f1f5f9;
+      color: #0369a1;
+      padding: 0.12rem 0.35rem;
+      border-radius: 0.3rem;
+    }
+    blockquote {
+      margin: 1rem 0;
+      padding: 0.45rem 1rem;
+      border-left: 3px solid #0284c7;
+      background: #f0f9ff;
+      color: #334155;
+      border-radius: 0 0.45rem 0.45rem 0;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 1.2rem 0; }
+    th, td { border: 1px solid #cbd5e1; padding: 0.5rem 0.75rem; text-align: left; }
+    th { background: #f8fafc; font-weight: 600; }
+    a { color: #0284c7; }
+    div[data-type="math-block"] { margin: 1.2rem 0; text-align: center; overflow-x: auto; }
+    footer {
+      margin-top: 3rem;
+      padding-top: 1rem;
+      border-top: 1px solid #e2e8f0;
+      font-size: 0.8rem;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <main>
+${bodyHtml}
+  </main>
+  <footer>Exported by DocRun (docrun.ink)</footer>
+</body>
+</html>
+`;
+}
+
+export async function exportNoteAsHtml(params: {
+  noteTitle: string;
+  markdown: string;
+  codeOutputs: Record<string, CodeRunSnapshot>;
+  includeOutputs?: boolean;
+}): Promise<string | null> {
+  const html = buildStandaloneHtml({
+    title: params.noteTitle,
+    markdown: params.markdown,
+    codeOutputs: params.codeOutputs,
+    includeOutputs: params.includeOutputs,
+  });
+  return exportSaveFile({
+    defaultFilename: `${params.noteTitle}.html`,
+    filterName: "HTML Document",
+    extensions: ["html"],
+    content: html,
+    mimeType: "text/html;charset=utf-8",
+  });
+}
+
+export async function exportNoteAsMarkdown(params: {
+  noteTitle: string;
+  markdown: string;
+  codeOutputs: Record<string, CodeRunSnapshot>;
+  includeOutputs: boolean;
+}): Promise<string | null> {
+  const md = buildMarkdownWithOutputs(
+    params.markdown,
+    params.codeOutputs,
+    params.includeOutputs
+  );
+  return exportSaveFile({
+    defaultFilename: `${params.noteTitle}${params.includeOutputs ? "-with-output" : ""}.md`,
+    filterName: "Markdown",
+    extensions: ["md"],
+    content: md,
+    mimeType: "text/markdown;charset=utf-8",
+  });
+}
+
+export function exportNoteAsPdf(): void {
+  window.print();
+}

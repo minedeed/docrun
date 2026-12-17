@@ -1,0 +1,20 @@
+{
+  "name": "DocRun — 笔记 · 阅读 · 代码沙箱",
+  "short_name": "DocRun",
+  "description": "本地优先的跨端 Markdown 笔记、纯净阅读器与多语言本地代码沙箱",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "orientation": "any",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

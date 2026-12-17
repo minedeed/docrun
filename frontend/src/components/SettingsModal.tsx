@@ -1,0 +1,1639 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Archive,
+  Check,
+  Code2,
+  GitBranch,
+  Globe,
+  HardDrive,
+  Keyboard,
+  Loader2,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  Sliders,
+  Trash2,
+  UploadCloud,
+  Wifi,
+  X,
+} from "lucide-react";
+import {
+  listSystemFonts,
+  vaultCreateBackup,
+  vaultDeleteBackup,
+  vaultGitInit,
+  vaultGitStatus,
+  vaultGitSync,
+  vaultListBackups,
+  vaultRestoreBackup,
+  type BackupSnapshot,
+  type GitVaultStatus,
+  type SystemFontInfo,
+} from "../lib/ipc";
+import {
+  CODE_FONT_OPTIONS,
+  DEFAULT_KEYBINDINGS,
+  UI_FONT_OPTIONS,
+  formatShortcutFromEvent,
+  resolveCodeFontStack,
+  resolveUiFontStack,
+  type CodeFontPreset,
+  type ContentWidthMode,
+  type ProseFontFamily,
+  type ShortcutActionId,
+  type UiFontPreset,
+} from "../lib/settings";
+import { APP_THEMES } from "../lib/themes";
+import { useDocRunStore } from "../store/docrunStore";
+
+type SettingsTab =
+  | "general"
+  | "appearance"
+  | "editor"
+  | "sync"
+  | "keymaps"
+  | "sandbox";
+
+interface SettingsModalProps {
+  open: boolean;
+  initialTab?: SettingsTab;
+  onClose: () => void;
+  onVaultRestored: () => Promise<void>;
+  onOpenCompanion: () => void;
+  onShowToast: (msg: string) => void;
+}
+
+const SHORTCUT_LABELS: Record<ShortcutActionId, { zh: string; en: string }> = {
+  commandPalette: { zh: "全局命令面板与搜索", en: "Command Palette & Search" },
+  save: { zh: "立即保存当前笔记", en: "Save Current Note" },
+  newNote: { zh: "新建 Markdown 笔记", en: "New Markdown Note" },
+  toggleMode: { zh: "切换渲染 / 源码模式", en: "Toggle WYSIWYG / Source" },
+  toggleSidebar: { zh: "显示 / 隐藏左侧边栏", en: "Toggle Sidebar" },
+  toggleReader: { zh: "显示 / 隐藏右侧阅读器", en: "Toggle Reader Pane" },
+  openSettings: { zh: "打开偏好设置", en: "Open Settings" },
+  globalReplace: { zh: "跨文档全局查找替换", en: "Vault Global Replace" },
+  openTemplates: { zh: "打开模板库", en: "Open Templates" },
+  openHistory: { zh: "打开历史版本与回收站", en: "History & Trash" },
+  toggleSplit: { zh: "切换双文档分屏对照", en: "Toggle Dual-Note Split" },
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatUnix(ts: number): string {
+  if (!ts) return "";
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch {
+    return String(ts);
+  }
+}
+
+export default function SettingsModal({
+  open,
+  initialTab = "general",
+  onClose,
+  onVaultRestored,
+  onOpenCompanion,
+  onShowToast,
+}: SettingsModalProps) {
+  const {
+    settings,
+    updateSettings,
+    resetSettings,
+    appTheme,
+    setAppTheme,
+    notebookContextMode,
+    setNotebookContextMode,
+    runners,
+  } = useDocRunStore();
+
+  const isEn = settings.language === "en";
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [recordingAction, setRecordingAction] =
+    useState<ShortcutActionId | null>(null);
+
+  // Backups & Git state
+  const [backups, setBackups] = useState<BackupSnapshot[]>([]);
+  const [backupLabel, setBackupLabel] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
+
+  const [gitStatus, setGitStatus] = useState<GitVaultStatus | null>(null);
+  const [gitCommitMsg, setGitCommitMsg] = useState("docs: sync notes from DocRun");
+  const [gitBusy, setGitBusy] = useState(false);
+  const [gitLog, setGitLog] = useState<string | null>(null);
+
+  // Scanned local system fonts
+  const [systemFonts, setSystemFonts] = useState<SystemFontInfo[]>([]);
+  const [fontsLoading, setFontsLoading] = useState(false);
+  const [fontsError, setFontsError] = useState<string | null>(null);
+  const [fontPickerTarget, setFontPickerTarget] = useState<"ui" | "code" | null>(
+    null
+  );
+  const [fontQuery, setFontQuery] = useState("");
+  const [fontFilter, setFontFilter] = useState<"all" | "cjk" | "mono">("all");
+
+  const scanFonts = useCallback(async (forceToast = false) => {
+    setFontsLoading(true);
+    setFontsError(null);
+    try {
+      const list = await listSystemFonts();
+      setSystemFonts(list);
+      if (forceToast) {
+        onShowToast(
+          list.length > 0
+            ? `已扫描到 ${list.length} 款本机已安装字体`
+            : "未检测到可列出的本机字体"
+        );
+      }
+    } catch (err) {
+      setFontsError(String(err));
+    } finally {
+      setFontsLoading(false);
+    }
+  }, [onShowToast]);
+
+  useEffect(() => {
+    if (open && tab === "appearance" && systemFonts.length === 0 && !fontsLoading) {
+      void scanFonts(false);
+    }
+  }, [open, tab, systemFonts.length, fontsLoading, scanFonts]);
+
+  const filteredSystemFonts = useMemo(() => {
+    const q = fontQuery.trim().toLowerCase();
+    return systemFonts.filter((f) => {
+      if (fontFilter === "cjk" && !f.cjk) return false;
+      if (fontFilter === "mono" && !f.monospace) return false;
+      if (q && !f.family.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [systemFonts, fontQuery, fontFilter]);
+
+  const uiSelectFonts = useMemo(() => {
+    // Prioritize CJK-capable fonts at top for quick Chinese/English selection
+    return [...systemFonts].sort((a, b) => {
+      if (a.cjk !== b.cjk) return a.cjk ? -1 : 1;
+      return a.family.localeCompare(b.family);
+    });
+  }, [systemFonts]);
+
+  const codeSelectFonts = useMemo(() => {
+    return [...systemFonts].sort((a, b) => {
+      if (a.monospace !== b.monospace) return a.monospace ? -1 : 1;
+      return a.family.localeCompare(b.family);
+    });
+  }, [systemFonts]);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setRecordingAction(null);
+    }
+  }, [open, initialTab]);
+
+  const refreshSyncInfo = useCallback(async () => {
+    try {
+      const [b, g] = await Promise.all([vaultListBackups(), vaultGitStatus()]);
+      setBackups(b);
+      setGitStatus(g);
+    } catch {
+      // ignore before vault loads
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && tab === "sync") {
+      void refreshSyncInfo();
+    }
+  }, [open, tab, refreshSyncInfo]);
+
+  // Capture keybinding when recording
+  useEffect(() => {
+    if (!open || !recordingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingAction(null);
+        return;
+      }
+      const formatted = formatShortcutFromEvent(e);
+      if (!formatted) return;
+      updateSettings({
+        keybindings: {
+          ...settings.keybindings,
+          [recordingAction]: formatted,
+        },
+      });
+      setRecordingAction(null);
+      onShowToast(
+        isEn
+          ? `Shortcut updated: ${formatted}`
+          : `快捷键已更新为 ${formatted}`
+      );
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, recordingAction, settings.keybindings, updateSettings, onShowToast, isEn]);
+
+  // Escape to close modal when not recording
+  useEffect(() => {
+    if (!open || recordingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, recordingAction, onClose]);
+
+  if (!open) return null;
+
+  const handleCreateBackup = async () => {
+    setBackupBusy(true);
+    try {
+      const snap = await vaultCreateBackup(
+        backupLabel.trim() || undefined,
+        settings.maxBackups
+      );
+      setBackupLabel("");
+      await refreshSyncInfo();
+      onShowToast(`已创建本地快照：${snap.label}（${snap.file_count} 文件）`);
+    } catch (err) {
+      onShowToast(`备份失败：${String(err)}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreBackup = async (snap: BackupSnapshot) => {
+    setBackupBusy(true);
+    try {
+      await vaultRestoreBackup(snap.id);
+      await onVaultRestored();
+      await refreshSyncInfo();
+      onShowToast(`已还原至快照「${snap.label}」（已自动保存还原前保护快照）`);
+    } catch (err) {
+      onShowToast(`还原失败：${String(err)}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleDeleteBackup = async (id: string) => {
+    try {
+      await vaultDeleteBackup(id);
+      await refreshSyncInfo();
+    } catch (err) {
+      onShowToast(`删除失败：${String(err)}`);
+    }
+  };
+
+  const handleGitInit = async () => {
+    setGitBusy(true);
+    setGitLog(null);
+    try {
+      const res = await vaultGitInit();
+      setGitLog(`${res.summary}\n${res.stdout}\n${res.stderr}`.trim());
+      await refreshSyncInfo();
+      onShowToast(res.summary);
+    } catch (err) {
+      setGitLog(String(err));
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const handleGitSync = async (doPull: boolean, doPush: boolean) => {
+    setGitBusy(true);
+    setGitLog(null);
+    try {
+      const res = await vaultGitSync({
+        commitMessage: gitCommitMsg,
+        doPull,
+        doPush,
+      });
+      setGitLog(`${res.summary}\n${res.stdout}\n${res.stderr}`.trim());
+      if (doPull && res.ok) {
+        await onVaultRestored();
+      }
+      await refreshSyncInfo();
+      onShowToast(res.summary);
+    } catch (err) {
+      setGitLog(String(err));
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
+    {
+      id: "general",
+      label: isEn ? "General & Language" : "通用与语言",
+      icon: <Globe className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "appearance",
+      label: isEn ? "Appearance & Type" : "外观与排版",
+      icon: <Palette className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "editor",
+      label: isEn ? "Editor & Writing" : "编辑器与写作",
+      icon: <Sliders className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "sync",
+      label: isEn ? "Sync & Backup" : "同步与备份",
+      icon: <HardDrive className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "keymaps",
+      label: isEn ? "Keybindings" : "快捷键自定义",
+      icon: <Keyboard className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "sandbox",
+      label: isEn ? "Sandbox & Reader" : "沙箱与阅读器",
+      icon: <Code2 className="h-3.5 w-3.5" />,
+    },
+  ];
+
+  return (
+    <div
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-2 backdrop-blur-sm sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="docrun-popover flex h-[88vh] max-h-[680px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 sm:h-[82vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
+          <div className="flex items-center gap-2">
+            <Settings className="h-4 w-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              {isEn ? "DocRun Settings" : "DocRun 偏好设置"}
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                resetSettings();
+                onShowToast(
+                  isEn ? "Settings reset to defaults" : "已恢复全部默认设置"
+                );
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 px-2 py-1 text-[11px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>{isEn ? "Reset Defaults" : "恢复默认"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body: Left Nav (Desktop) / Horizontal Tabs (Mobile) + Right Content */}
+        <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+          <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-slate-800 bg-slate-900/50 p-2 sm:w-48 sm:flex-col sm:space-y-1 sm:overflow-x-visible sm:border-b-0 sm:border-r sm:p-2.5">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-left text-xs transition sm:w-full sm:gap-2 ${
+                  tab === item.id
+                    ? "bg-sky-500/20 font-medium text-sky-300"
+                    : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-100"
+                }`}
+              >
+                {item.icon}
+                <span className="truncate">{item.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="min-w-0 flex-1 overflow-y-auto p-3.5 text-xs sm:p-5">
+            {/* TAB 1: GENERAL & LANGUAGE */}
+            {tab === "general" && (
+              <div className="space-y-5">
+                <SettingRow
+                  title={isEn ? "Interface Language" : "界面语言"}
+                  desc={
+                    isEn
+                      ? "Switch UI menus, buttons, and status bar language."
+                      : "切换顶部菜单、工具栏、设置与状态栏显示语言。"
+                  }
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {(
+                      [
+                        ["zh-CN", "简体中文"],
+                        ["en", "English"],
+                      ] as const
+                    ).map(([code, label]) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => updateSettings({ language: code })}
+                        className={`rounded-md px-3 py-1 text-xs transition ${
+                          settings.language === code
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Default Editor Mode" : "默认编辑模式"}
+                  desc={
+                    isEn
+                      ? "Choose initial mode when launching DocRun."
+                      : "打开应用时默认进入所见即所得渲染模式或纯 Markdown 源码模式。"
+                  }
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {(
+                      [
+                        ["wysiwyg", isEn ? "WYSIWYG" : "渲染模式"],
+                        ["source", isEn ? "Source" : "纯源码"],
+                      ] as const
+                    ).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => updateSettings({ defaultEditorMode: m })}
+                        className={`rounded-md px-3 py-1 text-xs transition ${
+                          settings.defaultEditorMode === m
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Restore Last Opened Note" : "启动时恢复上次打开的笔记"}
+                  desc={
+                    isEn
+                      ? "Remember your last active note path across launches."
+                      : "下次启动时自动定位到上次正在编辑的笔记。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={settings.restoreLastNote}
+                    onChange={(v) => updateSettings({ restoreLastNote: v })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Show Bottom Status Bar" : "显示底部状态栏"}
+                  desc={
+                    isEn
+                      ? "Displays word count, reading time, writing goal, and theme."
+                      : "显示字数统计、阅读时长、每日写作目标进度与主题切换。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={settings.showStatusBar}
+                    onChange={(v) => updateSettings({ showStatusBar: v })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Daily Writing Goal (chars)" : "每日写作目标字数"}
+                  desc={
+                    isEn
+                      ? "Set 0 to hide the goal progress indicator in status bar."
+                      : "设为 0 则隐藏状态栏目标进度条（默认 1000 字）。"
+                  }
+                >
+                  <input
+                    type="number"
+                    min={0}
+                    max={50000}
+                    step={100}
+                    value={settings.dailyWordGoal}
+                    onChange={(e) =>
+                      updateSettings({
+                        dailyWordGoal: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  />
+                </SettingRow>
+              </div>
+            )}
+
+            {/* TAB 2: APPEARANCE & TYPOGRAPHY */}
+            {tab === "appearance" && (
+              <div className="space-y-5">
+                <div>
+                  <div className="mb-2 text-xs font-semibold text-slate-200">
+                    {isEn ? "Color Theme (8 Presets)" : "全局配色主题（8 款预设）"}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {APP_THEMES.map((t) => {
+                      const active = appTheme === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setAppTheme(t.id)}
+                          className={`flex items-center gap-2 rounded-xl border p-2 text-left transition ${
+                            active
+                              ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                              : "border-slate-800 bg-slate-900/50 text-slate-200 hover:border-slate-700"
+                          }`}
+                        >
+                          <span
+                            className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
+                            style={{ backgroundColor: t.swatchBg }}
+                          >
+                            <span
+                              className="h-2.5 w-2.5 rounded-full"
+                              style={{ backgroundColor: t.swatchAccent }}
+                            />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center justify-between text-[11px] font-medium">
+                              <span className="truncate">{t.name}</span>
+                              {active && <Check className="h-3 w-3 text-sky-400" />}
+                            </span>
+                            <span className="block truncate text-[9px] text-slate-500">
+                              {t.group === "light" ? "浅色" : "深色"}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <SettingRow
+                  title={
+                    isEn
+                      ? `Interface Zoom (${settings.uiZoom}%)`
+                      : `界面缩放（${settings.uiZoom}%）`
+                  }
+                  desc={
+                    isEn
+                      ? "Scale the entire app UI (75% - 150%). Shortcuts: Ctrl+= / Ctrl+- / Ctrl+0."
+                      : "整体缩放应用界面比例（75% - 150%），支持快捷键 Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 还原。"
+                  }
+                >
+                  <div className="flex flex-col items-end gap-1.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={75}
+                        max={150}
+                        step={5}
+                        value={settings.uiZoom}
+                        onChange={(e) =>
+                          updateSettings({ uiZoom: Number(e.target.value) })
+                        }
+                        className="w-36 accent-sky-500"
+                      />
+                      <span className="w-11 text-right font-mono text-xs text-sky-300">
+                        {settings.uiZoom}%
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {[85, 90, 100, 110, 125].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => updateSettings({ uiZoom: pct })}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
+                            settings.uiZoom === pct
+                              ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                              : "border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          }`}
+                        >
+                          {pct}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Interface & Prose Font" : "界面与正文字体"}
+                  desc={
+                    isEn
+                      ? "Choose a preset or pick directly from fonts scanned on your system."
+                      : "可从推荐预设或自动扫描的本机系统字体中直接选择，实时生效。"
+                  }
+                >
+                  <div className="flex flex-col items-end gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={
+                          settings.uiFontFamily === "custom" &&
+                          settings.customUiFont &&
+                          systemFonts.some((f) => f.family === settings.customUiFont)
+                            ? `sys:${settings.customUiFont}`
+                            : settings.uiFontFamily
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val.startsWith("sys:")) {
+                            updateSettings({
+                              uiFontFamily: "custom",
+                              customUiFont: val.slice(4),
+                            });
+                          } else {
+                            updateSettings({
+                              uiFontFamily: val as UiFontPreset,
+                            });
+                          }
+                        }}
+                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      >
+                        <optgroup label={isEn ? "Presets" : "推荐预设"}>
+                          {UI_FONT_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {isEn ? opt.labelEn : opt.labelZh}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {uiSelectFonts.length > 0 && (
+                          <optgroup
+                            label={
+                              isEn
+                                ? `Installed System Fonts (${uiSelectFonts.length})`
+                                : `本机已安装字体（已扫描 ${uiSelectFonts.length} 款）`
+                            }
+                          >
+                            {uiSelectFonts.map((f) => (
+                              <option key={f.family} value={`sys:${f.family}`}>
+                                {f.family}
+                                {f.cjk ? " [中文]" : ""}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (fontPickerTarget === "ui") {
+                            setFontPickerTarget(null);
+                          } else {
+                            setFontPickerTarget("ui");
+                            setFontFilter("all");
+                            setFontQuery("");
+                            if (systemFonts.length === 0) void scanFonts(false);
+                          }
+                        }}
+                        className={`rounded-md border px-2 py-1.5 text-[11px] transition ${
+                          fontPickerTarget === "ui"
+                            ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                            : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                        }`}
+                        title="按名称搜索并可视化预览本机所有字体"
+                      >
+                        {isEn ? "Browse" : "浏览本机"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={fontsLoading}
+                        onClick={() => void scanFonts(true)}
+                        className="rounded-md border border-slate-700 bg-slate-900 p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-sky-300 disabled:opacity-40"
+                        title={
+                          isEn
+                            ? "Rescan installed system fonts"
+                            : "重新扫描系统已安装字体"
+                        }
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${fontsLoading ? "animate-spin" : ""}`}
+                        />
+                      </button>
+                    </div>
+                    {settings.uiFontFamily === "custom" && (
+                      <input
+                        value={settings.customUiFont}
+                        onChange={(e) =>
+                          updateSettings({ customUiFont: e.target.value })
+                        }
+                        placeholder={
+                          isEn
+                            ? "e.g. HarmonyOS Sans SC, MiSans"
+                            : "输入或从上方选择本机字体名，如 MiSans"
+                        }
+                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    )}
+                    <div
+                      className="max-w-[290px] truncate text-[11px] text-slate-400"
+                      style={{ fontFamily: resolveUiFontStack(settings) }}
+                    >
+                      {isEn
+                        ? "Preview: The quick brown fox 12345"
+                        : "预览：工欲善其事，必先利其器 Abc 123"}
+                    </div>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Code & Source Font" : "代码与源码等宽字体"}
+                  desc={
+                    isEn
+                      ? "Applied to source mode, runnable code blocks, and inline code."
+                      : "作用于纯源码模式、可运行代码块、行内代码及文本工具区。"
+                  }
+                >
+                  <div className="flex flex-col items-end gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={
+                          settings.codeFontFamily === "custom" &&
+                          settings.customCodeFont &&
+                          systemFonts.some((f) => f.family === settings.customCodeFont)
+                            ? `sys:${settings.customCodeFont}`
+                            : settings.codeFontFamily
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val.startsWith("sys:")) {
+                            updateSettings({
+                              codeFontFamily: "custom",
+                              customCodeFont: val.slice(4),
+                            });
+                          } else {
+                            updateSettings({
+                              codeFontFamily: val as CodeFontPreset,
+                            });
+                          }
+                        }}
+                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      >
+                        <optgroup label={isEn ? "Presets" : "推荐等宽预设"}>
+                          {CODE_FONT_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {isEn ? opt.labelEn : opt.labelZh}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {codeSelectFonts.length > 0 && (
+                          <optgroup
+                            label={
+                              isEn
+                                ? `Installed System Fonts (${codeSelectFonts.length})`
+                                : `本机已安装字体（等宽优先）`
+                            }
+                          >
+                            {codeSelectFonts.map((f) => (
+                              <option key={f.family} value={`sys:${f.family}`}>
+                                {f.family}
+                                {f.monospace ? " [等宽]" : ""}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (fontPickerTarget === "code") {
+                            setFontPickerTarget(null);
+                          } else {
+                            setFontPickerTarget("code");
+                            setFontFilter("mono");
+                            setFontQuery("");
+                            if (systemFonts.length === 0) void scanFonts(false);
+                          }
+                        }}
+                        className={`rounded-md border px-2 py-1.5 text-[11px] transition ${
+                          fontPickerTarget === "code"
+                            ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                            : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                        }`}
+                        title="按名称搜索并可视化预览本机等宽字体"
+                      >
+                        {isEn ? "Browse" : "浏览本机"}
+                      </button>
+                    </div>
+                    {settings.codeFontFamily === "custom" && (
+                      <input
+                        value={settings.customCodeFont}
+                        onChange={(e) =>
+                          updateSettings({ customCodeFont: e.target.value })
+                        }
+                        placeholder={
+                          isEn
+                            ? "e.g. Maple Mono, Iosevka"
+                            : "输入或从上方选择等宽字体名，如 Ubuntu Sans Mono"
+                        }
+                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    )}
+                    <div
+                      className="max-w-[290px] truncate text-[11px] text-sky-300/90"
+                      style={{ fontFamily: resolveCodeFontStack(settings) }}
+                    >
+                      fn main() =&gt; 0x2A != 42
+                    </div>
+                  </div>
+                </SettingRow>
+
+                {/* Visual Searchable System Font Picker Panel */}
+                {fontPickerTarget && (
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-200">
+                          {fontPickerTarget === "ui"
+                            ? isEn
+                              ? "Pick System Font (Interface & Prose)"
+                              : "选择本机字体（界面与正文）"
+                            : isEn
+                              ? "Pick System Font (Code & Monospace)"
+                              : "选择本机字体（代码与源码）"}
+                        </span>
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                          {filteredSystemFonts.length} / {systemFonts.length}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            ["all", isEn ? "All" : "全部"],
+                            ["cjk", isEn ? "CJK" : "支持中文"],
+                            ["mono", isEn ? "Mono" : "等宽"],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setFontFilter(mode)}
+                            className={`rounded px-2 py-0.5 text-[11px] transition ${
+                              fontFilter === mode
+                                ? "bg-sky-500/20 text-sky-300"
+                                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setFontPickerTarget(null)}
+                          className="ml-1 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                      <input
+                        value={fontQuery}
+                        onChange={(e) => setFontQuery(e.target.value)}
+                        placeholder={
+                          isEn
+                            ? "Search installed fonts..."
+                            : "搜索本机字体名，如 MiSans、Noto、Ubuntu、Mono、Kai..."
+                        }
+                        className="w-full rounded-lg border border-slate-800 bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+
+                    {fontsError && (
+                      <div className="text-[11px] text-rose-400">{fontsError}</div>
+                    )}
+
+                    <div className="max-h-52 overflow-y-auto divide-y divide-slate-800/60 rounded-lg border border-slate-800 bg-slate-900/50">
+                      {fontsLoading ? (
+                        <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>正在扫描系统字体...</span>
+                        </div>
+                      ) : filteredSystemFonts.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-slate-500">
+                          {systemFonts.length === 0
+                            ? "未扫描到系统字体（请确认已重启桌面端 Tauri 后端）"
+                            : "没有匹配的字体，试试切换「全部」或清空关键词"}
+                        </div>
+                      ) : (
+                        filteredSystemFonts.slice(0, 150).map((f) => {
+                          const isSelected =
+                            fontPickerTarget === "ui"
+                              ? settings.uiFontFamily === "custom" &&
+                                settings.customUiFont === f.family
+                              : settings.codeFontFamily === "custom" &&
+                                settings.customCodeFont === f.family;
+                          return (
+                            <button
+                              key={f.family}
+                              type="button"
+                              onClick={() => {
+                                if (fontPickerTarget === "ui") {
+                                  updateSettings({
+                                    uiFontFamily: "custom",
+                                    customUiFont: f.family,
+                                  });
+                                } else {
+                                  updateSettings({
+                                    codeFontFamily: "custom",
+                                    customCodeFont: f.family,
+                                  });
+                                }
+                              }}
+                              className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition ${
+                                isSelected
+                                  ? "bg-sky-500/15 text-sky-200"
+                                  : "text-slate-200 hover:bg-slate-800/70"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 text-xs font-medium">
+                                  <span className="truncate">{f.family}</span>
+                                  {f.cjk && (
+                                    <span className="rounded bg-emerald-500/15 px-1 py-0.2 text-[9px] text-emerald-300">
+                                      中文
+                                    </span>
+                                  )}
+                                  {f.monospace && (
+                                    <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] text-sky-300">
+                                      等宽
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="mt-0.5 truncate text-[12px] text-slate-400"
+                                  style={{ fontFamily: `"${f.family}", sans-serif` }}
+                                >
+                                  {fontPickerTarget === "code"
+                                    ? "const sum = (a, b) => a + b; // 0123456789"
+                                    : "工欲善其事，必先利其器 · DocRun 2026"}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <SettingRow
+                  title={isEn ? `Font Size (${settings.fontSize}px)` : `正文字号（${settings.fontSize}px）`}
+                  desc={isEn ? "Adjust body font size in the editor." : "实时调整编辑器正文字体大小（13px - 22px）。"}
+                >
+                  <input
+                    type="range"
+                    min={13}
+                    max={22}
+                    step={1}
+                    value={settings.fontSize}
+                    onChange={(e) =>
+                      updateSettings({ fontSize: Number(e.target.value) })
+                    }
+                    className="w-36 accent-sky-500"
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? `Line Height (${settings.lineHeight})` : `正文行高（${settings.lineHeight}）`}
+                  desc={isEn ? "Control vertical breathing room between lines." : "控制段落行间距，护眼阅读推荐 1.75 - 1.9。"}
+                >
+                  <input
+                    type="range"
+                    min={1.45}
+                    max={2.1}
+                    step={0.05}
+                    value={settings.lineHeight}
+                    onChange={(e) =>
+                      updateSettings({
+                        lineHeight: Number(Number(e.target.value).toFixed(2)),
+                      })
+                    }
+                    className="w-36 accent-sky-500"
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Editor Column Width" : "正文最大栏宽"}
+                  desc={isEn ? "Keep lines comfortable to scan on wide monitors." : "在宽屏显示器上控制正文阅读宽度。"}
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {(
+                      [
+                        ["narrow", isEn ? "Narrow" : "窄栏"],
+                        ["standard", isEn ? "Standard" : "标准"],
+                        ["wide", isEn ? "Wide" : "宽幅"],
+                        ["full", isEn ? "Full" : "铺满"],
+                      ] as [ContentWidthMode, string][]
+                    ).map(([w, label]) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => updateSettings({ contentWidth: w })}
+                        className={`rounded-md px-2.5 py-1 text-xs transition ${
+                          settings.contentWidth === w
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Prose Font Family" : "正文字体风格"}
+                  desc={isEn ? "Switch between clean sans-serif, book serif, or monospace." : "切换现代无衬线、书籍衬线或等宽排版。"}
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {(
+                      [
+                        ["sans", isEn ? "Sans" : "无衬线"],
+                        ["serif", isEn ? "Serif" : "衬线"],
+                        ["mono", isEn ? "Mono" : "等宽"],
+                      ] as [ProseFontFamily, string][]
+                    ).map(([f, label]) => (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => updateSettings({ fontFamily: f })}
+                        className={`rounded-md px-2.5 py-1 text-xs transition ${
+                          settings.fontFamily === f
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+              </div>
+            )}
+
+            {/* TAB 3: EDITOR */}
+            {tab === "editor" && (
+              <div className="space-y-5">
+                <SettingRow
+                  title={isEn ? "Auto-Save Notes" : "自动保存笔记"}
+                  desc={
+                    isEn
+                      ? "Automatically flush changes to disk via the background worker."
+                      : "开启后编辑停顿自动写入磁盘；关闭后仅在按 Ctrl+S 时保存。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={settings.autoSave}
+                    onChange={(v) => updateSettings({ autoSave: v })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Auto-Save Delay" : "自动保存防抖延迟"}
+                  desc={
+                    isEn
+                      ? "Wait duration after typing stops before saving."
+                      : "停止输入后等待多久触发后台写入。"
+                  }
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {[300, 800, 2000].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        onClick={() => updateSettings({ autoSaveDelayMs: ms })}
+                        className={`rounded-md px-2.5 py-1 font-mono text-xs transition ${
+                          settings.autoSaveDelayMs === ms
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {ms}ms
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Tab Indent Width" : "缩进宽度（空格）"}
+                  desc={isEn ? "Spaces used for indentation in source/code mode." : "源码与列表缩进使用的空格数。"}
+                >
+                  <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+                    {([2, 4] as const).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => updateSettings({ tabSize: sz })}
+                        className={`rounded-md px-3 py-1 font-mono text-xs transition ${
+                          settings.tabSize === sz
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {sz}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Daily Notes Folder" : "学习日记默认目录"}
+                  desc={isEn ? "Folder inside your Vault for Daily Notes." : "点击「日记」时自动创建 YYYY-MM-DD.md 的相对目录。"}
+                >
+                  <input
+                    type="text"
+                    value={settings.dailyDir}
+                    onChange={(e) =>
+                      updateSettings({
+                        dailyDir: e.target.value.replace(/^\/+|\/+$/g, "") || "daily",
+                      })
+                    }
+                    className="w-36 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Web Clippings Folder" : "网页剪藏默认目录"}
+                  desc={isEn ? "Target folder when clipping Reader articles to Vault." : "右侧阅读器「整理到本地」保存剪藏笔记的目录。"}
+                >
+                  <input
+                    type="text"
+                    value={settings.clippingsDir}
+                    onChange={(e) =>
+                      updateSettings({
+                        clippingsDir:
+                          e.target.value.replace(/^\/+|\/+$/g, "") || "clippings",
+                      })
+                    }
+                    className="w-36 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  />
+                </SettingRow>
+              </div>
+            )}
+
+            {/* TAB 4: SYNC & BACKUP */}
+            {tab === "sync" && (
+              <div className="space-y-5">
+                {/* Local Snapshots */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-semibold text-slate-100">
+                      <Archive className="h-4 w-4 text-sky-400" />
+                      <span>
+                        {isEn
+                          ? "Local Vault Snapshots (.docrun/backups)"
+                          : "本地 Vault 快照备份（.docrun/backups）"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span>{isEn ? "Keep max" : "最多保留"}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={settings.maxBackups}
+                        onChange={(e) =>
+                          updateSettings({
+                            maxBackups: Math.max(1, Number(e.target.value) || 10),
+                          })
+                        }
+                        className="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-xs text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mb-3 flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={backupLabel}
+                      onChange={(e) => setBackupLabel(e.target.value)}
+                      placeholder={
+                        isEn
+                          ? "Optional backup note (e.g. before-refactor)..."
+                          : "可选备注（如：重构前快照）..."
+                      }
+                      className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() => void handleCreateBackup()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 disabled:opacity-50"
+                    >
+                      {backupBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Archive className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isEn ? "Backup Now" : "立即创建快照"}</span>
+                    </button>
+                  </div>
+
+                  <div className="mb-3 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      {isEn
+                        ? "Auto-create daily safety backup when opening Vault"
+                        : "打开 Vault 时自动创建每日安全备份"}
+                    </span>
+                    <ToggleSwitch
+                      checked={settings.autoBackupOnOpen}
+                      onChange={(v) => updateSettings({ autoBackupOnOpen: v })}
+                    />
+                  </div>
+
+                  {backups.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-slate-800 py-4 text-center text-[11px] text-slate-500">
+                      {isEn
+                        ? "No snapshots yet. Click 'Backup Now' to protect your notes."
+                        : "暂无本地快照，点击「立即创建快照」保护当前笔记库。"}
+                    </p>
+                  ) : (
+                    <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                      {backups.map((b) => (
+                        <div
+                          key={b.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-slate-200">
+                              {b.label}
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {formatUnix(b.created_at_unix)} · {b.file_count}{" "}
+                              文件 · {formatBytes(b.total_bytes)}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={backupBusy}
+                              onClick={() => void handleRestoreBackup(b)}
+                              className="rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/25"
+                            >
+                              {isEn ? "Restore" : "还原"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteBackup(b.id)}
+                              className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                              title="删除快照"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Git Sync */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-semibold text-slate-100">
+                      <GitBranch className="h-4 w-4 text-emerald-400" />
+                      <span>{isEn ? "Git Repository Sync" : "Git 仓库版本同步"}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void refreshSyncInfo()}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>{isEn ? "Refresh" : "刷新状态"}</span>
+                    </button>
+                  </div>
+
+                  {!gitStatus?.git_available ? (
+                    <p className="text-[11px] text-slate-400">
+                      {isEn
+                        ? "Git CLI not detected on PATH."
+                        : "当前环境未检测到 git 命令（仅桌面端支持本地 Git 同步）。"}
+                    </p>
+                  ) : !gitStatus.is_repo ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-[11px] text-slate-400">
+                        {isEn
+                          ? "Current Vault is not a Git repository yet."
+                          : "当前笔记目录还不是 Git 仓库，可一键初始化并自动配置 .gitignore。"}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={gitBusy}
+                        onClick={() => void handleGitInit()}
+                        className="shrink-0 rounded-md bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30"
+                      >
+                        {isEn ? "Init Git Repo" : "初始化 Git 仓库"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                        <span>
+                          分支：
+                          <strong className="font-mono text-slate-200">
+                            {gitStatus.branch ?? "HEAD"}
+                          </strong>
+                        </span>
+                        <span>
+                          未提交变更：
+                          <strong className="font-mono text-amber-300">
+                            {gitStatus.changed_files.length}
+                          </strong>
+                        </span>
+                        {gitStatus.remote_url ? (
+                          <span className="truncate font-mono text-slate-500">
+                            origin: {gitStatus.remote_url}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">
+                            未配置 origin 远程仓库（可先本地 Commit）
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={gitCommitMsg}
+                          onChange={(e) => setGitCommitMsg(e.target.value)}
+                          placeholder="Commit 提交说明..."
+                          className="min-w-[180px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={gitBusy}
+                          onClick={() => void handleGitSync(false, false)}
+                          className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          仅 Commit
+                        </button>
+                        {gitStatus.remote_url && (
+                          <button
+                            type="button"
+                            disabled={gitBusy}
+                            onClick={() => void handleGitSync(true, true)}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30 disabled:opacity-50"
+                          >
+                            {gitBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <UploadCloud className="h-3.5 w-3.5" />
+                            )}
+                            <span>一键 Pull & Push</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {gitLog && (
+                        <pre className="max-h-28 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                          {gitLog}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* LAN Companion Shortcut */}
+                <section className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/40 p-4">
+                  <div className="flex items-center gap-2.5">
+                    <Wifi className="h-4 w-4 text-sky-400" />
+                    <div>
+                      <div className="font-semibold text-slate-100">
+                        {isEn ? "LAN Desktop Companion Sync" : "局域网桌面伴侣同步"}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {isEn
+                          ? "Open phone/tablet companion access & Syncthing guide."
+                          : "开启局域网伴侣服务，手机/平板免安装直接读写笔记并调用本机沙箱。"}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCompanion();
+                    }}
+                    className="rounded-md bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 hover:bg-sky-500/30"
+                  >
+                    {isEn ? "Configure" : "打开伴侣配置"}
+                  </button>
+                </section>
+              </div>
+            )}
+
+            {/* TAB 5: KEYBINDINGS */}
+            {tab === "keymaps" && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] text-slate-400">
+                    {isEn
+                      ? "Click a shortcut pill and press any Ctrl/Shift/Alt key combination to rebind."
+                      : "点击右侧按键徽章后直接按下新组合键即可录制（按 Esc 取消）。"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSettings({ keybindings: { ...DEFAULT_KEYBINDINGS } })
+                    }
+                    className="text-[11px] text-sky-400 hover:underline"
+                  >
+                    {isEn ? "Reset Keybindings" : "恢复默认快捷键"}
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {(Object.keys(SHORTCUT_LABELS) as ShortcutActionId[]).map(
+                    (actionId) => {
+                      const isRec = recordingAction === actionId;
+                      return (
+                        <div
+                          key={actionId}
+                          className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2"
+                        >
+                          <span className="text-slate-200">
+                            {isEn
+                              ? SHORTCUT_LABELS[actionId].en
+                              : SHORTCUT_LABELS[actionId].zh}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRecordingAction(isRec ? null : actionId)
+                            }
+                            className={`rounded-md border px-2.5 py-1 font-mono text-[11px] transition ${
+                              isRec
+                                ? "border-sky-400 bg-sky-500/25 text-sky-200"
+                                : "border-slate-700 bg-slate-950 text-sky-300 hover:border-sky-500/50"
+                            }`}
+                          >
+                            {isRec
+                              ? isEn
+                                ? "Press keys..."
+                                : "请按下组合键..."
+                              : settings.keybindings[actionId]}
+                          </button>
+                        </div>
+                      );
+                    }
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 6: SANDBOX & READER */}
+            {tab === "sandbox" && (
+              <div className="space-y-5">
+                <SettingRow
+                  title={isEn ? "Default Notebook Context Sharing" : "默认开启 Notebook 串联上下文"}
+                  desc={
+                    isEn
+                      ? "Share variables/tables across code blocks of the same language."
+                      : "同语言代码块自动继承前置变量与 SQL 建表定义。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={notebookContextMode}
+                    onChange={setNotebookContextMode}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Sandbox Timeout (seconds)" : "沙箱单次运行超时（秒）"}
+                  desc={
+                    isEn
+                      ? "Automatically terminate runaway loops after this duration."
+                      : "防止死循环卡死，超时自动终止沙箱进程（3-120 秒）。"
+                  }
+                >
+                  <input
+                    type="number"
+                    min={3}
+                    max={120}
+                    value={settings.sandboxTimeoutSecs}
+                    onChange={(e) =>
+                      updateSettings({
+                        sandboxTimeoutSecs: Math.max(
+                          3,
+                          Math.min(120, Number(e.target.value) || 15)
+                        ),
+                      })
+                    }
+                    className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "Auto-Localize Clipped Images" : "剪藏网页时自动下载图片到本地"}
+                  desc={
+                    isEn
+                      ? "Cache remote images inside Vault so clipped notes work offline."
+                      : "自动将外部文章图片缓存进 Vault 相对目录，防图床失效。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={settings.autoLocalizeImages}
+                    onChange={(v) => updateSettings({ autoLocalizeImages: v })}
+                  />
+                </SettingRow>
+
+                <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3.5">
+                  <div className="mb-2 font-semibold text-slate-200">
+                    {isEn ? "Detected Local Toolchains" : "已探测本机语言工具链"}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {runners.map((r) => (
+                      <span
+                        key={r.id}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-300"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            r.installed ? "bg-emerald-400" : "bg-amber-400"
+                          }`}
+                        />
+                        <span>{r.display_name}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingRow({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 pb-4 last:border-b-0">
+      <div className="min-w-[200px] flex-1">
+        <div className="font-medium text-slate-100">{title}</div>
+        <div className="mt-0.5 text-[11px] text-slate-400">{desc}</div>
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function ToggleSwitch({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+        checked ? "bg-sky-500" : "bg-slate-700"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+          checked ? "translate-x-4.5" : "translate-x-1"
+        }`}
+      />
+    </button>
+  );
+}

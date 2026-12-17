@@ -1,0 +1,8 @@
+id = "bash"
+display_name = "Bash / Shell"
+aliases = ["sh", "shell"]
+file_ext = "sh"
+run = ["bash", "{file}"]
+timeout_secs = 10
+memory_mb = 128
+allow_network = false

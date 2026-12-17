@@ -1,0 +1,3344 @@
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  BookOpen,
+  BookPlus,
+  Calendar,
+  Check,
+  ChevronRight,
+  Code2,
+  Columns2,
+  Copy,
+  FilePlus2,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderTree,
+  GitCompare,
+  Hash,
+  History,
+  LayoutTemplate,
+  Link2,
+  ListTree,
+  Network,
+  Pencil,
+  RefreshCw,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import CommandPalette, { type PaletteAction } from "./components/CommandPalette";
+import CompanionModal from "./components/CompanionModal";
+import ContextMenu, {
+  type ContextMenuItem,
+  type ContextMenuState,
+} from "./components/ContextMenu";
+import CsvEditorModal from "./components/CsvEditorModal";
+import DiffCompareModal from "./components/DiffCompareModal";
+import EncodeDecodeModal, {
+  type EncodeDecodeTab,
+} from "./components/EncodeDecodeModal";
+import GlobalReplaceModal from "./components/GlobalReplaceModal";
+import HistoryTrashModal from "./components/HistoryTrashModal";
+import KnowledgeGraphModal from "./components/KnowledgeGraphModal";
+import LargeFileModal from "./components/LargeFileModal";
+import MacroModal from "./components/MacroModal";
+import MarkdownEditor, {
+  type EditorMode,
+  type EditorSelectionActions,
+  type VaultNoteOption,
+} from "./components/MarkdownEditor";
+import ReaderPane, { type ReaderJumpTarget } from "./components/ReaderPane";
+import SettingsModal from "./components/SettingsModal";
+import TemplatesModal from "./components/TemplatesModal";
+import TextWorkbenchModal, {
+  type WorkbenchTab,
+} from "./components/TextWorkbenchModal";
+import TitleBar, { type WorkspaceViewMode } from "./components/TitleBar";
+import { getToolchainGuide } from "./lib/diagnostics";
+import {
+  dumpBase64TextToBinaryFile,
+  pickBinaryFileAsBase64,
+} from "./lib/encodeDecodeActions";
+import { useT } from "./lib/i18n";
+import { loadSavedMacros, runJsMacro } from "./lib/macros";
+import { matchesShortcut } from "./lib/settings";
+import {
+  APP_THEMES,
+  THEME_BY_ID,
+  syncSystemBarsWithTheme,
+} from "./lib/themes";
+import {
+  createLongPressHandlers,
+  type ContextPointEvent,
+} from "./lib/touch";
+import {
+  exportNoteAsHtml,
+  exportNoteAsMarkdown,
+  exportNoteAsPdf,
+} from "./lib/exporter";
+import {
+  consumeAndroidPendingIntent,
+  createVaultNote,
+  deleteVaultNote,
+  ebookDeleteBook,
+  ebookImportFile,
+  ebookListBooks,
+  fetchAppStatus,
+  fetchRunners,
+  flushVaultSaves,
+  isMobilePlatform,
+  isTauriRuntime,
+  listenVaultChanged,
+  onAndroidIntent,
+  openDefaultVault,
+  openExternalUrl,
+  pickAndImportBookToShelf,
+  pickAndOpenVault,
+  readVaultNote,
+  refreshVault,
+  renameVaultNote,
+  vaultCreateBackup,
+  vaultCreateFolder,
+  vaultGetBacklinks,
+  vaultListTags,
+  vaultResolveWikilink,
+  writeVaultNote,
+  type AndroidIncomingIntent,
+  type BacklinkItem,
+  type EbookBookMeta,
+  type NoteEntry,
+  type TagSummary,
+} from "./lib/ipc";
+import { extractOutline } from "./lib/markdown";
+import { useDocRunStore } from "./store/docrunStore";
+
+type MobileTab = "files" | "editor" | "reader";
+
+function findFirstNote(entries: NoteEntry[]): string | null {
+  for (const e of entries) {
+    if (!e.is_dir) return e.rel_path;
+    const nested = findFirstNote(e.children);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function flattenNotes(entries: NoteEntry[]): VaultNoteOption[] {
+  const out: VaultNoteOption[] = [];
+  const walk = (list: NoteEntry[]) => {
+    for (const e of list) {
+      if (e.is_dir) {
+        walk(e.children);
+      } else {
+        out.push({ relPath: e.rel_path, title: e.title });
+      }
+    }
+  };
+  walk(entries);
+  return out;
+}
+
+function filterTreeBySet(
+  entries: NoteEntry[],
+  allowed: Set<string>
+): NoteEntry[] {
+  const result: NoteEntry[] = [];
+  for (const e of entries) {
+    if (e.is_dir) {
+      const children = filterTreeBySet(e.children, allowed);
+      if (children.length > 0) {
+        result.push({ ...e, children });
+      }
+    } else if (allowed.has(e.rel_path)) {
+      result.push(e);
+    }
+  }
+  return result;
+}
+
+function formatTodayDate(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export default function App() {
+  const {
+    status,
+    runners,
+    vault,
+    activeNotePath,
+    codeOutputs,
+    notebookContextMode,
+    appTheme,
+    settings,
+    setStatus,
+    setRunners,
+    setVault,
+    setActiveNotePath,
+    setAppTheme,
+  } = useDocRunStore();
+  const { t } = useT();
+
+  const [mobileTab, setMobileTab] = useState<MobileTab>("editor");
+  const [showSidebar, setShowSidebar] = useState(true);
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
+    if (typeof localStorage === "undefined") return "split";
+    const saved = localStorage.getItem("docrun_workspace_view_v1");
+    return saved === "editor" || saved === "split" || saved === "reader"
+      ? saved
+      : "split";
+  });
+  const showReader = workspaceView !== "editor";
+  const setShowReader = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setWorkspaceView((cur) => {
+        const curVisible = cur !== "editor";
+        const target = typeof next === "function" ? next(curVisible) : next;
+        if (!target) return "editor";
+        return cur === "reader" ? "reader" : "split";
+      });
+    },
+    []
+  );
+
+  // Resizable desktop pane widths (persisted to localStorage)
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return 256;
+    const n = Number(localStorage.getItem("docrun_sidebar_width_v1"));
+    return Number.isFinite(n) && n >= 180 && n <= 440 ? n : 256;
+  });
+  const [readerWidthPct, setReaderWidthPct] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return 48;
+    const n = Number(localStorage.getItem("docrun_reader_pct_v1"));
+    return Number.isFinite(n) && n >= 22 && n <= 78 ? n : 48;
+  });
+  const [draggingPane, setDraggingPane] = useState<null | "sidebar" | "reader">(
+    null
+  );
+  const mainAreaRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("docrun_workspace_view_v1", workspaceView);
+    }
+  }, [workspaceView]);
+
+  useEffect(() => {
+    if (!draggingPane) return;
+    const onMove = (e: MouseEvent) => {
+      if (draggingPane === "sidebar") {
+        const clamped = Math.max(180, Math.min(440, Math.round(e.clientX)));
+        setSidebarWidth(clamped);
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("docrun_sidebar_width_v1", String(clamped));
+        }
+      } else if (draggingPane === "reader" && mainAreaRef.current) {
+        const rect = mainAreaRef.current.getBoundingClientRect();
+        if (rect.width > 0) {
+          const rawPct = ((rect.right - e.clientX) / rect.width) * 100;
+          const clamped = Math.max(22, Math.min(78, Math.round(rawPct * 10) / 10));
+          setReaderWidthPct(clamped);
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem("docrun_reader_pct_v1", String(clamped));
+          }
+        }
+      }
+    };
+    const onUp = () => setDraggingPane(null);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [draggingPane]);
+
+  const [editorMode, setEditorMode] = useState<EditorMode>(
+    settings.defaultEditorMode
+  );
+
+  // Dual-document split-pane editor state
+  const [splitMode, setSplitMode] = useState(false);
+  const [secondaryNotePath, setSecondaryNotePath] = useState<string | null>(null);
+  const [secondaryMarkdown, setSecondaryMarkdown] = useState("");
+  const [secondarySeedMarkdown, setSecondarySeedMarkdown] = useState("");
+  const secondarySaveTimerRef = useRef<number | null>(null);
+  const secondaryNoteRef = useRef<string | null>(null);
+  secondaryNoteRef.current = secondaryNotePath;
+
+  // Multi-tab open notes
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
+
+  // Left sidebar view switcher ("files" | "books") & synced native bookshelf
+  const [sidebarTab, setSidebarTab] = useState<"files" | "books">("files");
+  const [sidebarBooks, setSidebarBooks] = useState<EbookBookMeta[]>([]);
+  const [activeBookId, setActiveBookId] = useState<string | null>(null);
+  const [sidebarBooksBusy, setSidebarBooksBusy] = useState(false);
+  const [booksRefreshNonce, setBooksRefreshNonce] = useState(0);
+
+  const refreshSidebarBooks = useCallback(async () => {
+    try {
+      const list = await ebookListBooks();
+      setSidebarBooks(list);
+    } catch {
+      // ignore before vault opens
+    }
+  }, []);
+
+  const handleOpenBookFromSidebar = useCallback((book: EbookBookMeta) => {
+    setActiveBookId(book.id);
+    setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
+    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setMobileTab("reader");
+  }, []);
+
+  const handleImportBookFromSidebar = useCallback(async () => {
+    setSidebarBooksBusy(true);
+    try {
+      const book = await pickAndImportBookToShelf();
+      if (!book) return;
+      await refreshSidebarBooks();
+      setBooksRefreshNonce((n) => n + 1);
+      handleOpenBookFromSidebar(book);
+      showToast(`已加入书架：《${book.title}》`);
+    } catch (err) {
+      showToast(`导入电子书失败：${String(err)}`);
+    } finally {
+      setSidebarBooksBusy(false);
+    }
+  }, [handleOpenBookFromSidebar, refreshSidebarBooks]);
+
+  const handleDeleteBookFromSidebar = useCallback(
+    async (book: EbookBookMeta) => {
+      try {
+        await ebookDeleteBook(book.id);
+        setSidebarBooks((prev) => prev.filter((b) => b.id !== book.id));
+        if (activeBookId === book.id) {
+          setActiveBookId(null);
+        }
+        setBooksRefreshNonce((n) => n + 1);
+        showToast(`已移出书架：《${book.title}》`);
+      } catch (err) {
+        showToast(`移除电子书失败：${String(err)}`);
+      }
+    },
+    [activeBookId]
+  );
+
+  useEffect(() => {
+    if (!vault?.root) return;
+    void refreshSidebarBooks();
+  }, [vault?.root, refreshSidebarBooks]);
+
+  const [markdown, setMarkdown] = useState("");
+  // Frozen seed passed to WYSIWYG mode so WYSIWYG's own auto-saves NEVER trigger
+  // redundant MarkdownEditor + 100+ NodeView React re-renders while typing.
+  const [editorSeedMarkdown, setEditorSeedMarkdown] = useState("");
+  const [saveState, setSaveState] = useState<"saved" | "dirty" | "saving">(
+    "saved"
+  );
+  const [creatingMode, setCreatingMode] = useState<"note" | "folder" | null>(
+    null
+  );
+  const [newItemName, setNewItemName] = useState("");
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const [scrollToHeading, setScrollToHeading] = useState<number | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [modal, setModal] = useState<"shortcuts" | "about" | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [companionOpen, setCompanionOpen] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [historyTrashOpen, setHistoryTrashOpen] = useState(false);
+  const [historyTrashTab, setHistoryTrashTab] = useState<"history" | "trash">(
+    "history"
+  );
+  const [globalReplaceOpen, setGlobalReplaceOpen] = useState(false);
+  const [textWorkbenchOpen, setTextWorkbenchOpen] = useState(false);
+  const [textWorkbenchTab, setTextWorkbenchTab] =
+    useState<WorkbenchTab>("lines");
+  const [encodeDecodeOpen, setEncodeDecodeOpen] = useState(false);
+  const [encodeDecodeTab, setEncodeDecodeTab] =
+    useState<EncodeDecodeTab>("b64-to-bin");
+  const [encodeDecodeSelectedText, setEncodeDecodeSelectedText] = useState("");
+  const [csvEditorOpen, setCsvEditorOpen] = useState(false);
+  const [largeFileOpen, setLargeFileOpen] = useState(false);
+  const [diffCompareOpen, setDiffCompareOpen] = useState(false);
+  const [diffInitialRightPath, setDiffInitialRightPath] = useState<string | null>(
+    null
+  );
+  const [macroOpen, setMacroOpen] = useState(false);
+  const [draftMacroCode, setDraftMacroCode] = useState<string | null>(null);
+  const [macroListVersion, setMacroListVersion] = useState(0);
+  const [appCtxMenu, setAppCtxMenu] = useState<ContextMenuState | null>(null);
+
+  // Suppress native WebKit/Chromium browser menu ("后退/前进/重新加载/检查元素") outside plain text inputs
+  useEffect(() => {
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+    return () => window.removeEventListener("contextmenu", onGlobalContextMenu);
+  }, []);
+  const [toolchainModalLang, setToolchainModalLang] = useState<string | null>(
+    null
+  );
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [readerJumpTarget, setReaderJumpTarget] =
+    useState<ReaderJumpTarget | null>(null);
+
+  // Knowledge management state (Tags & Backlinks)
+  const [tags, setTags] = useState<TagSummary[]>([]);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [backlinks, setBacklinks] = useState<BacklinkItem[]>([]);
+
+  const focusMode = !showSidebar && !showReader;
+
+  const saveTimerRef = useRef<number | null>(null);
+  const editorFlushRef = useRef<(() => string | null) | null>(null);
+  const editorSelectionRef = useRef<EditorSelectionActions | null>(null);
+  const latestMarkdownRef = useRef(markdown);
+  const activeNoteRef = useRef(activeNotePath);
+  const saveStateRef = useRef(saveState);
+
+  latestMarkdownRef.current = markdown;
+  activeNoteRef.current = activeNotePath;
+  saveStateRef.current = saveState;
+
+  const registerEditorFlush = useCallback(
+    (fn: (() => string | null) | null) => {
+      editorFlushRef.current = fn;
+    },
+    []
+  );
+
+  const registerEditorSelection = useCallback(
+    (actions: EditorSelectionActions | null) => {
+      editorSelectionRef.current = actions;
+    },
+    []
+  );
+
+  const openEncodeDecodeModal = useCallback((tab: EncodeDecodeTab = "b64-to-bin") => {
+    const sel =
+      editorSelectionRef.current?.getSelectedText() ||
+      window.getSelection()?.toString() ||
+      "";
+    setEncodeDecodeSelectedText(sel);
+    setEncodeDecodeTab(tab);
+    setEncodeDecodeOpen(true);
+  }, []);
+
+  const applyExternalMarkdown = useCallback((nextMd: string) => {
+    latestMarkdownRef.current = nextMd;
+    setMarkdown(nextMd);
+    setEditorSeedMarkdown(nextMd);
+  }, []);
+
+  const switchEditorMode = useCallback((nextMode: EditorMode) => {
+    if (nextMode === "source") {
+      const flushedMd = editorFlushRef.current?.();
+      if (flushedMd !== null && flushedMd !== undefined) {
+        latestMarkdownRef.current = flushedMd;
+        setMarkdown(flushedMd);
+      }
+    } else {
+      setEditorSeedMarkdown(latestMarkdownRef.current);
+    }
+    setEditorMode(nextMode);
+  }, []);
+
+  const toggleEditorMode = useCallback(() => {
+    setEditorMode((prev) => {
+      const next: EditorMode = prev === "wysiwyg" ? "source" : "wysiwyg";
+      if (next === "source") {
+        const flushedMd = editorFlushRef.current?.();
+        if (flushedMd !== null && flushedMd !== undefined) {
+          latestMarkdownRef.current = flushedMd;
+          setMarkdown(flushedMd);
+        }
+      } else {
+        setEditorSeedMarkdown(latestMarkdownRef.current);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleMarkDirty = useCallback(() => {
+    if (saveStateRef.current !== "dirty") {
+      saveStateRef.current = "dirty";
+      startTransition(() => {
+        setSaveState("dirty");
+      });
+    }
+  }, []);
+
+  // Sync global app theme to `<html data-theme="...">` & Android/PWA system bars
+  useEffect(() => {
+    document.documentElement.dataset.theme = appTheme;
+    syncSystemBarsWithTheme(appTheme);
+  }, [appTheme]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 2600);
+  }, []);
+
+  const outline = useMemo(() => extractOutline(markdown), [markdown]);
+  const allNotes = useMemo(
+    () => (vault ? flattenNotes(vault.entries) : []),
+    [vault]
+  );
+
+  // Status bar document statistics
+  const docStats = useMemo(() => {
+    const trimmed = markdown.trim();
+    const chars = trimmed.replace(/\s+/g, "").length;
+    const codeBlocks = (markdown.match(/^```/gm) ?? []).length / 2;
+    const readMins = Math.max(1, Math.ceil(chars / 350));
+    return {
+      chars,
+      codeBlocks: Math.floor(codeBlocks),
+      readMins,
+    };
+  }, [markdown]);
+
+  const visibleEntries = useMemo(() => {
+    if (!vault) return [];
+    if (!selectedTag) return vault.entries;
+    const tagObj = tags.find((t) => t.tag === selectedTag);
+    if (!tagObj) return vault.entries;
+    return filterTreeBySet(vault.entries, new Set(tagObj.notes));
+  }, [vault, selectedTag, tags]);
+
+  const refreshKnowledgeMeta = useCallback(async (notePath?: string | null) => {
+    try {
+      const tagList = await vaultListTags();
+      startTransition(() => {
+        setTags(tagList);
+      });
+    } catch {
+      // ignore before vault opens
+    }
+    const target = notePath ?? activeNoteRef.current;
+    if (target) {
+      try {
+        const bls = await vaultGetBacklinks(target);
+        startTransition(() => {
+          setBacklinks(bls);
+        });
+      } catch {
+        startTransition(() => {
+          setBacklinks([]);
+        });
+      }
+    } else {
+      startTransition(() => {
+        setBacklinks([]);
+      });
+    }
+  }, []);
+
+  const flushSave = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const targetPath = activeNoteRef.current;
+    if (!targetPath) return;
+
+    // Pull any pending unsynced WYSIWYG edits immediately before saving
+    const flushedMd = editorFlushRef.current?.();
+    if (flushedMd !== null && flushedMd !== undefined) {
+      latestMarkdownRef.current = flushedMd;
+      setMarkdown(flushedMd);
+    }
+
+    setSaveState("saving");
+    try {
+      await writeVaultNote(targetPath, latestMarkdownRef.current);
+      setSaveState("saved");
+      // Refresh tags & backlinks lazily in background after async SQLite index finishes
+      window.setTimeout(() => {
+        void refreshKnowledgeMeta(targetPath);
+      }, 300);
+    } catch (err) {
+      setErrorBanner(`保存失败: ${String(err)}`);
+      setSaveState("dirty");
+    }
+  }, [refreshKnowledgeMeta]);
+
+  const loadNote = useCallback(
+    async (relPath: string) => {
+      if (saveStateRef.current === "dirty" && activeNoteRef.current) {
+        await flushSave();
+      }
+      try {
+        const content = await readVaultNote(relPath);
+        setActiveNotePath(relPath);
+        setOpenTabs((prev) =>
+          prev.includes(relPath) ? prev : [...prev, relPath]
+        );
+        applyExternalMarkdown(content);
+        setSaveState("saved");
+        setErrorBanner(null);
+        setMobileTab("editor");
+        setWorkspaceView((v) => (v === "reader" ? "editor" : v));
+        window.setTimeout(() => {
+          void refreshKnowledgeMeta(relPath);
+        }, 250);
+      } catch (err) {
+        setErrorBanner(`读取笔记失败: ${String(err)}`);
+      }
+    },
+    [flushSave, refreshKnowledgeMeta, setActiveNotePath]
+  );
+
+  const handleCloseTab = useCallback(
+    async (relPath: string) => {
+      if (activeNoteRef.current === relPath && saveStateRef.current === "dirty") {
+        await flushSave();
+      }
+      setOpenTabs((prev) => {
+        const next = prev.filter((p) => p !== relPath);
+        if (activeNoteRef.current === relPath) {
+          const fallback = next[next.length - 1] ?? null;
+          if (fallback) {
+            void loadNote(fallback);
+          } else {
+            setActiveNotePath(null);
+            applyExternalMarkdown("");
+            void refreshKnowledgeMeta(null);
+          }
+        }
+        return next;
+      });
+    },
+    [flushSave, loadNote, refreshKnowledgeMeta, setActiveNotePath]
+  );
+
+  // Remember last active note for `restoreLastNote`
+  useEffect(() => {
+    if (activeNotePath && typeof localStorage !== "undefined") {
+      try {
+        localStorage.setItem("docrun_last_note_v1", activeNotePath);
+      } catch {
+        // ignore
+      }
+    }
+  }, [activeNotePath]);
+
+  // Initial boot: prioritize opening Vault & first note first; stagger status/runners/tags so startup never stutters
+  useEffect(() => {
+    void openDefaultVault()
+      .then(async (snap) => {
+        setVault(snap);
+        const savedLast =
+          settings.restoreLastNote && typeof localStorage !== "undefined"
+            ? localStorage.getItem("docrun_last_note_v1")
+            : null;
+        const flatPaths = flattenNotes(snap.entries).map((n) => n.relPath);
+        const initialNote =
+          savedLast && flatPaths.includes(savedLast)
+            ? savedLast
+            : findFirstNote(snap.entries);
+        if (initialNote) {
+          const content = await readVaultNote(initialNote);
+          setActiveNotePath(initialNote);
+          setOpenTabs([initialNote]);
+          applyExternalMarkdown(content);
+          setSaveState("saved");
+          window.setTimeout(() => {
+            void refreshKnowledgeMeta(initialNote);
+          }, 350);
+        } else {
+          window.setTimeout(() => {
+            void refreshKnowledgeMeta(null);
+          }, 350);
+        }
+        window.setTimeout(() => {
+          void fetchAppStatus().then((st) => startTransition(() => setStatus(st)));
+          void fetchRunners().then((list) => startTransition(() => setRunners(list)));
+        }, 250);
+
+        // Optional daily auto-backup on vault open
+        if (settings.autoBackupOnOpen && typeof localStorage !== "undefined") {
+          const todayKey = `docrun_autobackup_${formatTodayDate()}`;
+          if (!localStorage.getItem(todayKey)) {
+            localStorage.setItem(todayKey, "1");
+            window.setTimeout(() => {
+              void vaultCreateBackup(
+                `每日自动备份-${formatTodayDate()}`,
+                settings.maxBackups
+              ).catch(() => {});
+            }, 1500);
+          }
+        }
+      })
+      .catch((err) => setErrorBanner(`打开默认 Vault 失败: ${String(err)}`));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // External filesystem live watcher (`notify` -> `"vault-changed"`)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listenVaultChanged(() => {
+      void refreshVault()
+        .then((snap) => {
+          setVault(snap);
+          void refreshKnowledgeMeta();
+          const cur = activeNoteRef.current;
+          if (cur && saveStateRef.current === "saved") {
+            void readVaultNote(cur)
+              .then((diskContent) => {
+                if (diskContent !== latestMarkdownRef.current) {
+                  applyExternalMarkdown(diskContent);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshKnowledgeMeta, setVault]);
+
+  // Handle Android "Open with DocRun" (ACTION_VIEW) and "Share to DocRun" (ACTION_SEND)
+  const handleAndroidIncomingIntent = useCallback(
+    async (incoming: AndroidIncomingIntent) => {
+      try {
+        if (incoming.type === "open_url") {
+          setShowReader(true);
+          setMobileTab("reader");
+          setReaderJumpTarget({ url: incoming.url, nonce: Date.now() });
+          showToast("正在阅读器中打开分享链接...");
+          return;
+        }
+
+        if (incoming.type === "open_ebook") {
+          setShowReader(true);
+          setMobileTab("reader");
+          const book = await ebookImportFile(incoming.cachePath);
+          setReaderJumpTarget({
+            importedBook: book,
+            nonce: Date.now(),
+          });
+          showToast(
+            `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
+          );
+          return;
+        }
+
+        if (incoming.type === "open_file") {
+          const rawName = (incoming.fileName || "外部文档.md").trim();
+          const baseName = rawName
+            .replace(/[/\\:*?"<>|]/g, "_")
+            .replace(/\.(md|markdown|txt)$/i, "");
+          const safeTitle = baseName || "外部文档";
+          const extMatch = rawName.match(/\.([a-z0-9]+)$/i);
+          const ext = extMatch ? extMatch[1].toLowerCase() : "md";
+          let noteBody = incoming.content;
+          if (ext === "csv" || ext === "tsv" || ext === "json") {
+            noteBody = `# ${rawName}\n\n\`\`\`${ext}\n${incoming.content}\n\`\`\`\n`;
+          }
+          const targetRel = `imported/${safeTitle}.md`;
+          try {
+            await createVaultNote(targetRel, noteBody);
+          } catch {
+            // File already exists -> overwrite or create timestamped copy
+            const stamp = new Date()
+              .toISOString()
+              .replace(/[-:T]/g, "")
+              .slice(0, 14);
+            const fallbackRel = `imported/${safeTitle}-${stamp}.md`;
+            await createVaultNote(fallbackRel, noteBody);
+            const snap = await refreshVault();
+            setVault(snap);
+            await loadNote(fallbackRel);
+            setMobileTab("editor");
+            showToast(`已导入并打开：${rawName}`);
+            return;
+          }
+          const snap = await refreshVault();
+          setVault(snap);
+          await loadNote(targetRel);
+          setMobileTab("editor");
+          showToast(`已通过打开方式导入：${rawName}`);
+          return;
+        }
+
+        if (incoming.type === "share_text") {
+          const stamp = new Date()
+            .toISOString()
+            .replace(/[-:T]/g, "")
+            .slice(0, 14);
+          const heading = incoming.title?.trim() || `分享笔记 ${stamp}`;
+          const safeTitle = heading.replace(/[/\\:*?"<>|]/g, "_").slice(0, 40);
+          const targetRel = `imported/${safeTitle}-${stamp}.md`;
+          const body = `# ${heading}\n\n${incoming.text}\n`;
+          await createVaultNote(targetRel, body);
+          const snap = await refreshVault();
+          setVault(snap);
+          await loadNote(targetRel);
+          setMobileTab("editor");
+          showToast(`已保存分享内容到：${safeTitle}`);
+        }
+      } catch (err) {
+        setErrorBanner(`处理外部分享/打开失败: ${String(err)}`);
+      }
+    },
+    [loadNote, setVault, showToast]
+  );
+
+  useEffect(() => {
+    if (!vault) return;
+    const pending = consumeAndroidPendingIntent();
+    if (pending) {
+      void handleAndroidIncomingIntent(pending);
+    }
+    return onAndroidIntent((incoming) => {
+      void handleAndroidIncomingIntent(incoming);
+    });
+  }, [vault, handleAndroidIncomingIntent]);
+
+  // Flush pending edits automatically right before the desktop window closes
+  useEffect(() => {
+    if (!isTauriRuntime() || isMobilePlatform()) return;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        if (saveStateRef.current !== "saved" && activeNoteRef.current) {
+          event.preventDefault();
+          try {
+            await flushSave();
+            await flushVaultSaves();
+          } finally {
+            await getCurrentWindow().destroy();
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [flushSave]);
+
+  // Global safety net: NEVER let any unhandled external <a> click hijack the Tauri WebView window.
+  useEffect(() => {
+    const onGlobalClick = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const anchor = (e.target as HTMLElement | null)?.closest("a");
+      if (!anchor) return;
+      const href = anchor.getAttribute("href")?.trim();
+      if (!href || !/^https?:\/\//i.test(href)) return;
+      e.preventDefault();
+      void openExternalUrl(href);
+    };
+    document.addEventListener("click", onGlobalClick);
+    return () => document.removeEventListener("click", onGlobalClick);
+  }, []);
+
+  const loadSecondaryNote = useCallback(async (relPath: string) => {
+    try {
+      const content = await readVaultNote(relPath);
+      setSecondaryNotePath(relPath);
+      setSecondaryMarkdown(content);
+      setSecondarySeedMarkdown(content);
+    } catch (err) {
+      setErrorBanner(`无法打开分屏笔记 ${relPath}: ${String(err)}`);
+    }
+  }, []);
+
+  const handleToggleSplit = useCallback(() => {
+    setSplitMode((prev) => {
+      const next = !prev;
+      if (next && !secondaryNoteRef.current) {
+        const candidate =
+          allNotes.find((n) => n.relPath !== activeNoteRef.current)?.relPath ??
+          activeNoteRef.current;
+        if (candidate) {
+          void loadSecondaryNote(candidate);
+        }
+      }
+      return next;
+    });
+  }, [allNotes, loadSecondaryNote]);
+
+  const handleSecondaryEditorChange = useCallback(
+    (nextMd: string) => {
+      setSecondaryMarkdown(nextMd);
+      const target = secondaryNoteRef.current;
+      if (!target || !settings.autoSave) return;
+      if (secondarySaveTimerRef.current !== null) {
+        window.clearTimeout(secondarySaveTimerRef.current);
+      }
+      secondarySaveTimerRef.current = window.setTimeout(() => {
+        void writeVaultNote(target, nextMd).catch(() => {});
+      }, settings.autoSaveDelayMs);
+    },
+    [settings.autoSave, settings.autoSaveDelayMs]
+  );
+
+  // Global keyboard shortcuts driven by customizable Keymap settings
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
+      const kb = settings.keybindings;
+      if (
+        matchesShortcut(e, kb.commandPalette) ||
+        ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "p")
+      ) {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (matchesShortcut(e, kb.save)) {
+        e.preventDefault();
+        void flushSave();
+      } else if (matchesShortcut(e, kb.newNote)) {
+        e.preventDefault();
+        setShowSidebar(true);
+        setMobileTab("files");
+        setCreatingMode("note");
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void handlePickVault();
+      } else if (matchesShortcut(e, kb.openSettings)) {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if (matchesShortcut(e, kb.globalReplace)) {
+        e.preventDefault();
+        setGlobalReplaceOpen((v) => !v);
+      } else if (matchesShortcut(e, kb.openTemplates)) {
+        e.preventDefault();
+        setTemplatesOpen((v) => !v);
+      } else if (matchesShortcut(e, kb.openHistory)) {
+        e.preventDefault();
+        setHistoryTrashTab("history");
+        setHistoryTrashOpen((v) => !v);
+      } else if (matchesShortcut(e, kb.toggleSplit)) {
+        e.preventDefault();
+        handleToggleSplit();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        setTextWorkbenchOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        openEncodeDecodeModal("b64-to-bin");
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setCsvEditorOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        setLargeFileOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        setDiffCompareOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setDraftMacroCode(null);
+        setMacroOpen((v) => !v);
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === "=" || e.key === "+")
+      ) {
+        e.preventDefault();
+        const cur = useDocRunStore.getState().settings.uiZoom;
+        const next = Math.min(150, cur + 5);
+        useDocRunStore.getState().updateSettings({ uiZoom: next });
+        showToast(`界面缩放：${next}%`);
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "-") {
+        e.preventDefault();
+        const cur = useDocRunStore.getState().settings.uiZoom;
+        const next = Math.max(75, cur - 5);
+        useDocRunStore.getState().updateSettings({ uiZoom: next });
+        showToast(`界面缩放：${next}%`);
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key === "0"
+      ) {
+        e.preventDefault();
+        useDocRunStore.getState().updateSettings({ uiZoom: 100 });
+        showToast("界面缩放：100%（已还原默认）");
+      } else if (matchesShortcut(e, kb.toggleSidebar)) {
+        e.preventDefault();
+        setShowSidebar((v) => !v);
+      } else if (matchesShortcut(e, kb.toggleReader)) {
+        e.preventDefault();
+        setShowReader((v) => !v);
+      } else if (matchesShortcut(e, kb.toggleMode)) {
+        e.preventDefault();
+        toggleEditorMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flushSave, settings.keybindings, handleToggleSplit]);
+
+  const handleEditorChange = useCallback(
+    (nextMd: string) => {
+      latestMarkdownRef.current = nextMd;
+      startTransition(() => {
+        setMarkdown(nextMd);
+      });
+      setSaveState("dirty");
+
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      if (settings.autoSave) {
+        saveTimerRef.current = window.setTimeout(() => {
+          void flushSave();
+        }, Math.max(150, settings.autoSaveDelayMs));
+      }
+    },
+    [flushSave, settings.autoSave, settings.autoSaveDelayMs]
+  );
+
+  const handleAppendToNote = useCallback(
+    (markdownSnippet: string) => {
+      if (!activeNoteRef.current) {
+        setErrorBanner("请先打开或新建一篇笔记，再进行摘录或克隆代码块。");
+        return;
+      }
+      const base = latestMarkdownRef.current.trimEnd();
+      const nextMd = `${base}\n\n${markdownSnippet.trim()}\n`;
+      setEditorSeedMarkdown(nextMd);
+      handleEditorChange(nextMd);
+    },
+    [handleEditorChange]
+  );
+
+  const handleClipArticleToVault = useCallback(
+    async (
+      relPath: string,
+      clippedMd: string,
+      imageStats?: { savedCount: number; failedCount: number }
+    ) => {
+      if (saveStateRef.current === "dirty") await flushSave();
+      await writeVaultNote(relPath, clippedMd);
+      const snap = await refreshVault();
+      setVault(snap);
+      await loadNote(relPath);
+      const imgSuffix =
+        imageStats && imageStats.savedCount > 0
+          ? `（已本地缓存 ${imageStats.savedCount} 张图片${
+              imageStats.failedCount > 0
+                ? `，${imageStats.failedCount} 张跳过`
+                : ""
+            }）`
+          : "";
+      showToast(`已整理到本地：${relPath}${imgSuffix}`);
+    },
+    [flushSave, loadNote, setVault, showToast]
+  );
+
+  const handleOpenDailyNote = useCallback(async () => {
+    const today = formatTodayDate();
+    const dir = settings.dailyDir.replace(/^\/+|\/+$/g, "") || "daily";
+    const relPath = `${dir}/${today}.md`;
+    try {
+      const existing = await vaultResolveWikilink(relPath);
+      if (existing) {
+        await loadNote(existing);
+        return;
+      }
+      const template = `# ${today} 学习日记\n\n> [!NOTE]\n> 今日学习目标与编程实验记录。\n\n## 今日任务\n\n- [ ] 阅读 1 篇技术教程并试跑示例代码\n- [ ] 整理核心知识点与反链笔记\n\n## 代码草稿箱\n\n\`\`\`python\nprint("Hello, ${today}!")\n\`\`\`\n\n#日记 #学习记录\n`;
+      if (saveStateRef.current === "dirty") await flushSave();
+      const created = await createVaultNote(relPath, template);
+      const snap = await refreshVault();
+      setVault(snap);
+      await loadNote(created.rel_path);
+      showToast(`已创建今日日记：${created.rel_path}`);
+    } catch (err) {
+      setErrorBanner(`打开每日日记失败: ${String(err)}`);
+    }
+  }, [flushSave, loadNote, setVault, showToast]);
+
+  const handleOpenReaderBacklink = useCallback(
+    (target: { articleId?: string; highlightId?: string; url?: string }) => {
+      setShowReader(true);
+      setMobileTab("reader");
+      setReaderJumpTarget({
+        articleId: target.articleId,
+        highlightId: target.highlightId,
+        url: target.url,
+        nonce: Date.now(),
+      });
+    },
+    []
+  );
+
+  const handleOpenWikilink = useCallback(
+    async (target: string) => {
+      try {
+        const resolved = await vaultResolveWikilink(target);
+        if (resolved) {
+          await loadNote(resolved);
+          return;
+        }
+        const clean = target.replace(/\.md$/i, "").trim();
+        if (!clean) return;
+        if (window.confirm(`笔记 “${clean}” 尚不存在，是否立即新建并打开？`)) {
+          if (saveStateRef.current === "dirty") await flushSave();
+          const created = await createVaultNote(clean);
+          const snap = await refreshVault();
+          setVault(snap);
+          await loadNote(created.rel_path);
+          showToast(`已新建双链笔记：${created.rel_path}`);
+        }
+      } catch (err) {
+        setErrorBanner(`双链跳转失败: ${String(err)}`);
+      }
+    },
+    [flushSave, loadNote, setVault, showToast]
+  );
+
+  const handlePickVault = async () => {
+    try {
+      if (saveStateRef.current === "dirty") await flushSave();
+      const snap = await pickAndOpenVault();
+      if (!snap) return;
+      setVault(snap);
+      setSelectedTag(null);
+      setOpenTabs([]);
+      void fetchRunners().then(setRunners);
+      const first = findFirstNote(snap.entries);
+      if (first) {
+        await loadNote(first);
+      } else {
+        setActiveNotePath(null);
+        applyExternalMarkdown("");
+        void refreshKnowledgeMeta(null);
+      }
+    } catch (err) {
+      setErrorBanner(`切换文件夹失败: ${String(err)}`);
+    }
+  };
+
+  const handleRefreshVault = async () => {
+    try {
+      const snap = await refreshVault();
+      setVault(snap);
+      void refreshKnowledgeMeta();
+      void fetchRunners().then(setRunners);
+    } catch (err) {
+      setErrorBanner(`刷新目录失败: ${String(err)}`);
+    }
+  };
+
+  const handleCreateItemSubmit = async () => {
+    const trimmed = newItemName.trim();
+    const mode = creatingMode;
+    if (!trimmed || !mode) {
+      setCreatingMode(null);
+      return;
+    }
+    try {
+      if (mode === "folder") {
+        await vaultCreateFolder(trimmed);
+        const snap = await refreshVault();
+        setVault(snap);
+        showToast(`已创建文件夹：${trimmed}`);
+      } else {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const created = await createVaultNote(trimmed);
+        const snap = await refreshVault();
+        setVault(snap);
+        await loadNote(created.rel_path);
+      }
+      setCreatingMode(null);
+      setNewItemName("");
+    } catch (err) {
+      setErrorBanner(`创建失败: ${String(err)}`);
+    }
+  };
+
+  const handleCommitRename = async (oldRelPath: string) => {
+    const trimmed = renameDraft.trim();
+    setRenamingPath(null);
+    if (!trimmed) return;
+    const oldDir = oldRelPath.includes("/")
+      ? oldRelPath.slice(0, oldRelPath.lastIndexOf("/") + 1)
+      : "";
+    const nextRel = trimmed.includes("/") ? trimmed : `${oldDir}${trimmed}`;
+    if (nextRel === oldRelPath || `${nextRel}.md` === oldRelPath) return;
+
+    try {
+      if (saveStateRef.current === "dirty" && activeNoteRef.current === oldRelPath) {
+        await flushSave();
+      }
+      const renamed = await renameVaultNote(oldRelPath, nextRel);
+      const snap = await refreshVault();
+      setVault(snap);
+      setOpenTabs((prev) => prev.map((p) => (p === oldRelPath ? renamed : p)));
+      if (activeNoteRef.current === oldRelPath) {
+        setActiveNotePath(renamed);
+      }
+      void refreshKnowledgeMeta(renamed);
+      showToast(`已重命名为 ${renamed}`);
+    } catch (err) {
+      setErrorBanner(`重命名失败: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteNote = async (relPath: string) => {
+    if (!window.confirm(`确定删除本地文件 "${relPath}" 吗？`)) return;
+    try {
+      await deleteVaultNote(relPath);
+      const snap = await refreshVault();
+      setVault(snap);
+      setOpenTabs((prev) => prev.filter((p) => p !== relPath));
+      if (activeNotePath === relPath) {
+        const next = findFirstNote(snap.entries);
+        if (next) {
+          await loadNote(next);
+        } else {
+          setActiveNotePath(null);
+          applyExternalMarkdown("");
+          void refreshKnowledgeMeta(null);
+        }
+      } else {
+        void refreshKnowledgeMeta();
+      }
+    } catch (err) {
+      setErrorBanner(`删除失败: ${String(err)}`);
+    }
+  };
+
+  const activeNoteTitle = useMemo(() => {
+    if (!activeNotePath) return "DocRun-Note";
+    return (
+      activeNotePath
+        .split("/")
+        .pop()
+        ?.replace(/\.md$/i, "") ?? "DocRun-Note"
+    );
+  }, [activeNotePath]);
+
+  const handleExportHtml = useCallback(async () => {
+    if (!activeNotePath) {
+      setErrorBanner("请先打开一篇笔记再导出。");
+      return;
+    }
+    try {
+      const saved = await exportNoteAsHtml({
+        noteTitle: activeNoteTitle,
+        markdown: latestMarkdownRef.current,
+        codeOutputs,
+        includeOutputs: true,
+      });
+      if (saved) showToast(`已导出 HTML：${saved}`);
+    } catch (err) {
+      setErrorBanner(`导出 HTML 失败: ${String(err)}`);
+    }
+  }, [activeNotePath, activeNoteTitle, codeOutputs, showToast]);
+
+  const handleExportMarkdown = useCallback(async () => {
+    if (!activeNotePath) {
+      setErrorBanner("请先打开一篇笔记再导出。");
+      return;
+    }
+    try {
+      const saved = await exportNoteAsMarkdown({
+        noteTitle: activeNoteTitle,
+        markdown: latestMarkdownRef.current,
+        codeOutputs,
+        includeOutputs: true,
+      });
+      if (saved) showToast(`已导出 Markdown：${saved}`);
+    } catch (err) {
+      setErrorBanner(`导出 Markdown 失败: ${String(err)}`);
+    }
+  }, [activeNotePath, activeNoteTitle, codeOutputs, showToast]);
+
+  const handleExportPdf = useCallback(() => {
+    if (!activeNotePath) {
+      setErrorBanner("请先打开一篇笔记再导出 PDF。");
+      return;
+    }
+    switchEditorMode("wysiwyg");
+    window.setTimeout(() => exportNoteAsPdf(), 120);
+  }, [activeNotePath, switchEditorMode]);
+
+  const handleCreateNoteFromText = useCallback(
+    async (title: string, content: string) => {
+      try {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const safe = title.replace(/[\\/:*?"<>|]+/g, "-").trim() || "导出笔记";
+        let rel = `${safe}.md`;
+        try {
+          const created = await createVaultNote(rel, content);
+          rel = created.rel_path;
+        } catch {
+          rel = `${safe}-${String(Date.now()).slice(-4)}.md`;
+          const created = await createVaultNote(rel, content);
+          rel = created.rel_path;
+        }
+        const snap = await refreshVault();
+        setVault(snap);
+        await loadNote(rel);
+        showToast(`已创建新笔记：${rel}`);
+      } catch (err) {
+        setErrorBanner(`创建新笔记失败: ${String(err)}`);
+      }
+    },
+    [flushSave, loadNote, setVault, showToast]
+  );
+
+  const handleApplyTransformedMarkdown = useCallback(
+    (nextText: string) => {
+      setEditorSeedMarkdown(nextText);
+      handleEditorChange(nextText);
+      showToast("已将处理结果应用到当前笔记");
+    },
+    [handleEditorChange, showToast]
+  );
+
+  const handleDirectBinaryToBase64 = useCallback(async () => {
+    try {
+      const res = await pickBinaryFileAsBase64();
+      if (res.cancelled) return;
+      if (res.base64 !== undefined) {
+        const cur = editorFlushRef.current?.() ?? latestMarkdownRef.current;
+        const next = cur ? `${cur}\n${res.base64}` : res.base64;
+        setEditorSeedMarkdown(next);
+        handleEditorChange(next);
+      }
+      showToast(res.summary);
+    } catch (err) {
+      setErrorBanner(`二进制转 Base64 失败：${String(err)}`);
+    }
+  }, [handleEditorChange, showToast]);
+
+  const handleDirectBase64ToBinary = useCallback(async () => {
+    try {
+      const sel =
+        editorSelectionRef.current?.getSelectedText().trim() ||
+        window.getSelection()?.toString().trim() ||
+        "";
+      const cur = editorFlushRef.current?.() ?? latestMarkdownRef.current;
+      const res = await dumpBase64TextToBinaryFile(sel || cur);
+      if (res.cancelled) return;
+      showToast(res.summary);
+    } catch (err) {
+      setErrorBanner(`Base64 转二进制失败：${String(err)}`);
+    }
+  }, [showToast]);
+
+  const paletteActions: PaletteAction[] = useMemo(
+    () => {
+      void macroListVersion;
+      const savedMacros = loadSavedMacros();
+      return [
+      {
+        id: "new-note",
+        label: "新建 Markdown 笔记",
+        hint: "Ctrl+N",
+        icon: "new",
+        run: () => {
+          setShowSidebar(true);
+          setMobileTab("files");
+          setCreatingMode("note");
+        },
+      },
+      {
+        id: "daily-note",
+        label: "打开或创建今日学习日记",
+        icon: "new",
+        run: () => void handleOpenDailyNote(),
+      },
+      {
+        id: "open-graph",
+        label: "打开双链知识图谱",
+        icon: "focus",
+        run: () => setGraphOpen(true),
+      },
+      {
+        id: "toggle-mode",
+        label:
+          editorMode === "wysiwyg"
+            ? "切换至纯 Markdown 源码模式"
+            : "切换至所见即所得渲染模式",
+        hint: "Ctrl+/",
+        icon: "mode",
+        run: toggleEditorMode,
+      },
+      {
+        id: "toggle-reader",
+        label: showReader ? "隐藏右侧阅读器" : "显示右侧阅读器",
+        hint: "Ctrl+\\",
+        icon: "reader",
+        run: () => setShowReader((v) => !v),
+      },
+      {
+        id: "focus-mode",
+        label: focusMode ? "退出专注写作模式" : "进入专注写作模式",
+        icon: "focus",
+        run: () => {
+          if (focusMode) {
+            setShowSidebar(true);
+            setShowReader(true);
+          } else {
+            setShowSidebar(false);
+            setShowReader(false);
+          }
+        },
+      },
+      {
+        id: "export-html",
+        label: "导出当前笔记为独立 HTML",
+        icon: "html",
+        run: () => void handleExportHtml(),
+      },
+      {
+        id: "export-md",
+        label: "导出当前 Markdown（附带最新代码运行输出）",
+        icon: "md",
+        run: () => void handleExportMarkdown(),
+      },
+      {
+        id: "export-pdf",
+        label: "打印 / 导出当前笔记为 PDF",
+        icon: "pdf",
+        run: handleExportPdf,
+      },
+      {
+        id: "open-settings",
+        label: "打开偏好设置（语言 / 排版 / 备份 / Git 同步 / 快捷键）",
+        hint: settings.keybindings.openSettings,
+        icon: "focus",
+        run: () => setSettingsOpen(true),
+      },
+      {
+        id: "open-templates",
+        label: "从模板库新建或插入笔记模板",
+        hint: settings.keybindings.openTemplates,
+        icon: "new",
+        run: () => setTemplatesOpen(true),
+      },
+      {
+        id: "global-replace",
+        label: "跨文档全局查找与替换（支持正则）",
+        hint: settings.keybindings.globalReplace,
+        icon: "focus",
+        run: () => setGlobalReplaceOpen(true),
+      },
+      {
+        id: "history-trash",
+        label: "查看文档历史版本与回收站",
+        hint: settings.keybindings.openHistory,
+        icon: "focus",
+        run: () => {
+          setHistoryTrashTab("history");
+          setHistoryTrashOpen(true);
+        },
+      },
+      {
+        id: "toggle-split",
+        label: splitMode ? "关闭左右双文档分屏对照" : "开启左右双文档分屏对照",
+        hint: settings.keybindings.toggleSplit,
+        icon: "mode",
+        run: handleToggleSplit,
+      },
+      {
+        id: "text-workbench",
+        label: "文本清洗、行排序去重与批量正则替换",
+        hint: "Ctrl+Shift+E",
+        icon: "focus",
+        run: () => {
+          setTextWorkbenchTab("lines");
+          setTextWorkbenchOpen(true);
+        },
+      },
+      {
+        id: "open-encode-decode",
+        label: "打开编码与解码弹窗（Base64 与二进制互转）",
+        hint: "Ctrl+Shift+B",
+        icon: "mode",
+        run: () => openEncodeDecodeModal("b64-to-bin"),
+      },
+      {
+        id: "direct-bin-to-b64",
+        label: "二进制文件转 Base64（一步直达并插入笔记）",
+        icon: "mode",
+        run: () => void handleDirectBinaryToBase64(),
+      },
+      {
+        id: "direct-b64-to-bin",
+        label: "Base64 转二进制文件（一步另存为）",
+        icon: "mode",
+        run: () => void handleDirectBase64ToBinary(),
+      },
+      {
+        id: "csv-editor",
+        label: "表格数据单元格编辑器（筛选 / 排序 / 统计）",
+        hint: "Ctrl+Shift+G",
+        icon: "mode",
+        run: () => setCsvEditorOpen(true),
+      },
+      {
+        id: "large-file",
+        label: "超大文件流式查看与批处理（分块 / 转码 / 拆分合并）",
+        hint: "Ctrl+Shift+L",
+        icon: "focus",
+        run: () => setLargeFileOpen(true),
+      },
+      {
+        id: "diff-compare",
+        label: "文档同步对比与逐块合并",
+        hint: "Ctrl+Shift+D",
+        icon: "mode",
+        run: () => setDiffCompareOpen(true),
+      },
+      {
+        id: "macro-studio",
+        label: "自动化宏脚本工作室",
+        hint: "Ctrl+Shift+M",
+        icon: "focus",
+        run: () => {
+          setDraftMacroCode(null);
+          setMacroOpen(true);
+        },
+      },
+      ...savedMacros.map(
+        (m): PaletteAction => ({
+          id: `run-macro-${m.id}`,
+          label: `运行宏：${m.name}（${m.description}）`,
+          hint: "宏脚本",
+          icon: "focus",
+          run: () => {
+            const current = editorFlushRef.current?.() ?? latestMarkdownRef.current;
+            const res = runJsMacro(m.code, current);
+            if (!res.ok) {
+              setErrorBanner(`宏「${m.name}」执行失败：${res.error}`);
+              return;
+            }
+            if (res.changed) {
+              handleApplyTransformedMarkdown(res.outputText);
+            }
+            showToast(
+              res.logs.length > 0
+                ? `宏「${m.name}」：${res.logs[res.logs.length - 1]}`
+                : `宏「${m.name}」执行完成 (${res.elapsedMs} ms)`
+            );
+          },
+        })
+      ),
+      {
+        id: "shortcuts",
+        label: "查看全部快捷键一览",
+        icon: "keys",
+        run: () => setModal("shortcuts"),
+      },
+      ...APP_THEMES.map(
+        (themeOpt): PaletteAction => ({
+          id: `theme-${themeOpt.id}`,
+          label: `切换配色主题：${themeOpt.name}（${themeOpt.description}）`,
+          hint: appTheme === themeOpt.id ? "当前" : undefined,
+          icon: "focus",
+          run: () => setAppTheme(themeOpt.id),
+        })
+      ),
+      ];
+    },
+    [
+      appTheme,
+      editorMode,
+      focusMode,
+      handleApplyTransformedMarkdown,
+      handleDirectBase64ToBinary,
+      handleDirectBinaryToBase64,
+      handleExportHtml,
+      handleExportMarkdown,
+      handleExportPdf,
+      handleOpenDailyNote,
+      handleToggleSplit,
+      macroListVersion,
+      setAppTheme,
+      settings.keybindings,
+      showReader,
+      showToast,
+      splitMode,
+    ]
+  );
+
+  const toggleDirCollapse = (dirPath: string) => {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  const collectAllDirPaths = useCallback((entries: NoteEntry[]): string[] => {
+    const out: string[] = [];
+    const walk = (list: NoteEntry[]) => {
+      for (const e of list) {
+        if (e.is_dir) {
+          out.push(e.rel_path);
+          walk(e.children);
+        }
+      }
+    };
+    walk(entries);
+    return out;
+  }, []);
+
+  const handleDuplicateNote = useCallback(
+    async (relPath: string) => {
+      try {
+        const content = await readVaultNote(relPath);
+        const base = relPath.replace(/\.md$/i, "");
+        let target = `${base}-副本.md`;
+        try {
+          const created = await createVaultNote(target, content);
+          target = created.rel_path;
+        } catch {
+          target = `${base}-副本-${String(Date.now()).slice(-4)}.md`;
+          const created = await createVaultNote(target, content);
+          target = created.rel_path;
+        }
+        const snap = await refreshVault();
+        setVault(snap);
+        await loadNote(target);
+        showToast(`已创建副本：${target}`);
+      } catch (err) {
+        setErrorBanner(`创建副本失败: ${String(err)}`);
+      }
+    },
+    [loadNote, setVault, showToast]
+  );
+
+  const openNoteContextMenu = (e: ContextPointEvent, entry: NoteEntry) => {
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    const items: ContextMenuItem[] = [
+      {
+        id: "tree-open",
+        label: "打开笔记",
+        icon: <FileText className="h-3.5 w-3.5" />,
+        onClick: () => void loadNote(entry.rel_path),
+      },
+      {
+        id: "tree-split",
+        label: "在右侧分屏对照打开",
+        icon: <Columns2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setSplitMode(true);
+          void loadSecondaryNote(entry.rel_path);
+        },
+      },
+      {
+        id: "tree-diff",
+        label: "与当前笔记差异对比",
+        icon: <GitCompare className="h-3.5 w-3.5" />,
+        disabled: entry.rel_path === activeNotePath,
+        dividerAfter: true,
+        onClick: () => {
+          setDiffInitialRightPath(entry.rel_path);
+          setDiffCompareOpen(true);
+        },
+      },
+      {
+        id: "tree-dup",
+        label: "创建笔记副本",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onClick: () => void handleDuplicateNote(entry.rel_path),
+      },
+      {
+        id: "tree-rename",
+        label: "重命名",
+        icon: <Pencil className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setRenamingPath(entry.rel_path);
+          setRenameDraft(entry.title);
+        },
+      },
+      {
+        id: "tree-copy-wikilink",
+        label: "复制双链引用",
+        icon: <Link2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          void navigator.clipboard.writeText(`[[${entry.title}]]`);
+          showToast(`已复制双链：[[${entry.title}]]`);
+        },
+      },
+      {
+        id: "tree-copy-path",
+        label: "复制相对路径",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        dividerAfter: true,
+        onClick: () => {
+          void navigator.clipboard.writeText(entry.rel_path);
+          showToast(`已复制路径：${entry.rel_path}`);
+        },
+      },
+      {
+        id: "tree-del",
+        label: "移入回收站",
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onClick: () => void handleDeleteNote(entry.rel_path),
+      },
+    ];
+    setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const openFolderContextMenu = (e: ContextPointEvent, entry: NoteEntry) => {
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    const isCollapsed = collapsedDirs.has(entry.rel_path);
+    const items: ContextMenuItem[] = [
+      {
+        id: "dir-new-note",
+        label: "在此文件夹新建笔记",
+        icon: <FilePlus2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setCreatingMode("note");
+          setNewItemName(`${entry.rel_path}/`);
+        },
+      },
+      {
+        id: "dir-new-sub",
+        label: "在此新建子文件夹",
+        icon: <FolderPlus className="h-3.5 w-3.5" />,
+        dividerAfter: true,
+        onClick: () => {
+          setCreatingMode("folder");
+          setNewItemName(`${entry.rel_path}/`);
+        },
+      },
+      {
+        id: "dir-toggle",
+        label: isCollapsed ? "展开文件夹" : "折叠文件夹",
+        icon: <Folder className="h-3.5 w-3.5" />,
+        onClick: () => toggleDirCollapse(entry.rel_path),
+      },
+      {
+        id: "dir-copy-path",
+        label: "复制文件夹路径",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onClick: () => {
+          void navigator.clipboard.writeText(entry.rel_path);
+          showToast(`已复制路径：${entry.rel_path}`);
+        },
+      },
+    ];
+    setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const openSidebarBlankContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const allDirs = collectAllDirPaths(vault?.entries ?? []);
+    const items: ContextMenuItem[] = [
+      {
+        id: "sb-new-note",
+        label: "新建笔记",
+        shortcut: "Ctrl+N",
+        icon: <FilePlus2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setCreatingMode("note");
+          setNewItemName("");
+        },
+      },
+      {
+        id: "sb-new-folder",
+        label: "新建文件夹",
+        icon: <FolderPlus className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setCreatingMode("folder");
+          setNewItemName("");
+        },
+      },
+      {
+        id: "sb-daily",
+        label: "打开今日学习日记",
+        icon: <Calendar className="h-3.5 w-3.5" />,
+        onClick: () => void handleOpenDailyNote(),
+      },
+      {
+        id: "sb-tpl",
+        label: "从模板新建笔记",
+        icon: <LayoutTemplate className="h-3.5 w-3.5" />,
+        dividerAfter: true,
+        onClick: () => setTemplatesOpen(true),
+      },
+      {
+        id: "sb-expand-all",
+        label: "全部展开文件夹",
+        disabled: allDirs.length === 0,
+        onClick: () => setCollapsedDirs(new Set()),
+      },
+      {
+        id: "sb-collapse-all",
+        label: "全部折叠文件夹",
+        disabled: allDirs.length === 0,
+        dividerAfter: true,
+        onClick: () => setCollapsedDirs(new Set(allDirs)),
+      },
+      {
+        id: "sb-refresh",
+        label: "刷新目录树",
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        onClick: () => void handleRefreshVault(),
+      },
+    ];
+    setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const openTabContextMenu = (e: React.MouseEvent, tabPath: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const tabIdx = openTabs.indexOf(tabPath);
+    const title = tabPath.split("/").pop()?.replace(/\.md$/i, "") ?? tabPath;
+    const items: ContextMenuItem[] = [
+      {
+        id: "tab-close",
+        label: "关闭当前标签",
+        onClick: () => void handleCloseTab(tabPath),
+      },
+      {
+        id: "tab-close-others",
+        label: "关闭其他标签",
+        disabled: openTabs.length <= 1,
+        onClick: () => {
+          setOpenTabs([tabPath]);
+          if (activeNotePath !== tabPath) void loadNote(tabPath);
+        },
+      },
+      {
+        id: "tab-close-right",
+        label: "关闭右侧标签",
+        disabled: tabIdx < 0 || tabIdx >= openTabs.length - 1,
+        onClick: () => {
+          const kept = openTabs.slice(0, tabIdx + 1);
+          setOpenTabs(kept);
+          if (activeNotePath && !kept.includes(activeNotePath)) {
+            void loadNote(tabPath);
+          }
+        },
+      },
+      {
+        id: "tab-close-all",
+        label: "关闭全部标签",
+        dividerAfter: true,
+        onClick: () => setOpenTabs([]),
+      },
+      {
+        id: "tab-split",
+        label: "在右侧分屏对照打开",
+        icon: <Columns2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          setSplitMode(true);
+          void loadSecondaryNote(tabPath);
+        },
+      },
+      {
+        id: "tab-diff",
+        label: "与当前笔记差异对比",
+        icon: <GitCompare className="h-3.5 w-3.5" />,
+        disabled: tabPath === activeNotePath,
+        onClick: () => {
+          setDiffInitialRightPath(tabPath);
+          setDiffCompareOpen(true);
+        },
+      },
+      {
+        id: "tab-copy-link",
+        label: "复制双链引用",
+        icon: <Link2 className="h-3.5 w-3.5" />,
+        onClick: () => {
+          void navigator.clipboard.writeText(`[[${title}]]`);
+          showToast(`已复制双链：[[${title}]]`);
+        },
+      },
+    ];
+    setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const renderTree = (entries: NoteEntry[], depth = 0) => (
+    <ul className="space-y-0.5">
+      {entries.map((entry) => (
+        <li key={entry.rel_path}>
+          {entry.is_dir ? (
+            <div>
+              <button
+                type="button"
+                onClick={() => toggleDirCollapse(entry.rel_path)}
+                onContextMenu={(e) => openFolderContextMenu(e, entry)}
+                {...createLongPressHandlers((x, y) =>
+                  openFolderContextMenu({ clientX: x, clientY: y }, entry)
+                )}
+                className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-xs font-medium text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+                style={{ paddingLeft: `${depth * 12 + 6}px` }}
+              >
+                <ChevronRight
+                  className={`h-3 w-3 shrink-0 transition-transform duration-200 ${
+                    collapsedDirs.has(entry.rel_path) ? "rotate-0" : "rotate-90"
+                  }`}
+                />
+                <Folder className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                <span className="truncate">{entry.title}</span>
+              </button>
+              {!collapsedDirs.has(entry.rel_path) &&
+                entry.children.length > 0 &&
+                renderTree(entry.children, depth + 1)}
+            </div>
+          ) : renamingPath === entry.rel_path ? (
+            <div
+              className="py-0.5 pr-1"
+              style={{ paddingLeft: `${depth * 12 + 8}px` }}
+            >
+              <input
+                type="text"
+                autoFocus
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onBlur={() => void handleCommitRename(entry.rel_path)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    void handleCommitRename(entry.rel_path);
+                  } else if (e.key === "Escape") {
+                    setRenamingPath(null);
+                  }
+                }}
+                className="w-full rounded border border-sky-500 bg-slate-950 px-2 py-0.5 text-xs text-slate-100 focus:outline-none"
+              />
+            </div>
+          ) : (
+            <div
+              onContextMenu={(e) => openNoteContextMenu(e, entry)}
+              {...createLongPressHandlers((x, y) =>
+                openNoteContextMenu({ clientX: x, clientY: y }, entry)
+              )}
+              className={`group flex items-center justify-between rounded-md pr-1 text-sm transition ${
+                activeNotePath === entry.rel_path
+                  ? "bg-sky-500/15 text-sky-300"
+                  : "text-slate-300 hover:bg-slate-800/60"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => void loadNote(entry.rel_path)}
+                className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left"
+                style={{ paddingLeft: `${depth * 12 + 8}px` }}
+              >
+                <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                <span className="truncate text-xs">{entry.title}</span>
+              </button>
+              <div className="hidden items-center gap-0.5 group-hover:flex">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingPath(entry.rel_path);
+                    setRenameDraft(entry.title);
+                  }}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-sky-300"
+                  title="重命名笔记"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteNote(entry.rel_path)}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                  title="删除笔记"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+
+  const activeToolchainGuide = toolchainModalLang
+    ? getToolchainGuide(toolchainModalLang)
+    : null;
+  const activeToolchainRunner = toolchainModalLang
+    ? runners.find((r) => r.id === toolchainModalLang)
+    : null;
+
+  const copyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(cmd);
+      window.setTimeout(() => setCopiedCmd(null), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div className="docrun-app-shell flex h-full flex-col bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80">
+      {/* Custom Frameless TitleBar with Top-Left Menu */}
+      <TitleBar
+        status={status}
+        activeNotePath={activeNotePath}
+        saveState={saveState}
+        editorMode={editorMode}
+        showSidebar={showSidebar}
+        showReader={showReader}
+        workspaceView={workspaceView}
+        splitMode={splitMode}
+        focusMode={focusMode}
+        appTheme={appTheme}
+        onNewNote={() => {
+          setShowSidebar(true);
+          setMobileTab("files");
+          setCreatingMode("note");
+        }}
+        onOpenDailyNote={() => void handleOpenDailyNote()}
+        onOpenTemplates={() => setTemplatesOpen(true)}
+        onImportEbook={() => {
+          void (async () => {
+            try {
+              const book = await pickAndImportBookToShelf();
+              if (!book) return;
+              setShowReader(true);
+              setMobileTab("reader");
+              setReaderJumpTarget({
+                importedBook: book,
+                nonce: Date.now(),
+              });
+              showToast(
+                `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
+              );
+            } catch (err) {
+              setErrorBanner(`导入电子书失败: ${String(err)}`);
+            }
+          })();
+        }}
+        onOpenVault={() => void handlePickVault()}
+        onRefreshVault={() => void handleRefreshVault()}
+        onSave={() => void flushSave()}
+        onToggleSidebar={() => setShowSidebar((prev) => !prev)}
+        onToggleReader={() => setShowReader((prev) => !prev)}
+        onChangeWorkspaceView={setWorkspaceView}
+        onToggleSplit={handleToggleSplit}
+        onToggleFocusMode={() => {
+          if (focusMode) {
+            setShowSidebar(true);
+            setShowReader(true);
+          } else {
+            setShowSidebar(false);
+            setShowReader(false);
+          }
+        }}
+        onChangeEditorMode={switchEditorMode}
+        onChangeTheme={setAppTheme}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenGlobalReplace={() => setGlobalReplaceOpen(true)}
+        onOpenHistoryTrash={(tab = "history") => {
+          setHistoryTrashTab(tab);
+          setHistoryTrashOpen(true);
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenTextWorkbench={() => {
+          setTextWorkbenchTab("lines");
+          setTextWorkbenchOpen(true);
+        }}
+        onOpenEncodeDecode={() => openEncodeDecodeModal("b64-to-bin")}
+        onOpenCsvEditor={() => setCsvEditorOpen(true)}
+        onOpenLargeFile={() => setLargeFileOpen(true)}
+        onOpenDiffCompare={() => setDiffCompareOpen(true)}
+        onOpenMacros={() => {
+          setDraftMacroCode(null);
+          setMacroOpen(true);
+        }}
+        onOpenGraph={() => setGraphOpen(true)}
+        onOpenCompanion={() => setCompanionOpen(true)}
+        onExportHtml={() => void handleExportHtml()}
+        onExportMarkdown={() => void handleExportMarkdown()}
+        onExportPdf={handleExportPdf}
+        onOpenShortcuts={() => setModal("shortcuts")}
+        onOpenAbout={() => setModal("about")}
+      />
+
+      {errorBanner && (
+        <div className="docrun-no-print flex items-center justify-between border-b border-rose-500/30 bg-rose-500/15 px-4 py-1.5 text-xs text-rose-200">
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="underline"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {toast && (
+        <div className="docrun-no-print docrun-popover docrun-toast-in fixed bottom-16 right-4 z-50 rounded-xl border border-emerald-500/40 px-3.5 py-2 text-xs text-emerald-200 shadow-lg backdrop-blur lg:bottom-8 lg:right-5">
+          {toast}
+        </div>
+      )}
+
+      {/* Main Responsive Workspace */}
+      <main className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Transparent pointer shield while dragging split dividers (prevents iframe/editor stealing mousemove) */}
+        {draggingPane && (
+          <div className="fixed inset-0 z-50 cursor-col-resize select-none" />
+        )}
+
+        {/* Left Sidebar: Vault Files, Tags, Outline & Toolchains */}
+        <aside
+          style={{ "--dr-sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
+          className={`docrun-no-print docrun-sidebar ${
+            mobileTab === "files"
+              ? "flex"
+              : showSidebar
+                ? "hidden lg:flex"
+                : "hidden"
+          } w-full shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/75 lg:w-[var(--dr-sidebar-w)]`}
+        >
+          {/* Vault Header + Actions */}
+          <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+              <FolderTree className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span className="truncate" title={vault?.root}>
+                {vault?.name ?? "Vault"}
+              </span>
+            </div>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setCreatingMode((m) => (m === "note" ? null : "note"))
+                }
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="新建 Markdown 笔记"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setCreatingMode((m) => (m === "folder" ? null : "folder"))
+                }
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="新建子文件夹"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setTemplatesOpen(true)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                title="从模板库新建笔记"
+              >
+                <LayoutTemplate className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setHistoryTrashTab("trash");
+                  setHistoryTrashOpen(true);
+                }}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="文档版本历史与回收站"
+              >
+                <History className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenDailyNote()}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300"
+                title="打开/新建今日学习日记"
+              >
+                <Calendar className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setGraphOpen(true)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                title="查看双链知识图谱"
+              >
+                <Network className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePickVault()}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="打开其他本地文件夹"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRefreshVault()}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                title="刷新目录与索引"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Sidebar Mode Switcher: Vault Notes | E-Book Bookshelf */}
+          <div className="flex items-center gap-1 border-b border-slate-800/80 px-2.5 py-1.5">
+            <button
+              type="button"
+              onClick={() => setSidebarTab("files")}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition ${
+                sidebarTab === "files"
+                  ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30"
+                  : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+              }`}
+            >
+              <FolderTree className="h-3.5 w-3.5" />
+              <span>笔记</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarTab("books");
+                void refreshSidebarBooks();
+              }}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition ${
+                sidebarTab === "books"
+                  ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/30"
+                  : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>书架</span>
+              {sidebarBooks.length > 0 && (
+                <span className="rounded-full bg-slate-800/90 px-1.5 py-0.2 text-[10px] leading-tight text-slate-300">
+                  {sidebarBooks.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {sidebarTab === "books" ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex items-center justify-between border-b border-slate-800/70 px-2.5 py-2">
+                <button
+                  type="button"
+                  disabled={sidebarBooksBusy}
+                  onClick={() => void handleImportBookFromSidebar()}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                >
+                  <BookPlus className="h-3.5 w-3.5" />
+                  <span>{sidebarBooksBusy ? "正在导入..." : "导入 EPUB / AZW3"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void refreshSidebarBooks()}
+                  className="ml-1.5 rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                  title="刷新书架"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+                {sidebarBooks.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
+                    <BookOpen className="mb-2 h-7 w-7 text-emerald-400/50" />
+                    <p className="text-xs font-medium text-slate-300">书架还是空的</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                      导入 EPUB、AZW3 或 MOBI 电子书，点击即可在右侧直接原版阅读。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {sidebarBooks.map((book) => {
+                      const isActive = book.id === activeBookId && showReader;
+                      const overallPct =
+                        book.chapter_count > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                ((book.current_chapter + book.current_progress) /
+                                  book.chapter_count) *
+                                  100
+                              )
+                            )
+                          : 0;
+                      return (
+                        <div
+                          key={book.id}
+                          className={`group relative flex items-center gap-2.5 rounded-lg border p-2 transition ${
+                            isActive
+                              ? "border-sky-500/45 bg-sky-500/15"
+                              : "border-slate-800/80 bg-slate-900/45 hover:border-slate-700 hover:bg-slate-800/50"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleOpenBookFromSidebar(book)}
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                          >
+                            <div className="h-12 w-9 shrink-0 overflow-hidden rounded bg-slate-950 ring-1 ring-slate-800/80">
+                              {book.cover_data_url ? (
+                                <img
+                                  src={book.cover_data_url}
+                                  alt={book.title}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 font-mono text-[9px] font-semibold text-sky-300">
+                                  {book.format}
+                                </div>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-medium text-slate-100">
+                                {book.title}
+                              </div>
+                              <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                                {book.author ? `${book.author} · ` : ""}
+                                第 {book.current_chapter + 1}/{book.chapter_count} 章
+                              </div>
+                              <div className="mt-1.5 flex items-center gap-1.5">
+                                <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800">
+                                  <div
+                                    className="h-full rounded-full bg-sky-400 transition-all"
+                                    style={{ width: `${overallPct}%` }}
+                                  />
+                                </div>
+                                <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                                  {overallPct}%
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteBookFromSidebar(book);
+                            }}
+                            className="shrink-0 rounded p-1 text-slate-500 opacity-0 transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                            title="移出书架"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {creatingMode && (
+                <div className="border-b border-slate-800/80 bg-slate-900/80 p-2.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newItemName}
+                    onChange={(e) => setNewItemName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === "Enter") void handleCreateItemSubmit();
+                      if (e.key === "Escape") {
+                        setCreatingMode(null);
+                        setNewItemName("");
+                      }
+                    }}
+                    placeholder={
+                      creatingMode === "folder"
+                        ? "输入文件夹名 (如 notes/rust)..."
+                        : "输入笔记名 (如 notes/算法)..."
+                    }
+                    className="w-full rounded-md border border-sky-500/50 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {/* Active Tag Filter Banner */}
+              {selectedTag && (
+                <div className="flex items-center justify-between border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                  <span className="truncate">筛选标签：#{selectedTag}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTag(null)}
+                    className="rounded p-0.5 hover:bg-amber-500/20"
+                    title="清除标签筛选"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+
+              {/* File Tree */}
+              <div
+                className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+                onContextMenu={openSidebarBlankContextMenu}
+              >
+                {visibleEntries.length > 0 ? (
+                  renderTree(visibleEntries)
+                ) : (
+                  <p className="px-2 py-4 text-center text-xs text-slate-500">
+                    {selectedTag
+                      ? `没有包含 #${selectedTag} 的笔记`
+                      : "当前文件夹暂无 .md 笔记，点击右上角新建"}
+                  </p>
+                )}
+              </div>
+
+              {/* Vault Tags */}
+              {tags.length > 0 && (
+                <div className="max-h-28 overflow-y-auto border-t border-slate-800/80 px-3 py-2">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <Hash className="h-3.5 w-3.5 text-amber-400" />
+                    <span>标签 ({tags.length})</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {tags.map((t) => (
+                      <button
+                        key={t.tag}
+                        type="button"
+                        onClick={() =>
+                          setSelectedTag((prev) => (prev === t.tag ? null : t.tag))
+                        }
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition ${
+                          selectedTag === t.tag
+                            ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
+                            : "border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+                        }`}
+                      >
+                        <span>#{t.tag}</span>
+                        <span className="text-[10px] text-slate-500">{t.count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Document Outline */}
+              {outline.length > 0 && (
+                <div className="max-h-48 overflow-y-auto border-t border-slate-800/80 px-3 py-2">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <ListTree className="h-3.5 w-3.5" />
+                    <span>大纲</span>
+                  </div>
+                  <ul className="space-y-0.5 text-xs">
+                    {outline.map((h) => (
+                      <li key={`${h.index}-${h.text}`}>
+                        <button
+                          type="button"
+                          title={h.text}
+                          onClick={() => {
+                            switchEditorMode("wysiwyg");
+                            setMobileTab("editor");
+                            setScrollToHeading(h.index);
+                            window.setTimeout(() => setScrollToHeading(null), 150);
+                          }}
+                          className="block w-full truncate rounded px-1.5 py-1 text-left text-slate-400 hover:bg-slate-800/70 hover:text-slate-100"
+                          style={{ paddingLeft: `${(h.level - 1) * 10 + 6}px` }}
+                        >
+                          {h.text}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Installed Runners Status */}
+          <div className="border-t border-slate-800/80 px-3 py-2">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              <span className="flex items-center gap-1.5">
+                <Code2 className="h-3.5 w-3.5" />
+                <span>本地沙箱语言</span>
+              </span>
+              <span className="text-[10px] font-normal normal-case text-slate-500">
+                点击看安装指引
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {runners.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setToolchainModalLang(r.id)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-300 transition hover:border-sky-500/40 hover:text-slate-100"
+                  title={
+                    r.resolved_program
+                      ? `已就绪: ${r.resolved_program}`
+                      : "未在 PATH 检测到，点击查看安装指引"
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      r.installed ? "bg-emerald-400" : "bg-amber-500/80"
+                    }`}
+                  />
+                  {r.id}
+                </button>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        {/* Resizable Drag Divider: Sidebar <-> Main Workspace (Desktop) */}
+        {showSidebar && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动调整侧边栏宽度（双击恢复默认）"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setDraggingPane("sidebar");
+            }}
+            onDoubleClick={() => {
+              setSidebarWidth(256);
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem("docrun_sidebar_width_v1", "256");
+              }
+            }}
+            className="docrun-no-print group relative z-20 -mx-[3px] hidden w-[6px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
+          >
+            <div
+              className={`h-full w-[2px] transition-colors ${
+                draggingPane === "sidebar"
+                  ? "bg-sky-400"
+                  : "bg-transparent group-hover:bg-sky-400/75"
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Main Workspace Container: Editor + Resizable Reader */}
+        <div ref={mainAreaRef} className="flex min-w-0 flex-1 overflow-hidden">
+        {/* Center Pane: Multi-Tab Bar + Dual-Mode Standard Markdown Editor */}
+        <section
+          className={`docrun-print-target ${
+            mobileTab === "editor"
+              ? workspaceView === "reader"
+                ? "flex lg:hidden"
+                : "flex"
+              : workspaceView === "reader"
+                ? "hidden"
+                : "hidden lg:flex"
+          } min-w-0 flex-1 flex-col overflow-hidden`}
+        >
+          {/* Open Note Tabs Bar (Desktop only — mobile switches notes via the Files tab) */}
+          {openTabs.length > 0 && (
+            <div className="docrun-no-print hidden min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1 lg:flex">
+              {openTabs.map((tabPath) => {
+                const isActive = tabPath === activeNotePath;
+                const label =
+                  tabPath
+                    .split("/")
+                    .pop()
+                    ?.replace(/\.md$/i, "") ?? tabPath;
+                return (
+                  <div
+                    key={tabPath}
+                    onContextMenu={(e) => openTabContextMenu(e, tabPath)}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        void handleCloseTab(tabPath);
+                      }
+                    }}
+                    className={`group flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-t-lg border border-b-0 px-2.5 text-xs transition ${
+                      isActive
+                        ? "-mb-px border-slate-800 bg-slate-950 pb-1.5 pt-1 font-medium text-sky-300"
+                        : "border-transparent bg-transparent py-1 text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void loadNote(tabPath)}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
+                      title={tabPath}
+                    >
+                      <FileText className="h-3 w-3 shrink-0 opacity-70" />
+                      <span className="truncate">{label}</span>
+                      {isActive && saveState === "dirty" && (
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCloseTab(tabPath);
+                      }}
+                      className="rounded p-0.5 text-slate-500 opacity-60 hover:bg-slate-800 hover:text-slate-100 group-hover:opacity-100"
+                      title="关闭标签页"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {activeNotePath ? (
+            <div
+              className={
+                splitMode
+                  ? "grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-800/80 xl:grid-cols-2 xl:divide-x xl:divide-y-0"
+                  : "flex min-h-0 flex-1 flex-col"
+              }
+            >
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <MarkdownEditor
+                  noteKey={activeNotePath}
+                  markdown={
+                    editorMode === "source" ? markdown : editorSeedMarkdown
+                  }
+                  mode={editorMode}
+                  onChange={handleEditorChange}
+                  onMarkDirty={handleMarkDirty}
+                  registerFlush={registerEditorFlush}
+                  registerSelectionActions={registerEditorSelection}
+                  scrollToHeadingIndex={scrollToHeading}
+                  availableNotes={allNotes}
+                  backlinks={backlinks}
+                  onOpenReaderBacklink={handleOpenReaderBacklink}
+                  onOpenWikilink={handleOpenWikilink}
+                  onOpenNotePath={loadNote}
+                  onToggleEditorMode={toggleEditorMode}
+                  onOpenTextWorkbench={() => {
+                    setTextWorkbenchTab("lines");
+                    setTextWorkbenchOpen(true);
+                  }}
+                  onOpenBinaryBase64={() => openEncodeDecodeModal("b64-to-bin")}
+                  onOpenCsvEditor={() => setCsvEditorOpen(true)}
+                  onOpenDiffCompare={() => {
+                    setDiffInitialRightPath(null);
+                    setDiffCompareOpen(true);
+                  }}
+                  onOpenMacros={() => {
+                    setDraftMacroCode(null);
+                    setMacroOpen(true);
+                  }}
+                  onShowToast={showToast}
+                />
+              </div>
+
+              {splitMode && (
+                <div className="docrun-no-print flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/75 px-3 py-1 text-xs">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        分屏对照
+                      </span>
+                      <select
+                        value={secondaryNotePath ?? ""}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            void loadSecondaryNote(e.target.value);
+                          }
+                        }}
+                        className="min-w-0 max-w-[220px] truncate rounded border border-slate-700/80 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-200 focus:border-sky-500 focus:outline-none"
+                      >
+                        {allNotes.map((n) => (
+                          <option key={n.relPath} value={n.relPath}>
+                            {n.relPath}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSplitMode(false)}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                      title="关闭分屏"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {secondaryNotePath ? (
+                    <MarkdownEditor
+                      noteKey={`split:${secondaryNotePath}`}
+                      markdown={
+                        editorMode === "source"
+                          ? secondaryMarkdown
+                          : secondarySeedMarkdown
+                      }
+                      mode={editorMode}
+                      onChange={handleSecondaryEditorChange}
+                      availableNotes={allNotes}
+                      onOpenReaderBacklink={handleOpenReaderBacklink}
+                      onOpenWikilink={handleOpenWikilink}
+                      onOpenNotePath={(p) => void loadSecondaryNote(p)}
+                    />
+                  ) : (
+                    <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
+                      选择一篇笔记进行左右对照编辑
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-slate-500">
+              <FileText className="h-10 w-10 opacity-40" />
+              <p className="text-sm">选择或新建一篇标准 Markdown 笔记开始写作</p>
+            </div>
+          )}
+        </section>
+
+        {/* Resizable Drag Divider: Markdown Editor <-> Reader (Desktop Split Mode) */}
+        {workspaceView === "split" && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动自由调节笔记与阅读器宽度（双击恢复 50/50）"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setDraggingPane("reader");
+            }}
+            onDoubleClick={() => {
+              setReaderWidthPct(50);
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem("docrun_reader_pct_v1", "50");
+              }
+            }}
+            className="docrun-no-print group relative z-20 -mx-[4px] hidden w-[8px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
+          >
+            <div
+              className={`h-full w-[2px] transition-colors ${
+                draggingPane === "reader"
+                  ? "bg-sky-400"
+                  : "bg-slate-800/80 group-hover:bg-sky-400/80"
+              }`}
+            />
+            <div
+              className={`pointer-events-none absolute h-10 w-1 rounded-full transition-all ${
+                draggingPane === "reader"
+                  ? "scale-y-125 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]"
+                  : "bg-slate-600/80 group-hover:bg-sky-400"
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Right Pane: SimpRead-style Clean Reader (Split Resizable OR Full-Page Reader Mode) */}
+        <aside
+          style={
+            workspaceView === "split"
+              ? ({ "--dr-reader-w": `${readerWidthPct}%` } as React.CSSProperties)
+              : undefined
+          }
+          className={`docrun-no-print ${
+            mobileTab === "reader"
+              ? showReader
+                ? "flex"
+                : "flex lg:hidden"
+              : showReader
+                ? "hidden lg:flex"
+                : "hidden"
+          } w-full shrink-0 flex-col ${
+            workspaceView === "reader"
+              ? "lg:flex-1"
+              : "border-l border-slate-800/80 lg:w-[var(--dr-reader-w)]"
+          }`}
+        >
+          <ReaderPane
+            vaultRoot={vault?.root ?? null}
+            onAppendToNote={handleAppendToNote}
+            onClipArticleToVault={handleClipArticleToVault}
+            jumpTarget={readerJumpTarget}
+            isFullWidth={workspaceView === "reader"}
+            onToggleFullWidth={() =>
+              setWorkspaceView((v) => (v === "reader" ? "split" : "reader"))
+            }
+            booksRefreshNonce={booksRefreshNonce}
+            onBooksChange={(list, curId) => {
+              setSidebarBooks(list);
+              setActiveBookId(curId);
+            }}
+          />
+        </aside>
+        </div>
+      </main>
+
+      {/* Desktop Bottom Status Bar */}
+      {settings.showStatusBar && (
+        <footer className="docrun-no-print hidden h-6 shrink-0 items-center justify-between border-t border-slate-800/80 bg-slate-900 px-3 text-[11px] text-slate-400 lg:flex">
+          <div className="flex items-center gap-3">
+            <span>
+              {docStats.chars} {t("status.chars")}
+            </span>
+            <span>
+              {docStats.codeBlocks} {t("status.codeBlocks")}
+            </span>
+            <span>
+              {docStats.readMins} {t("status.readMins")}
+            </span>
+            <span>
+              {t("status.backlinks")} {backlinks.length}
+            </span>
+            {settings.dailyWordGoal > 0 && (
+              <span
+                className="inline-flex items-center gap-1.5"
+                title={`${t("status.goal")}: ${docStats.chars} / ${settings.dailyWordGoal}`}
+              >
+                <span>
+                  {t("status.goal")}{" "}
+                  {Math.min(
+                    100,
+                    Math.round((docStats.chars / settings.dailyWordGoal) * 100)
+                  )}
+                  %
+                </span>
+                <span className="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                  <span
+                    className="block h-full bg-sky-400 transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (docStats.chars / settings.dailyWordGoal) * 100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <span>
+              {t("status.notebook")}：
+              {notebookContextMode ? t("status.on") : t("status.off")}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const idx = APP_THEMES.findIndex((th) => th.id === appTheme);
+                const next = APP_THEMES[(idx + 1) % APP_THEMES.length];
+                setAppTheme(next.id);
+              }}
+              className="inline-flex items-center gap-1 rounded px-1 hover:bg-slate-800 hover:text-slate-200"
+              title="点击循环切换全局主题（或在顶部标题栏选择）"
+            >
+              <span
+                className="inline-block h-2 w-2 rounded-full border border-slate-500/60"
+                style={{ backgroundColor: THEME_BY_ID[appTheme].swatchAccent }}
+              />
+              <span>
+                {t("status.theme")}：{THEME_BY_ID[appTheme].name}
+              </span>
+            </button>
+            {status && (
+              <span className="font-mono text-slate-500">
+                {status.sandbox.backend}
+              </span>
+            )}
+          </div>
+        </footer>
+      )}
+
+      {/* Global Command Palette & Full-Text Search (Ctrl+K / Ctrl+P) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        notes={allNotes}
+        tags={tags}
+        actions={paletteActions}
+        onSelectNote={(relPath) => void loadNote(relPath)}
+        onSelectTag={(tag) => {
+          setShowSidebar(true);
+          setMobileTab("files");
+          setSelectedTag(tag);
+        }}
+      />
+
+      {/* Settings Center Modal (`Ctrl+,`) */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onVaultRestored={async () => {
+          const snap = await refreshVault();
+          setVault(snap);
+          void refreshKnowledgeMeta();
+          if (activeNoteRef.current) {
+            try {
+              const disk = await readVaultNote(activeNoteRef.current);
+              applyExternalMarkdown(disk);
+              setSaveState("saved");
+            } catch {
+              const first = findFirstNote(snap.entries);
+              if (first) await loadNote(first);
+            }
+          }
+        }}
+        onOpenCompanion={() => setCompanionOpen(true)}
+        onShowToast={showToast}
+      />
+
+      {/* Note Templates Modal (`Ctrl+Shift+T`) */}
+      <TemplatesModal
+        open={templatesOpen}
+        vaultEntries={vault?.entries ?? []}
+        activeNoteTitle={activeNotePath ? activeNoteTitle : null}
+        activeMarkdown={markdown}
+        onClose={() => setTemplatesOpen(false)}
+        onCreateFromTemplate={async (relPath, content) => {
+          try {
+            if (saveStateRef.current === "dirty") await flushSave();
+            let target = relPath;
+            try {
+              const created = await createVaultNote(target, content);
+              target = created.rel_path;
+            } catch {
+              const suffix = String(Date.now()).slice(-4);
+              target = relPath.replace(/\.md$/i, `-${suffix}.md`);
+              const created = await createVaultNote(target, content);
+              target = created.rel_path;
+            }
+            const snap = await refreshVault();
+            setVault(snap);
+            await loadNote(target);
+            showToast(`已从模板新建：${target}`);
+          } catch (err) {
+            setErrorBanner(`从模板新建失败: ${String(err)}`);
+          }
+        }}
+        onInsertIntoActive={(content) => handleAppendToNote(content)}
+        onSaveAsTemplate={async (tplName, content) => {
+          try {
+            const safe = tplName.replace(/[\\/:*?"<>|]+/g, "-") || "custom";
+            const rel = `templates/${safe}.md`;
+            await writeVaultNote(rel, content);
+            const snap = await refreshVault();
+            setVault(snap);
+            showToast(`已保存为自定义模板：${rel}`);
+          } catch (err) {
+            setErrorBanner(`保存模板失败: ${String(err)}`);
+          }
+        }}
+      />
+
+      {/* Version History & Trash Modal (`Ctrl+Shift+Y`) */}
+      <HistoryTrashModal
+        open={historyTrashOpen}
+        initialTab={historyTrashTab}
+        activeNotePath={activeNotePath}
+        currentMarkdown={markdown}
+        onClose={() => setHistoryTrashOpen(false)}
+        onRestoreNoteContent={(content) => {
+          setEditorSeedMarkdown(content);
+          handleEditorChange(content);
+        }}
+        onTrashRestored={async (restoredRelPath) => {
+          const snap = await refreshVault();
+          setVault(snap);
+          await loadNote(restoredRelPath);
+        }}
+        onShowToast={showToast}
+      />
+
+      {/* Vault Global Search & Replace Modal (`Ctrl+Shift+H`) */}
+      <GlobalReplaceModal
+        open={globalReplaceOpen}
+        onClose={() => setGlobalReplaceOpen(false)}
+        onOpenNote={(relPath) => void loadNote(relPath)}
+        onReplaced={async (report) => {
+          const snap = await refreshVault();
+          setVault(snap);
+          void refreshKnowledgeMeta();
+          if (activeNoteRef.current) {
+            try {
+              const disk = await readVaultNote(activeNoteRef.current);
+              applyExternalMarkdown(disk);
+              setSaveState("saved");
+            } catch {
+              // ignore
+            }
+          }
+          showToast(
+            `全局替换完成：共更新 ${report.files_affected} 篇笔记（${report.total_matches} 处）`
+          );
+        }}
+      />
+
+      {/* Dedicated Encode / Decode & Binary <-> Base64 Popup Window */}
+      <EncodeDecodeModal
+        open={encodeDecodeOpen}
+        initialTab={encodeDecodeTab}
+        initialSelectedText={encodeDecodeSelectedText}
+        fullDocumentText={editorFlushRef.current?.() ?? markdown}
+        onClose={() => setEncodeDecodeOpen(false)}
+        onInsertAtCursor={(txt) => {
+          if (editorSelectionRef.current) {
+            editorSelectionRef.current.insertAtCursor(txt);
+          } else {
+            const cur = editorFlushRef.current?.() ?? latestMarkdownRef.current;
+            handleApplyTransformedMarkdown(cur ? `${cur}\n${txt}` : txt);
+          }
+        }}
+        onReplaceSelectionOrDoc={(txt, hadSel) => {
+          if (hadSel && editorSelectionRef.current?.replaceSelection(txt)) {
+            return;
+          }
+          handleApplyTransformedMarkdown(txt);
+        }}
+        onShowToast={showToast}
+      />
+
+      {/* EmEditor Text Cleaning, Line Ops, Encoding & Batch Replace Workbench */}
+      <TextWorkbenchModal
+        open={textWorkbenchOpen}
+        initialTab={textWorkbenchTab}
+        initialText={editorFlushRef.current?.() ?? markdown}
+        onClose={() => setTextWorkbenchOpen(false)}
+        onApplyToNote={handleApplyTransformedMarkdown}
+        onCreateNoteFromText={(title, content) =>
+          void handleCreateNoteFromText(title, content)
+        }
+        onSendRecordedMacro={(code) => {
+          setTextWorkbenchOpen(false);
+          setDraftMacroCode(code);
+          setMacroOpen(true);
+        }}
+      />
+
+      {/* EmEditor CSV / TSV Cell Editor */}
+      <CsvEditorModal
+        open={csvEditorOpen}
+        initialMarkdown={editorFlushRef.current?.() ?? markdown}
+        onClose={() => setCsvEditorOpen(false)}
+        onInsertIntoNote={(snippet) => handleAppendToNote(snippet)}
+        onCreateNoteFromText={(title, content) =>
+          void handleCreateNoteFromText(title, content)
+        }
+      />
+
+      {/* EmEditor Large File Stream Controller */}
+      <LargeFileModal
+        open={largeFileOpen}
+        onClose={() => setLargeFileOpen(false)}
+        onCreateNoteFromText={(title, content) =>
+          void handleCreateNoteFromText(title, content)
+        }
+      />
+
+      {/* EmEditor Side-by-Side Diff Compare & Merge */}
+      <DiffCompareModal
+        open={diffCompareOpen}
+        activeNotePath={activeNotePath}
+        initialRightNotePath={diffInitialRightPath}
+        currentText={editorFlushRef.current?.() ?? markdown}
+        vaultNotes={allNotes}
+        onClose={() => {
+          setDiffCompareOpen(false);
+          setDiffInitialRightPath(null);
+        }}
+        onApplyLeftText={handleApplyTransformedMarkdown}
+      />
+
+      {/* EmEditor JavaScript Macro Studio */}
+      <MacroModal
+        open={macroOpen}
+        initialText={editorFlushRef.current?.() ?? markdown}
+        draftMacroCode={draftMacroCode}
+        onClose={() => setMacroOpen(false)}
+        onApplyToNote={handleApplyTransformedMarkdown}
+        onMacrosChanged={() => setMacroListVersion((v) => v + 1)}
+      />
+
+      {/* Interactive Vault Knowledge Graph Modal */}
+      <KnowledgeGraphModal
+        open={graphOpen}
+        activeNotePath={activeNotePath}
+        onClose={() => setGraphOpen(false)}
+        onSelectNote={(relPath) => void loadNote(relPath)}
+        onSelectTag={(tag) => {
+          setShowSidebar(true);
+          setMobileTab("files");
+          setSelectedTag(tag);
+        }}
+      />
+
+      {/* LAN Desktop Companion & Cross-Platform Sync Modal */}
+      <CompanionModal
+        open={companionOpen}
+        onClose={() => setCompanionOpen(false)}
+        onCompanionChanged={() => {
+          void fetchAppStatus().then(setStatus);
+          void fetchRunners().then(setRunners);
+        }}
+      />
+
+      {/* Toolchain Install Guide Modal */}
+      {activeToolchainGuide && (
+        <div
+          className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          onClick={() => setToolchainModalLang(null)}
+        >
+          <div
+            className="docrun-popover w-full max-w-lg rounded-xl border border-slate-700/80 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Wrench className="h-4 w-4 text-sky-400" />
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {activeToolchainGuide.displayName} 工具链状态与安装指引
+                </h3>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  activeToolchainRunner?.installed
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                {activeToolchainRunner?.installed ? "已就绪" : "未安装"}
+              </span>
+            </div>
+
+            {activeToolchainRunner?.resolved_program && (
+              <p className="mt-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-1.5 font-mono text-[11px] text-emerald-200">
+                已探测到路径：{activeToolchainRunner.resolved_program}
+              </p>
+            )}
+
+            <p className="mt-2.5 text-xs leading-relaxed text-slate-400">
+              {activeToolchainGuide.note}
+            </p>
+
+            <div className="mt-4 space-y-2.5 text-xs">
+              {(
+                [
+                  ["Ubuntu / Debian", activeToolchainGuide.ubuntu],
+                  ["Arch Linux", activeToolchainGuide.arch],
+                  ["Fedora / RHEL", activeToolchainGuide.fedora],
+                  ...(activeToolchainGuide.official
+                    ? [["官方脚本 / 下载", activeToolchainGuide.official] as const]
+                    : []),
+                ] as const
+              ).map(([distro, cmd]) => (
+                <div
+                  key={distro}
+                  className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>{distro}</span>
+                    <button
+                      type="button"
+                      onClick={() => void copyCommand(cmd)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-400 hover:bg-slate-800"
+                    >
+                      {copiedCmd === cmd ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          <span className="text-emerald-300">已复制</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>复制</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <code className="block break-all font-mono text-[11px] text-slate-200">
+                    {cmd}
+                  </code>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-4 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  void fetchRunners().then(setRunners);
+                  showToast("已重新探测本机工具链");
+                }}
+                className="rounded-md border border-slate-700 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                重新探测 PATH
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolchainModalLang(null)}
+                className="rounded-md bg-sky-500/20 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shortcuts / About Modal */}
+      {modal && (
+        <div
+          className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          onClick={() => setModal(null)}
+        >
+          <div
+            className="docrun-popover w-full max-w-md rounded-xl border border-slate-700/80 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {modal === "shortcuts" ? (
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  快捷键一览
+                </h3>
+                <div className="space-y-1.5 text-xs">
+                  {[
+                    ["Ctrl+K / Ctrl+P", "全局命令面板与全文搜索"],
+                    ["Ctrl+F", "当前笔记内查找与替换"],
+                    ["Ctrl+N", "新建笔记"],
+                    ["Ctrl+O", "打开本地笔记库"],
+                    ["Ctrl+S", "立即保存当前笔记"],
+                    ["Ctrl+/", "切换渲染 / 纯源码模式"],
+                    ["Ctrl+B", "显示 / 隐藏左侧边栏"],
+                    ["Ctrl+\\", "显示 / 隐藏右侧阅读器"],
+                    ["Ctrl+Enter", "在代码块内运行当前代码"],
+                    ["Ctrl+Shift+E", "文本清洗、排序去重与批量正则替换"],
+                    ["Ctrl+Shift+G", "表格数据单元格编辑"],
+                    ["Ctrl+Shift+L", "超大文件流式查看与拆分合并"],
+                    ["Ctrl+Shift+D", "文档同步对比与逐块合并"],
+                    ["Ctrl+Shift+M", "自动化宏脚本工作室"],
+                    ["Alt+拖动 / Ctrl+D", "源码区列块选择与多光标编辑"],
+                    ["Ctrl+F2 / F2", "源码区切换行书签 / 跳转下一书签"],
+                    ["Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 重置全局界面缩放"],
+                    ["/", "在正文唤起快捷插入块菜单"],
+                    ["[[", "在正文唤起双向链接自动补全"],
+                  ].map(([k, desc]) => (
+                    <div
+                      key={k}
+                      className="flex items-center justify-between rounded-md bg-slate-950/60 px-3 py-1.5"
+                    >
+                      <span className="text-slate-300">{desc}</span>
+                      <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                        {k}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs text-slate-300">
+                <h3 className="text-base font-semibold text-slate-100">
+                  DocRun{" "}
+                  <span className="font-mono text-xs font-normal text-sky-400">
+                    v{status?.version ?? "0.1.0"}
+                  </span>
+                </h3>
+                <p className="leading-relaxed text-slate-400">
+                  本地优先的跨端 Markdown 笔记 × 沉浸阅读空间 × 多语言本地沙箱（
+                  <span className="text-sky-300">docrun.ink</span>）。
+                </p>
+                {status && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 font-mono text-[11px] text-slate-300">
+                    <div>平台: {status.sandbox.platform}</div>
+                    <div>沙箱后端: {status.sandbox.backend}</div>
+                    <div>
+                      隔离能力: 文件系统{" "}
+                      {status.sandbox.fs_isolation ? "✓" : "✗"} · 断网隔离{" "}
+                      {status.sandbox.net_isolation ? "✓" : "✗"}
+                    </div>
+                    {status.sandbox.note && (
+                      <div className="mt-1 text-slate-400">
+                        {status.sandbox.note}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="rounded-md bg-sky-500/20 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Sidebar & Tab Context Menu */}
+      <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />
+
+      {/* Mobile Bottom Tab Bar (< 1024px) */}
+      <nav className="docrun-no-print grid h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
+        <button
+          type="button"
+          onClick={() => setMobileTab("files")}
+          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
+            mobileTab === "files" ? "text-sky-400" : "text-slate-400"
+          }`}
+        >
+          <FolderTree
+            className={`h-4 w-4 transition-transform duration-200 ${
+              mobileTab === "files" ? "-translate-y-0.5 scale-110" : "scale-100"
+            }`}
+          />
+          <span className={mobileTab === "files" ? "font-medium" : ""}>目录</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab("editor")}
+          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
+            mobileTab === "editor" ? "text-sky-400" : "text-slate-400"
+          }`}
+        >
+          <FileText
+            className={`h-4 w-4 transition-transform duration-200 ${
+              mobileTab === "editor" ? "-translate-y-0.5 scale-110" : "scale-100"
+            }`}
+          />
+          <span className={mobileTab === "editor" ? "font-medium" : ""}>笔记</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab("reader")}
+          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
+            mobileTab === "reader" ? "text-sky-400" : "text-slate-400"
+          }`}
+        >
+          <BookOpen
+            className={`h-4 w-4 transition-transform duration-200 ${
+              mobileTab === "reader" ? "-translate-y-0.5 scale-110" : "scale-100"
+            }`}
+          />
+          <span className={mobileTab === "reader" ? "font-medium" : ""}>阅读</span>
+        </button>
+      </nav>
+    </div>
+  );
+}

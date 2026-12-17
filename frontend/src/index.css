@@ -1,0 +1,1252 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --docrun-ui-font:
+    "Inter",
+    "Noto Sans CJK SC",
+    "PingFang SC",
+    "Microsoft YaHei",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  --docrun-code-font:
+    "JetBrains Mono",
+    "Fira Code",
+    "Noto Sans Mono CJK SC",
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  font-family: var(--docrun-ui-font);
+
+  /* Semantic surface & elevation tokens (default: Midnight Dark) */
+  --docrun-backdrop: rgba(2, 6, 23, 0.72);
+  --docrun-popover-bg: #0f172a;
+  --docrun-popover-shadow: 0 20px 44px -12px rgba(0, 0, 0, 0.6);
+  --docrun-code-bg: #0b1220;
+  --docrun-code-header: #111b2e;
+  --docrun-inline-code-bg: rgba(30, 41, 59, 0.85);
+  --docrun-inline-code-fg: #7dd3fc;
+
+  /* CodeMirror syntax palette (Midnight Dark) */
+  --cm-meta: #94a3b8;
+  --cm-keyword: #c084fc;
+  --cm-atom: #38bdf8;
+  --cm-number: #fbbf24;
+  --cm-string: #6ee7b7;
+  --cm-regexp: #fb923c;
+  --cm-func: #60a5fa;
+  --cm-var: #e2e8f0;
+  --cm-type: #f5d0fe;
+  --cm-prop: #7dd3fc;
+  --cm-comment: #64748b;
+  --cm-invalid: #fb7185;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--docrun-ui-font);
+  background-color: var(--color-slate-950);
+  color: var(--color-slate-100);
+}
+
+code,
+pre,
+kbd,
+.font-mono {
+  font-family: var(--docrun-code-font) !important;
+}
+
+/* Subtle theme-matched scrollbars (prevents jarring OS gray scrollbars on WebKitGTK) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--color-slate-600) 45%, transparent)
+    transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--color-slate-600) 42%, transparent);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklab, var(--color-slate-500) 68%, transparent);
+}
+
+/* Shared semantic elevation helpers */
+.docrun-modal-backdrop {
+  background-color: var(--docrun-backdrop);
+}
+
+.docrun-popover {
+  background-color: var(--docrun-popover-bg);
+  box-shadow: var(--docrun-popover-shadow);
+}
+
+.docrun-code-surface {
+  background-color: var(--docrun-code-bg);
+}
+
+.docrun-code-header {
+  background-color: var(--docrun-code-header);
+}
+
+/* Standard GFM WYSIWYG Prose Styling (driven by active theme & typography tokens) */
+.docrun-prose-wrap {
+  max-width: var(--docrun-prose-max-width, 768px);
+}
+
+.docrun-prose {
+  color: var(--color-slate-200);
+  font-family: var(--docrun-prose-font, inherit);
+  font-size: var(--docrun-font-size, 15px);
+  line-height: var(--docrun-line-height, 1.75);
+  outline: none;
+}
+
+/* Extended Markdown: ==highlight== & [^footnote] */
+.docrun-prose mark,
+.docrun-prose mark.docrun-md-highlight {
+  background: color-mix(in oklab, var(--color-amber-500) 28%, transparent);
+  color: inherit;
+  padding: 0.04rem 0.25rem;
+  border-radius: 0.25rem;
+  border-bottom: 1.5px solid color-mix(in oklab, var(--color-amber-400) 75%, transparent);
+}
+
+.docrun-prose sup.docrun-footnote-ref {
+  font-size: 0.72em;
+  font-weight: 600;
+  color: var(--color-sky-300);
+  background: color-mix(in oklab, var(--color-sky-500) 14%, transparent);
+  padding: 0.04rem 0.26rem;
+  border-radius: 0.25rem;
+  margin: 0 0.08rem;
+  cursor: pointer;
+}
+
+/* Keep layout/style isolated on editable prose WITHOUT content-visibility: auto,
+   which causes WebKitGTK intrinsic-height thrashing on fast scroll + post-scroll editing. */
+.docrun-prose > * {
+  contain: layout style;
+}
+
+.docrun-prose > .react-renderer {
+  contain: layout style paint;
+}
+
+/* Read-only Reader pane benefits cleanly from content-visibility skipping off-screen blocks */
+.docrun-reader-prose > * {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+
+.docrun-scroll-canvas {
+  overscroll-behavior: contain;
+  overflow-anchor: auto;
+}
+
+.docrun-prose > *:first-child {
+  margin-top: 0;
+}
+
+.docrun-prose h1 {
+  font-size: 1.85rem;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--color-slate-50);
+  margin: 1.4rem 0 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--color-slate-800);
+}
+
+.docrun-prose h2 {
+  font-size: 1.4rem;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--color-slate-100);
+  margin: 1.35rem 0 0.6rem;
+}
+
+.docrun-prose h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--color-slate-100);
+  margin: 1.1rem 0 0.5rem;
+}
+
+.docrun-prose p {
+  margin: 0.6rem 0;
+}
+
+.docrun-prose a {
+  color: var(--color-sky-300);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.docrun-prose strong {
+  color: var(--color-slate-50);
+  font-weight: 650;
+}
+
+.docrun-prose code {
+  font-family:
+    "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.87em;
+  background: var(--docrun-inline-code-bg);
+  color: var(--docrun-inline-code-fg);
+  padding: 0.12rem 0.38rem;
+  border-radius: 0.35rem;
+}
+
+.docrun-prose pre code,
+.docrun-reader-prose pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+}
+
+.docrun-prose blockquote {
+  margin: 0.9rem 0;
+  padding: 0.45rem 1rem;
+  border-left: 3px solid var(--color-sky-400);
+  background: color-mix(in oklab, var(--color-sky-500) 8%, transparent);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--color-slate-300);
+}
+
+.docrun-prose ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.6rem 0;
+}
+
+.docrun-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.6rem 0;
+}
+
+.docrun-prose li {
+  margin: 0.25rem 0;
+}
+
+.docrun-prose ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0.25rem;
+}
+
+.docrun-prose ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+}
+
+.docrun-prose ul[data-type="taskList"] li > label {
+  margin-top: 0.2rem;
+  user-select: none;
+}
+
+.docrun-prose ul[data-type="taskList"] li > label input[type="checkbox"] {
+  accent-color: var(--color-sky-400);
+  width: 1rem;
+  height: 1rem;
+  cursor: pointer;
+}
+
+.docrun-prose ul[data-type="taskList"] li > div {
+  flex: 1;
+}
+
+.docrun-prose ul[data-type="taskList"] li > div > p {
+  margin: 0;
+}
+
+.docrun-prose hr {
+  border: none;
+  border-top: 1px solid var(--color-slate-800);
+  margin: 1.5rem 0;
+}
+
+.docrun-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.92rem;
+  overflow: hidden;
+  border-radius: 0.5rem;
+  border: 1px solid var(--color-slate-800);
+}
+
+.docrun-prose th,
+.docrun-prose td {
+  border: 1px solid var(--color-slate-800);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.docrun-prose th {
+  background: var(--color-slate-900);
+  font-weight: 600;
+  color: var(--color-slate-100);
+}
+
+.docrun-prose th p,
+.docrun-prose td p {
+  margin: 0;
+}
+
+.docrun-prose img {
+  max-width: 100%;
+  border-radius: 0.5rem;
+  margin: 0.75rem 0;
+  border: 1px solid var(--color-slate-800);
+}
+
+.docrun-prose p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--color-slate-500);
+  pointer-events: none;
+  height: 0;
+}
+
+/* SimpRead-style Clean Reader Typography & Highlights */
+.docrun-reader-prose {
+  line-height: 1.82;
+  word-break: break-word;
+}
+
+.docrun-reader-prose h1 {
+  font-size: 1.5em;
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 1.2em 0 0.6em;
+}
+
+.docrun-reader-prose h2 {
+  font-size: 1.25em;
+  font-weight: 650;
+  line-height: 1.4;
+  margin: 1.25em 0 0.55em;
+}
+
+.docrun-reader-prose h3 {
+  font-size: 1.1em;
+  font-weight: 600;
+  margin: 1em 0 0.45em;
+}
+
+.docrun-reader-prose p {
+  margin: 0.75em 0;
+}
+
+.docrun-reader-prose ul {
+  list-style-type: disc;
+  padding-left: 1.4em;
+  margin: 0.65em 0;
+}
+
+.docrun-reader-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.4em;
+  margin: 0.65em 0;
+}
+
+.docrun-reader-prose blockquote {
+  margin: 0.9em 0;
+  padding: 0.4em 0.9em;
+  border-left: 3px solid currentColor;
+  opacity: 0.85;
+}
+
+.docrun-reader-prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+  margin: 0.9em auto;
+  display: block;
+}
+
+.docrun-reader-prose a {
+  color: var(--color-sky-300);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.docrun-reader-prose code {
+  font-family:
+    "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.86em;
+  padding: 0.1em 0.35em;
+  border-radius: 0.3rem;
+  background: var(--docrun-inline-code-bg);
+  color: var(--docrun-inline-code-fg);
+}
+
+.docrun-reader-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+  font-size: 0.9em;
+}
+
+.docrun-reader-prose th,
+.docrun-reader-prose td {
+  border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
+  padding: 0.45em 0.65em;
+  text-align: left;
+}
+
+mark.docrun-hl {
+  border-radius: 0.22rem;
+  padding: 0.05em 0.15em;
+  color: inherit;
+  transition: box-shadow 0.3s ease;
+}
+
+mark.docrun-hl-amber {
+  background: color-mix(in oklab, var(--color-amber-500) 26%, transparent);
+  border-bottom: 2px solid color-mix(in oklab, var(--color-amber-400) 78%, transparent);
+}
+
+mark.docrun-hl-sky {
+  background: color-mix(in oklab, var(--color-sky-500) 24%, transparent);
+  border-bottom: 2px solid color-mix(in oklab, var(--color-sky-400) 76%, transparent);
+}
+
+mark.docrun-hl-emerald {
+  background: color-mix(in oklab, var(--color-emerald-500) 24%, transparent);
+  border-bottom: 2px solid color-mix(in oklab, var(--color-emerald-400) 76%, transparent);
+}
+
+mark.docrun-hl-pulse {
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-sky-400) 60%, transparent);
+}
+
+/* WikiLink pill styling inside WYSIWYG editor */
+.docrun-prose a[href^="wikilink://"],
+.docrun-prose a.docrun-wikilink {
+  color: var(--color-violet-300);
+  background: color-mix(in oklab, var(--color-violet-500) 13%, transparent);
+  border: 1px solid color-mix(in oklab, var(--color-violet-500) 30%, transparent);
+  border-radius: 0.35rem;
+  padding: 0.04rem 0.35rem;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.docrun-prose a[href^="wikilink://"]:hover,
+.docrun-prose a.docrun-wikilink:hover {
+  background: color-mix(in oklab, var(--color-violet-500) 22%, transparent);
+}
+
+/* Mermaid SVG responsive fit */
+.docrun-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* GitHub-style Callout Blockquotes (`> [!TIP]`, `[!NOTE]`, `[!WARNING]`, etc.) */
+.docrun-prose blockquote[data-callout] {
+  border-left-width: 4px;
+  padding: 0.7rem 1rem;
+  border-radius: 0.5rem;
+}
+
+.docrun-prose blockquote[data-callout]::before {
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  margin-bottom: 0.35rem;
+}
+
+.docrun-prose blockquote[data-callout="note"] {
+  border-left-color: var(--color-sky-400);
+  background: color-mix(in oklab, var(--color-sky-500) 10%, transparent);
+}
+.docrun-prose blockquote[data-callout="note"]::before {
+  content: "ℹ️ NOTE";
+  color: var(--color-sky-300);
+}
+
+.docrun-prose blockquote[data-callout="tip"] {
+  border-left-color: var(--color-emerald-400);
+  background: color-mix(in oklab, var(--color-emerald-500) 10%, transparent);
+}
+.docrun-prose blockquote[data-callout="tip"]::before {
+  content: "💡 TIP";
+  color: var(--color-emerald-300);
+}
+
+.docrun-prose blockquote[data-callout="important"] {
+  border-left-color: var(--color-violet-400);
+  background: color-mix(in oklab, var(--color-violet-500) 11%, transparent);
+}
+.docrun-prose blockquote[data-callout="important"]::before {
+  content: "⚡ IMPORTANT";
+  color: var(--color-violet-300);
+}
+
+.docrun-prose blockquote[data-callout="warning"] {
+  border-left-color: var(--color-amber-400);
+  background: color-mix(in oklab, var(--color-amber-500) 11%, transparent);
+}
+.docrun-prose blockquote[data-callout="warning"]::before {
+  content: "⚠️ WARNING";
+  color: var(--color-amber-300);
+}
+
+.docrun-prose blockquote[data-callout="caution"] {
+  border-left-color: var(--color-rose-400);
+  background: color-mix(in oklab, var(--color-rose-500) 11%, transparent);
+}
+.docrun-prose blockquote[data-callout="caution"]::before {
+  content: "🚨 CAUTION";
+  color: var(--color-rose-300);
+}
+
+/* ==========================================================================
+   Global Workspace Themes (8 cohesive palettes: 4 Light/Eye-Care + 4 Dark)
+   Every surface, popover, modal scrim, prose block, callout, Mermaid chart,
+   knowledge graph, and CodeMirror syntax token reads from these theme tokens.
+   ========================================================================== */
+
+/* 1. Snow Light (`light` — 晴雪明亮) */
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-slate-950: #ffffff;
+  --color-slate-900: #f4f7fb;
+  --color-slate-800: #e2e8f0;
+  --color-slate-700: #cbd5e1;
+  --color-slate-600: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-400: #475569;
+  --color-slate-300: #334155;
+  --color-slate-200: #1e293b;
+  --color-slate-100: #0f172a;
+  --color-slate-50: #020617;
+
+  --color-sky-100: #0c4a6e;
+  --color-sky-200: #0369a1;
+  --color-sky-300: #0284c7;
+  --color-sky-400: #0284c7;
+  --color-sky-500: #0ea5e9;
+
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-500: #10b981;
+
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-500: #f59e0b;
+
+  --color-violet-200: #5b21b6;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+  --color-violet-500: #8b5cf6;
+
+  --color-rose-100: #881337;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-rose-500: #f43f5e;
+
+  --docrun-backdrop: rgba(15, 23, 42, 0.36);
+  --docrun-popover-bg: #ffffff;
+  --docrun-popover-shadow: 0 18px 40px -14px rgba(15, 23, 42, 0.18),
+    0 2px 8px -2px rgba(15, 23, 42, 0.08);
+  --docrun-code-bg: #f8fafc;
+  --docrun-code-header: #f1f5f9;
+  --docrun-inline-code-bg: #f1f5f9;
+  --docrun-inline-code-fg: #0369a1;
+
+  /* GitHub-Light inspired CodeMirror syntax */
+  --cm-meta: #64748b;
+  --cm-keyword: #cf222e;
+  --cm-atom: #0550ae;
+  --cm-number: #0550ae;
+  --cm-string: #0a3069;
+  --cm-regexp: #116329;
+  --cm-func: #8250df;
+  --cm-var: #1e293b;
+  --cm-type: #953800;
+  --cm-prop: #0550ae;
+  --cm-comment: #6e7781;
+  --cm-invalid: #cf222e;
+}
+
+/* 2. Warm Parchment (`sepia` — 护眼羊皮纸) */
+html[data-theme="sepia"] {
+  color-scheme: light;
+  --color-slate-950: #fbf6ec;
+  --color-slate-900: #f2e8d5;
+  --color-slate-800: #dfd2bc;
+  --color-slate-700: #cbb99e;
+  --color-slate-600: #8f7c66;
+  --color-slate-500: #73614c;
+  --color-slate-400: #5c4b37;
+  --color-slate-300: #463727;
+  --color-slate-200: #33271a;
+  --color-slate-100: #241b12;
+  --color-slate-50: #171009;
+
+  /* Warm Terracotta / Burnt Sienna primary accent */
+  --color-sky-100: #5c280e;
+  --color-sky-200: #7c3614;
+  --color-sky-300: #8f3e17;
+  --color-sky-400: #a4491d;
+  --color-sky-500: #b85828;
+
+  /* Moss / Pine Sage */
+  --color-emerald-200: #24543a;
+  --color-emerald-300: #2d6a49;
+  --color-emerald-400: #357a55;
+  --color-emerald-500: #3f8a62;
+
+  /* Ochre / Antique Gold */
+  --color-amber-100: #6b3f07;
+  --color-amber-200: #7c4a0a;
+  --color-amber-300: #9a5d0e;
+  --color-amber-400: #b26e12;
+  --color-amber-500: #c47d17;
+
+  /* Muted Plum */
+  --color-violet-200: #5c3759;
+  --color-violet-300: #6e426b;
+  --color-violet-400: #7f4e7b;
+  --color-violet-500: #8e5a8a;
+
+  /* Vermilion / Seal-Ink Crimson */
+  --color-rose-100: #7a1c1c;
+  --color-rose-200: #8c2626;
+  --color-rose-300: #a33030;
+  --color-rose-400: #b63b3b;
+  --color-rose-500: #c44747;
+
+  --docrun-backdrop: rgba(36, 25, 14, 0.36);
+  --docrun-popover-bg: #fdf9f1;
+  --docrun-popover-shadow: 0 18px 40px -14px rgba(42, 28, 14, 0.2),
+    0 2px 8px -2px rgba(42, 28, 14, 0.1);
+  --docrun-code-bg: #f5ede0;
+  --docrun-code-header: #ede1cc;
+  --docrun-inline-code-bg: #ece0cb;
+  --docrun-inline-code-fg: #7c3614;
+
+  /* Warm editorial light CodeMirror syntax (zero harsh blue) */
+  --cm-meta: #7d6b56;
+  --cm-keyword: #9e3529;
+  --cm-atom: #9a5310;
+  --cm-number: #8f3e17;
+  --cm-string: #2d6a49;
+  --cm-regexp: #b26e12;
+  --cm-func: #6e426b;
+  --cm-var: #33271a;
+  --cm-type: #7c3614;
+  --cm-prop: #5c4b37;
+  --cm-comment: #8f7c66;
+  --cm-invalid: #a33030;
+}
+
+/* 3. Matcha Sage (`matcha` — 抹茶护眼) */
+html[data-theme="matcha"] {
+  color-scheme: light;
+  --color-slate-950: #f2f7f0;
+  --color-slate-900: #e5efe2;
+  --color-slate-800: #cddfce;
+  --color-slate-700: #b3ccb5;
+  --color-slate-600: #6d8570;
+  --color-slate-500: #556b58;
+  --color-slate-400: #415644;
+  --color-slate-300: #304233;
+  --color-slate-200: #223225;
+  --color-slate-100: #17241a;
+  --color-slate-50: #0d1710;
+
+  /* Forest Jade primary accent */
+  --color-sky-100: #14452b;
+  --color-sky-200: #1c5c39;
+  --color-sky-300: #226e45;
+  --color-sky-400: #2a8252;
+  --color-sky-500: #359661;
+
+  /* Cypress Teal */
+  --color-emerald-200: #14534a;
+  --color-emerald-300: #1a6b5f;
+  --color-emerald-400: #218072;
+  --color-emerald-500: #2a9685;
+
+  /* Bamboo Honey Ochre */
+  --color-amber-100: #6b4708;
+  --color-amber-200: #80560b;
+  --color-amber-300: #9c6a10;
+  --color-amber-400: #b37b16;
+  --color-amber-500: #c78d1e;
+
+  /* Wisteria Ink */
+  --color-violet-200: #4d3866;
+  --color-violet-300: #5d447a;
+  --color-violet-400: #6f538f;
+  --color-violet-500: #8062a3;
+
+  /* Camellia Crimson */
+  --color-rose-100: #7a2029;
+  --color-rose-200: #912833;
+  --color-rose-300: #a8323e;
+  --color-rose-400: #bd3e4b;
+  --color-rose-500: #cf4c59;
+
+  --docrun-backdrop: rgba(16, 28, 19, 0.36);
+  --docrun-popover-bg: #f7fbf5;
+  --docrun-popover-shadow: 0 18px 40px -14px rgba(18, 34, 22, 0.18),
+    0 2px 8px -2px rgba(18, 34, 22, 0.08);
+  --docrun-code-bg: #eaf2e7;
+  --docrun-code-header: #dfebdc;
+  --docrun-inline-code-bg: #dfebdc;
+  --docrun-inline-code-fg: #1c5c39;
+
+  /* Botanical light CodeMirror syntax */
+  --cm-meta: #607863;
+  --cm-keyword: #5d447a;
+  --cm-atom: #9c6a10;
+  --cm-number: #80560b;
+  --cm-string: #1c5c39;
+  --cm-regexp: #a8323e;
+  --cm-func: #1a6b5f;
+  --cm-var: #223225;
+  --cm-type: #226e45;
+  --cm-prop: #304233;
+  --cm-comment: #6d8570;
+  --cm-invalid: #a8323e;
+}
+
+/* 4. Rosé Dawn (`rose` — 晨雾玫瑰) */
+html[data-theme="rose"] {
+  color-scheme: light;
+  --color-slate-950: #faf4ed;
+  --color-slate-900: #f2e9e1;
+  --color-slate-800: #e2d6cf;
+  --color-slate-700: #cfc0b8;
+  --color-slate-600: #8c869e;
+  --color-slate-500: #736d8a;
+  --color-slate-400: #5c5675;
+  --color-slate-300: #494263;
+  --color-slate-200: #393352;
+  --color-slate-100: #2b2542;
+  --color-slate-50: #1e1930;
+
+  /* Dusty Rose primary accent */
+  --color-sky-100: #6b273c;
+  --color-sky-200: #85344d;
+  --color-sky-300: #9d415e;
+  --color-sky-400: #b4506e;
+  --color-sky-500: #c4627f;
+
+  /* Pine Teal */
+  --color-emerald-200: #1e565e;
+  --color-emerald-300: #266b75;
+  --color-emerald-400: #2f7f8a;
+  --color-emerald-500: #3a94a0;
+
+  /* Warm Apricot Gold */
+  --color-amber-100: #78490c;
+  --color-amber-200: #945b10;
+  --color-amber-300: #b26e15;
+  --color-amber-400: #c78020;
+  --color-amber-500: #d9922c;
+
+  /* Iris Plum */
+  --color-violet-200: #553a73;
+  --color-violet-300: #68488c;
+  --color-violet-400: #7c58a3;
+  --color-violet-500: #9069b8;
+
+  /* Burgundy Crimson */
+  --color-rose-100: #7d1d35;
+  --color-rose-200: #962541;
+  --color-rose-300: #b02f4f;
+  --color-rose-400: #c43c5e;
+  --color-rose-500: #d64b6d;
+
+  --docrun-backdrop: rgba(35, 28, 48, 0.36);
+  --docrun-popover-bg: #fdf9f4;
+  --docrun-popover-shadow: 0 18px 40px -14px rgba(42, 32, 56, 0.18),
+    0 2px 8px -2px rgba(42, 32, 56, 0.08);
+  --docrun-code-bg: #f4ebe4;
+  --docrun-code-header: #ece1da;
+  --docrun-inline-code-bg: #eee3dc;
+  --docrun-inline-code-fg: #85344d;
+
+  /* Rosé Pine Dawn CodeMirror syntax */
+  --cm-meta: #797593;
+  --cm-keyword: #286983;
+  --cm-atom: #b4637a;
+  --cm-number: #d7827e;
+  --cm-string: #b26e15;
+  --cm-regexp: #b02f4f;
+  --cm-func: #9d415e;
+  --cm-var: #393352;
+  --cm-type: #68488c;
+  --cm-prop: #266b75;
+  --cm-comment: #8c869e;
+  --cm-invalid: #b02f4f;
+}
+
+/* 5. Nordic Frost (`nord` — 北欧极光) */
+html[data-theme="nord"] {
+  color-scheme: dark;
+  --color-slate-950: #242933;
+  --color-slate-900: #2e3440;
+  --color-slate-800: #3b4252;
+  --color-slate-700: #4c566a;
+  --color-slate-600: #616e88;
+  --color-slate-500: #7b88a1;
+  --color-slate-400: #9aa7bf;
+  --color-slate-300: #cbd4e3;
+  --color-slate-200: #d8dee9;
+  --color-slate-100: #e5e9f0;
+  --color-slate-50: #eceff4;
+
+  /* Nord Frost */
+  --color-sky-100: #dcf1f7;
+  --color-sky-200: #b8e2ed;
+  --color-sky-300: #88c0d0;
+  --color-sky-400: #81a1c1;
+  --color-sky-500: #5e81ac;
+
+  /* Nord Aurora */
+  --color-emerald-200: #c7ddb6;
+  --color-emerald-300: #a3be8c;
+  --color-emerald-400: #8fae76;
+  --color-emerald-500: #7a9c60;
+
+  --color-amber-100: #faf0d7;
+  --color-amber-200: #f3dfb3;
+  --color-amber-300: #ebcb8b;
+  --color-amber-400: #e0ba6c;
+  --color-amber-500: #cfa552;
+
+  --color-violet-200: #d9bfd5;
+  --color-violet-300: #c19eb9;
+  --color-violet-400: #b48ead;
+  --color-violet-500: #9c7495;
+
+  --color-rose-100: #f7dcdf;
+  --color-rose-200: #e5aeb3;
+  --color-rose-300: #d3828a;
+  --color-rose-400: #bf616a;
+  --color-rose-500: #ab4e57;
+
+  --docrun-backdrop: rgba(20, 24, 32, 0.68);
+  --docrun-popover-bg: #2e3440;
+  --docrun-popover-shadow: 0 20px 44px -12px rgba(0, 0, 0, 0.5);
+  --docrun-code-bg: #282e39;
+  --docrun-code-header: #313846;
+  --docrun-inline-code-bg: #3b4252;
+  --docrun-inline-code-fg: #88c0d0;
+
+  /* Nord Aurora CodeMirror syntax */
+  --cm-meta: #81a1c1;
+  --cm-keyword: #81a1c1;
+  --cm-atom: #b48ead;
+  --cm-number: #b48ead;
+  --cm-string: #a3be8c;
+  --cm-regexp: #ebcb8b;
+  --cm-func: #88c0d0;
+  --cm-var: #d8dee9;
+  --cm-type: #8fbcbb;
+  --cm-prop: #88c0d0;
+  --cm-comment: #6c7a96;
+  --cm-invalid: #bf616a;
+}
+
+/* 6. Everforest Dark (`forest` — 幽林墨绿) */
+html[data-theme="forest"] {
+  color-scheme: dark;
+  --color-slate-950: #232a2e;
+  --color-slate-900: #2d353b;
+  --color-slate-800: #3d484d;
+  --color-slate-700: #4f5b58;
+  --color-slate-600: #6c7a72;
+  --color-slate-500: #859289;
+  --color-slate-400: #9da9a0;
+  --color-slate-300: #bcc6b7;
+  --color-slate-200: #d3c6aa;
+  --color-slate-100: #e4dac2;
+  --color-slate-50: #f2ebd9;
+
+  /* Everforest Sage Green primary accent */
+  --color-sky-100: #e1f2ce;
+  --color-sky-200: #c3df9f;
+  --color-sky-300: #a7c080;
+  --color-sky-400: #8fbf7a;
+  --color-sky-500: #75a866;
+
+  /* Aqua Pine */
+  --color-emerald-200: #bfe8ca;
+  --color-emerald-300: #83c092;
+  --color-emerald-400: #6ab07c;
+  --color-emerald-500: #559c67;
+
+  /* Warm Ochre */
+  --color-amber-100: #f7ebd0;
+  --color-amber-200: #edd6a6;
+  --color-amber-300: #dbbc7f;
+  --color-amber-400: #cca562;
+  --color-amber-500: #b8904b;
+
+  /* Misty Lavender */
+  --color-violet-200: #ebd0de;
+  --color-violet-300: #d699b6;
+  --color-violet-400: #c47fa0;
+  --color-violet-500: #b0698b;
+
+  /* Soft Coral Red */
+  --color-rose-100: #fae0e0;
+  --color-rose-200: #f2b8b9;
+  --color-rose-300: #e67e80;
+  --color-rose-400: #d66769;
+  --color-rose-500: #c45255;
+
+  --docrun-backdrop: rgba(18, 23, 26, 0.7);
+  --docrun-popover-bg: #2d353b;
+  --docrun-popover-shadow: 0 20px 44px -12px rgba(0, 0, 0, 0.52);
+  --docrun-code-bg: #272f34;
+  --docrun-code-header: #313b41;
+  --docrun-inline-code-bg: #374145;
+  --docrun-inline-code-fg: #a7c080;
+
+  /* Everforest Dark CodeMirror syntax */
+  --cm-meta: #859289;
+  --cm-keyword: #e67e80;
+  --cm-atom: #d699b6;
+  --cm-number: #d699b6;
+  --cm-string: #a7c080;
+  --cm-regexp: #e69875;
+  --cm-func: #83c092;
+  --cm-var: #d3c6aa;
+  --cm-type: #dbbc7f;
+  --cm-prop: #7fbbb3;
+  --cm-comment: #7a8478;
+  --cm-invalid: #e67e80;
+}
+
+/* 7. Gruvbox Espresso (`espresso` — 咖啡暖黑) */
+html[data-theme="espresso"] {
+  color-scheme: dark;
+  --color-slate-950: #1c1816;
+  --color-slate-900: #26211d;
+  --color-slate-800: #38302a;
+  --color-slate-700: #4d4239;
+  --color-slate-600: #6e6053;
+  --color-slate-500: #8e7d6c;
+  --color-slate-400: #a89984;
+  --color-slate-300: #cbbba4;
+  --color-slate-200: #e3d5be;
+  --color-slate-100: #f0e4cf;
+  --color-slate-50: #fbf1c7;
+
+  /* Caramel Amber primary accent */
+  --color-sky-100: #fde7c8;
+  --color-sky-200: #f6ca92;
+  --color-sky-300: #ebb067;
+  --color-sky-400: #e08e45;
+  --color-sky-500: #cc762e;
+
+  /* Olive Moss */
+  --color-emerald-200: #d9e0a6;
+  --color-emerald-300: #b8bb26;
+  --color-emerald-400: #a3a825;
+  --color-emerald-500: #8c9120;
+
+  /* Honey Gold */
+  --color-amber-100: #fef2cc;
+  --color-amber-200: #fae094;
+  --color-amber-300: #fabd2f;
+  --color-amber-400: #e5a620;
+  --color-amber-500: #cc9118;
+
+  /* Dusty Mauve */
+  --color-violet-200: #ecc5d0;
+  --color-violet-300: #d3869b;
+  --color-violet-400: #bd6f85;
+  --color-violet-500: #a85b71;
+
+  /* Warm Terracotta Red */
+  --color-rose-100: #fce1de;
+  --color-rose-200: #f7b6ae;
+  --color-rose-300: #f27c6e;
+  --color-rose-400: #e35f52;
+  --color-rose-500: #cc493d;
+
+  --docrun-backdrop: rgba(16, 12, 10, 0.72);
+  --docrun-popover-bg: #26211d;
+  --docrun-popover-shadow: 0 20px 44px -12px rgba(0, 0, 0, 0.6);
+  --docrun-code-bg: #221d1a;
+  --docrun-code-header: #2d2622;
+  --docrun-inline-code-bg: #342c26;
+  --docrun-inline-code-fg: #f6ca92;
+
+  /* Gruvbox Dark CodeMirror syntax */
+  --cm-meta: #a89984;
+  --cm-keyword: #fb4934;
+  --cm-atom: #d3869b;
+  --cm-number: #d3869b;
+  --cm-string: #b8bb26;
+  --cm-regexp: #fe8019;
+  --cm-func: #fabd2f;
+  --cm-var: #ebdbb2;
+  --cm-type: #8ec07c;
+  --cm-prop: #ebb067;
+  --cm-comment: #928374;
+  --cm-invalid: #fb4934;
+}
+
+/* Reader-only independent theme override when Reader theme differs from global theme */
+[data-reader-theme="light"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #f1f5f9;
+  --docrun-inline-code-fg: #0369a1;
+  --color-sky-300: #0284c7;
+  --color-sky-400: #0284c7;
+  --color-sky-500: #0ea5e9;
+}
+
+[data-reader-theme="sepia"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #ece0cb;
+  --docrun-inline-code-fg: #7c3614;
+  --color-sky-300: #8f3e17;
+  --color-sky-400: #a4491d;
+  --color-sky-500: #b85828;
+}
+
+[data-reader-theme="matcha"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #dfebdc;
+  --docrun-inline-code-fg: #1c5c39;
+  --color-sky-300: #226e45;
+  --color-sky-400: #2a8252;
+  --color-sky-500: #359661;
+}
+
+[data-reader-theme="rose"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #eee3dc;
+  --docrun-inline-code-fg: #85344d;
+  --color-sky-300: #9d415e;
+  --color-sky-400: #b4506e;
+  --color-sky-500: #c4627f;
+}
+
+[data-reader-theme="dark"] .docrun-reader-prose {
+  --docrun-inline-code-bg: rgba(30, 41, 59, 0.85);
+  --docrun-inline-code-fg: #7dd3fc;
+  --color-sky-300: #7dd3fc;
+  --color-sky-400: #38bdf8;
+  --color-sky-500: #0ea5e9;
+}
+
+[data-reader-theme="nord"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #3b4252;
+  --docrun-inline-code-fg: #88c0d0;
+  --color-sky-300: #88c0d0;
+  --color-sky-400: #81a1c1;
+  --color-sky-500: #5e81ac;
+}
+
+[data-reader-theme="forest"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #374145;
+  --docrun-inline-code-fg: #a7c080;
+  --color-sky-300: #a7c080;
+  --color-sky-400: #8fbf7a;
+  --color-sky-500: #75a866;
+}
+
+[data-reader-theme="espresso"] .docrun-reader-prose {
+  --docrun-inline-code-bg: #342c26;
+  --docrun-inline-code-fg: #f6ca92;
+  --color-sky-300: #ebb067;
+  --color-sky-400: #e08e45;
+  --color-sky-500: #cc762e;
+}
+
+/* Clean Print / PDF Export Styling */
+@media print {
+  :root {
+    color-scheme: light !important;
+  }
+  html,
+  body,
+  #root {
+    height: auto !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .docrun-no-print {
+    display: none !important;
+  }
+  .docrun-print-target,
+  .docrun-print-target * {
+    overflow: visible !important;
+  }
+  .docrun-prose {
+    color: #0f172a !important;
+  }
+  .docrun-prose h1,
+  .docrun-prose h2,
+  .docrun-prose h3,
+  .docrun-prose strong {
+    color: #020617 !important;
+  }
+}
+
+/* ============================================================================
+ * DocRun Motion System — 60fps GPU-accelerated micro-interactions
+ * ============================================================================ */
+:root {
+  --dr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dr-ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+/* Smooth theme crossfade when switching across the 8 presets */
+html,
+body,
+header,
+footer,
+nav {
+  transition:
+    background-color 240ms var(--dr-ease-out),
+    border-color 240ms var(--dr-ease-out),
+    color 200ms var(--dr-ease-out);
+}
+
+@keyframes dr-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dr-modal-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes dr-menu-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes dr-toast-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes dr-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Automatic animations for all modal overlays and modal dialogs */
+.docrun-modal-backdrop {
+  animation: dr-fade-in 180ms var(--dr-ease-out) both;
+}
+
+.docrun-modal-backdrop > .docrun-popover {
+  animation: dr-modal-pop 240ms var(--dr-ease-out) both;
+  will-change: transform, opacity;
+}
+
+.docrun-menu-pop {
+  animation: dr-menu-pop 160ms var(--dr-ease-out) both;
+  transform-origin: top left;
+  will-change: transform, opacity;
+}
+
+.docrun-toast-in {
+  animation: dr-toast-rise 260ms var(--dr-ease-spring) both;
+  will-change: transform, opacity;
+}
+
+.docrun-view-enter {
+  animation: dr-view-enter 220ms var(--dr-ease-out) both;
+}
+
+.docrun-drawer-panel {
+  transition: transform 280ms var(--dr-ease-out);
+  will-change: transform;
+}
+
+.docrun-drawer-backdrop {
+  transition: opacity 240ms var(--dr-ease-out);
+}
+
+.docrun-tab-indicator {
+  transition: transform 280ms var(--dr-ease-out);
+  will-change: transform;
+}
+
+/* Tactile button press feel */
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+
+/* Respect OS reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,8 @@
+id = "go"
+display_name = "Go"
+aliases = ["golang"]
+file_ext = "go"
+run = ["go", "run", "{file}"]
+timeout_secs = 15
+memory_mb = 512
+allow_network = false

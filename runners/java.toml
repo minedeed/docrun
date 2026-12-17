@@ -1,0 +1,8 @@
+id = "java"
+display_name = "Java"
+aliases = ["jdk"]
+file_ext = "java"
+run = ["java", "{file}"]
+timeout_secs = 15
+memory_mb = 512
+allow_network = false

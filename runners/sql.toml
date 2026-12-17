@@ -1,0 +1,8 @@
+id = "sql"
+display_name = "SQL (内置 SQLite)"
+aliases = ["sqlite", "sqlite3"]
+file_ext = "sql"
+run = ["__builtin_sql__"]
+timeout_secs = 10
+memory_mb = 128
+allow_network = false

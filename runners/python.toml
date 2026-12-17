@@ -1,0 +1,11 @@
+id = "python"
+display_name = "Python"
+aliases = ["py", "python3"]
+file_ext = "py"
+run = ["python3", "-u", "{file}"]
+timeout_secs = 10
+memory_mb = 256
+allow_network = false
+
+[platform.windows]
+run = ["python", "-u", "{file}"]

@@ -1,0 +1,758 @@
+package ink.docrun.desktop
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+
+class MainActivity : TauriActivity() {
+  companion object {
+    private const val PREFS_NAME = "docrun_system_bars"
+    private const val KEY_BG = "bar_bg"
+    private const val KEY_LIGHT = "bar_light"
+    private const val DEFAULT_BG = "#f4f7fb"
+
+    private const val SNAPSHOT_JS = """
+      (function() {
+        try {
+          var text = (document.body && document.body.innerText) ? document.body.innerText : "";
+          var html = (document.documentElement && document.documentElement.outerHTML) ? document.documentElement.outerHTML : "";
+          return JSON.stringify({
+            url: location.href || "",
+            title: document.title || "",
+            text: text.slice(0, 6000),
+            html: html
+          });
+        } catch (e) {
+          return JSON.stringify({ url: location.href || "", title: "", text: "", html: "" });
+        }
+      })();
+    """
+  }
+
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var mainWebView: WebView? = null
+  private var readerOverlay: LinearLayout? = null
+  private var readerToolbar: LinearLayout? = null
+  private var readerBackBtn: TextView? = null
+  private var readerTitleView: TextView? = null
+  private var readerExtractBtn: TextView? = null
+  private var readerWebView: WebView? = null
+
+  private var currentBarBgHex: String = DEFAULT_BG
+  private var currentBarLight: Boolean = true
+
+  private var pendingFetchId: String? = null
+  private var pendingFetchUrl: String? = null
+  private var pendingSettleRunnable: Runnable? = null
+  private var pendingTimeoutRunnable: Runnable? = null
+  private var pendingIncomingIntent: JSONObject? = null
+
+  private val overlayBackCallback = object : OnBackPressedCallback(false) {
+    override fun handleOnBackPressed() {
+      val wv = readerWebView
+      if (wv != null && wv.canGoBack()) {
+        wv.goBack()
+      } else {
+        hideReaderOverlay()
+      }
+    }
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+
+    onBackPressedDispatcher.addCallback(this, overlayBackCallback)
+
+    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val savedBg = prefs.getString(KEY_BG, DEFAULT_BG) ?: DEFAULT_BG
+    val savedLight = prefs.getBoolean(KEY_LIGHT, true)
+    applySystemBarStyle(savedBg, savedLight)
+
+    val rootView = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, windowInsets ->
+      val insets = windowInsets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or
+          WindowInsetsCompat.Type.displayCutout() or
+          WindowInsetsCompat.Type.ime()
+      )
+      view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+      windowInsets
+    }
+    ViewCompat.requestApplyInsets(rootView)
+
+    handleIncomingIntent(intent, pushIfReady = false)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleIncomingIntent(intent, pushIfReady = true)
+  }
+
+  private fun queryDisplayName(uri: Uri): String {
+    try {
+      contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) {
+            val name = cursor.getString(idx)
+            if (!name.isNullOrBlank()) return name
+          }
+        }
+      }
+    } catch (_: Throwable) {
+      // Fall back to URI last segment
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "imported.md" } ?: "imported.md"
+  }
+
+  private fun readUriText(uri: Uri, maxBytes: Int = 8 * 1024 * 1024): String? {
+    return try {
+      val out = ByteArrayOutputStream()
+      contentResolver.openInputStream(uri)?.use { input ->
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+          val n = input.read(buf)
+          if (n <= 0) break
+          val toWrite = minOf(n, maxBytes - total)
+          if (toWrite > 0) {
+            out.write(buf, 0, toWrite)
+            total += toWrite
+          }
+          if (total >= maxBytes) break
+        }
+      } ?: return null
+      val bytes = out.toByteArray()
+      // Strip UTF-8 BOM if present
+      val start = if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) 3 else 0
+      val slice = if (start > 0) bytes.copyOfRange(start, bytes.size) else bytes
+      try {
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+        decoder.decode(ByteBuffer.wrap(slice)).toString()
+      } catch (_: Throwable) {
+        try {
+          String(slice, Charset.forName("GB18030"))
+        } catch (_: Throwable) {
+          String(slice, StandardCharsets.UTF_8)
+        }
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun extractFirstUrl(text: String): String? {
+    val match = Regex("https?://[^\\s<>\"'\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE).find(text)
+    return match?.value?.trimEnd('.', ',', ';', ')', ']', '>', '。', '，', '！', '？')
+  }
+
+  private fun isEbookFile(fileName: String, mimeType: String?): Boolean {
+    val lower = fileName.lowercase()
+    if (lower.endsWith(".epub") || lower.endsWith(".azw3") || lower.endsWith(".mobi") || lower.endsWith(".kf8") || lower.endsWith(".azw")) {
+      return true
+    }
+    val mime = mimeType?.lowercase() ?: ""
+    return mime.contains("epub") || mime.contains("mobipocket") || mime.contains("amazon.ebook") || mime.contains("mobi8")
+  }
+
+  private fun copyUriToEbookCache(uri: Uri, fileName: String, maxBytes: Long = 100L * 1024L * 1024L): String? {
+    return try {
+      val dir = File(cacheDir, "incoming_ebooks")
+      if (!dir.exists()) dir.mkdirs()
+      val safe = fileName.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "book.epub" }
+      val dest = File(dir, "${System.currentTimeMillis()}_$safe")
+      var total = 0L
+      contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(dest).use { output ->
+          val buf = ByteArray(32 * 1024)
+          while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+              dest.delete()
+              return null
+            }
+            output.write(buf, 0, n)
+          }
+        }
+      } ?: return null
+      dest.absolutePath
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun parseIncomingIntent(intent: Intent?): JSONObject? {
+    if (intent == null) return null
+    val action = intent.action ?: return null
+
+    if (action == Intent.ACTION_VIEW) {
+      val uri = intent.data ?: return null
+      val scheme = uri.scheme?.lowercase() ?: ""
+      if (scheme == "http" || scheme == "https") {
+        return JSONObject().apply {
+          put("type", "open_url")
+          put("url", uri.toString())
+          put("title", "")
+        }
+      }
+      if (scheme == "content" || scheme == "file") {
+        val fileName = queryDisplayName(uri)
+        val mime = intent.type ?: contentResolver.getType(uri)
+        if (isEbookFile(fileName, mime)) {
+          val cachePath = copyUriToEbookCache(uri, fileName) ?: return null
+          return JSONObject().apply {
+            put("type", "open_ebook")
+            put("fileName", fileName)
+            put("cachePath", cachePath)
+          }
+        }
+        val content = readUriText(uri) ?: return null
+        return JSONObject().apply {
+          put("type", "open_file")
+          put("fileName", fileName)
+          put("content", content)
+        }
+      }
+    }
+
+    if (action == Intent.ACTION_SEND) {
+      @Suppress("DEPRECATION")
+      val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+      }
+      if (streamUri != null) {
+        val fileName = queryDisplayName(streamUri)
+        val mime = intent.type ?: contentResolver.getType(streamUri)
+        if (isEbookFile(fileName, mime)) {
+          val cachePath = copyUriToEbookCache(streamUri, fileName)
+          if (cachePath != null) {
+            return JSONObject().apply {
+              put("type", "open_ebook")
+              put("fileName", fileName)
+              put("cachePath", cachePath)
+            }
+          }
+        }
+        val content = readUriText(streamUri)
+        if (content != null) {
+          return JSONObject().apply {
+            put("type", "open_file")
+            put("fileName", fileName)
+            put("content", content)
+          }
+        }
+      }
+
+      val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: ""
+      val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim() ?: ""
+      if (sharedText.isNotEmpty()) {
+        val extractedUrl = extractFirstUrl(sharedText)
+        if (extractedUrl != null && sharedText.length <= 600) {
+          return JSONObject().apply {
+            put("type", "open_url")
+            put("url", extractedUrl)
+            put("title", subject)
+          }
+        }
+        return JSONObject().apply {
+          put("type", "share_text")
+          put("title", subject)
+          put("text", sharedText)
+        }
+      }
+    }
+    return null
+  }
+
+  private fun handleIncomingIntent(intent: Intent?, pushIfReady: Boolean) {
+    val payload = parseIncomingIntent(intent) ?: return
+    if (pushIfReady && mainWebView != null) {
+      pendingIncomingIntent = null
+      runOnUiThread {
+        dispatchJsCallback("__docrunAndroidIntent", null, payload)
+      }
+    } else {
+      pendingIncomingIntent = payload
+    }
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    mainWebView = webView
+    webView.addJavascriptInterface(AndroidBridge(), "DocRunAndroid")
+  }
+
+  private fun dp(value: Int): Int {
+    return TypedValue.applyDimension(
+      TypedValue.COMPLEX_UNIT_DIP,
+      value.toFloat(),
+      resources.displayMetrics
+    ).toInt()
+  }
+
+  private fun applySystemBarStyle(bgHex: String, isLight: Boolean) {
+    currentBarBgHex = bgHex
+    currentBarLight = isLight
+    try {
+      val color = Color.parseColor(bgHex)
+      window.decorView.setBackgroundColor(color)
+      findViewById<View>(android.R.id.content)?.setBackgroundColor(color)
+      @Suppress("DEPRECATION")
+      window.statusBarColor = Color.TRANSPARENT
+      @Suppress("DEPRECATION")
+      window.navigationBarColor = Color.TRANSPARENT
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        window.isNavigationBarContrastEnforced = false
+      }
+      val controller = WindowInsetsControllerCompat(window, window.decorView)
+      controller.isAppearanceLightStatusBars = isLight
+      controller.isAppearanceLightNavigationBars = isLight
+
+      // Keep reader overlay toolbar synced with active theme
+      readerToolbar?.setBackgroundColor(color)
+      val fg = if (isLight) Color.parseColor("#0f172a") else Color.parseColor("#f1f5f9")
+      val muted = if (isLight) Color.parseColor("#475569") else Color.parseColor("#94a3b8")
+      readerTitleView?.setTextColor(fg)
+      readerBackBtn?.setTextColor(muted)
+    } catch (_: Throwable) {
+      // Ignore malformed color input
+    }
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  private fun ensureReaderOverlay(): WebView {
+    readerWebView?.let { return it }
+
+    val contentRoot = findViewById<ViewGroup>(android.R.id.content)
+    val overlay = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      visibility = View.GONE
+      isClickable = true
+      isFocusable = true
+      setBackgroundColor(Color.parseColor(currentBarBgHex))
+      layoutParams = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+    }
+
+    val fg = if (currentBarLight) Color.parseColor("#0f172a") else Color.parseColor("#f1f5f9")
+    val muted = if (currentBarLight) Color.parseColor("#475569") else Color.parseColor("#94a3b8")
+
+    val toolbar = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setBackgroundColor(Color.parseColor(currentBarBgHex))
+      setPadding(dp(10), dp(8), dp(10), dp(8))
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+      )
+    }
+
+    val backBtn = TextView(this).apply {
+      text = "关闭"
+      setTextColor(muted)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      setPadding(dp(10), dp(6), dp(10), dp(6))
+      setOnClickListener { hideReaderOverlay() }
+    }
+
+    val titleView = TextView(this).apply {
+      text = "网页验证与浏览"
+      setTextColor(fg)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(8), 0, dp(8), 0)
+      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    val pillBg = GradientDrawable().apply {
+      setColor(Color.parseColor("#0284c7"))
+      cornerRadius = dp(8).toFloat()
+    }
+    val extractBtn = TextView(this).apply {
+      text = "提取正文"
+      setTextColor(Color.WHITE)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      background = pillBg
+      setPadding(dp(12), dp(6), dp(12), dp(6))
+      setOnClickListener { captureAndPushFromOverlay() }
+    }
+
+    toolbar.addView(backBtn)
+    toolbar.addView(titleView)
+    toolbar.addView(extractBtn)
+
+    val divider = View(this).apply {
+      setBackgroundColor(Color.parseColor("#3364748b"))
+      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+    }
+
+    val wv = WebView(this).apply {
+      layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        0,
+        1f
+      )
+      settings.javaScriptEnabled = true
+      settings.domStorageEnabled = true
+      @Suppress("DEPRECATION")
+      settings.databaseEnabled = true
+      settings.useWideViewPort = true
+      settings.loadWithOverviewMode = true
+      settings.builtInZoomControls = true
+      settings.displayZoomControls = false
+      settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+      // Present as standard mobile Chrome rather than stripped WebView
+      val cleanUa = settings.userAgentString
+        .replace("; wv", "")
+        .replace("Version/4.0 ", "")
+      settings.userAgentString = cleanUa
+
+      CookieManager.getInstance().setAcceptCookie(true)
+      CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+      webChromeClient = object : WebChromeClient() {
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+          if (!title.isNullOrBlank()) {
+            readerTitleView?.text = title
+          }
+        }
+      }
+
+      webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(
+          view: WebView?,
+          request: WebResourceRequest?
+        ): Boolean {
+          val u = request?.url?.toString() ?: return false
+          return !(u.startsWith("http://") || u.startsWith("https://"))
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+          super.onPageFinished(view, url)
+          if (!url.isNullOrBlank() && readerTitleView?.text.isNullOrBlank()) {
+            readerTitleView?.text = url
+          }
+          CookieManager.getInstance().flush()
+          schedulePendingFetchSettle()
+        }
+      }
+    }
+
+    overlay.addView(toolbar)
+    overlay.addView(divider)
+    overlay.addView(wv)
+    contentRoot.addView(overlay)
+
+    readerOverlay = overlay
+    readerToolbar = toolbar
+    readerBackBtn = backBtn
+    readerTitleView = titleView
+    readerExtractBtn = extractBtn
+    readerWebView = wv
+    return wv
+  }
+
+  private fun showReaderOverlay() {
+    readerOverlay?.let { overlay ->
+      overlay.visibility = View.VISIBLE
+      overlay.bringToFront()
+      overlayBackCallback.isEnabled = true
+    }
+  }
+
+  private fun hideReaderOverlay() {
+    readerOverlay?.visibility = View.GONE
+    overlayBackCallback.isEnabled = false
+  }
+
+  private fun clearPendingFetchTimers() {
+    pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingSettleRunnable = null
+    pendingTimeoutRunnable = null
+  }
+
+  private fun schedulePendingFetchSettle() {
+    if (pendingFetchId == null) return
+    pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+    val runnable = Runnable { finalizePendingHeadlessFetch() }
+    pendingSettleRunnable = runnable
+    mainHandler.postDelayed(runnable, 1300L)
+  }
+
+  private fun detectVerificationReason(
+    requestedUrl: String,
+    finalUrl: String,
+    title: String,
+    text: String,
+    html: String
+  ): String? {
+    val urlLower = finalUrl.lowercase()
+    val reqLower = requestedUrl.lowercase()
+    val combined = "${title}\n${text}".lowercase()
+    val htmlLower = html.take(12000).lowercase()
+
+    if (
+      urlLower.contains("wappoc_appmsgcaptcha") ||
+      urlLower.contains("/mp/verify") ||
+      urlLower.contains("verifycode") ||
+      urlLower.contains("sec.weixin.qq.com")
+    ) {
+      return "目标页面触发了微信环境验证，请在下方完成验证后点击右上角「提取正文」"
+    }
+
+    val wechatMarkers = listOf("环境异常", "当前环境异常", "去验证", "完成验证后即可继续访问")
+    if (wechatMarkers.any { combined.contains(it) || htmlLower.contains(it) }) {
+      return "检测到微信安全验证，请在当前页面完成验证后点击右上角「提取正文」"
+    }
+
+    val genericMarkers = listOf(
+      "请完成安全验证",
+      "人机验证",
+      "滑动验证",
+      "访问过于频繁",
+      "just a moment",
+      "checking your browser",
+      "cf-challenge",
+      "turnstile",
+      "g-recaptcha",
+      "hcaptcha",
+      "verify you are human"
+    )
+    if (genericMarkers.any { combined.contains(it) || htmlLower.contains(it) }) {
+      return "目标站点要求安全验证，请完成验证后点击右上角「提取正文」"
+    }
+
+    val textLen = text.replace(Regex("\\s+"), "").length
+    if (textLen < 40 && (reqLower.contains("mp.weixin.qq.com") || urlLower.contains("captcha"))) {
+      return "页面尚未完成验证或正文为空，请在当前页面查看后点击「提取正文」"
+    }
+    return null
+  }
+
+  private fun evaluateReaderSnapshot(callback: (url: String, title: String, text: String, html: String) -> Unit) {
+    val wv = readerWebView
+    if (wv == null) {
+      callback("", "", "", "")
+      return
+    }
+    wv.evaluateJavascript(SNAPSHOT_JS) { raw ->
+      var url = wv.url ?: ""
+      var title = wv.title ?: ""
+      var text = ""
+      var html = ""
+      try {
+        if (!raw.isNullOrBlank() && raw != "null") {
+          // evaluateJavascript returns a JSON-encoded string literal when JS returns a string
+          val unwrapped = JSONObject("{\"v\":$raw}").getString("v")
+          val obj = JSONObject(unwrapped)
+          url = obj.optString("url", url)
+          title = obj.optString("title", title)
+          text = obj.optString("text", "")
+          html = obj.optString("html", "")
+        }
+      } catch (_: Throwable) {
+        // Fallback to empty snapshot
+      }
+      callback(url, title, text, html)
+    }
+  }
+
+  private fun dispatchJsCallback(fnName: String, requestId: String?, payload: JSONObject) {
+    val mwv = mainWebView ?: return
+    val escapedJson = JSONObject.quote(payload.toString())
+      .replace("\u2028", "\\u2028")
+      .replace("\u2029", "\\u2029")
+    val script = if (requestId != null) {
+      val escapedId = JSONObject.quote(requestId)
+      "window.$fnName && window.$fnName($escapedId, JSON.parse($escapedJson));"
+    } else {
+      "window.$fnName && window.$fnName(JSON.parse($escapedJson));"
+    }
+    mwv.evaluateJavascript(script, null)
+  }
+
+  private fun finalizePendingHeadlessFetch() {
+    val reqId = pendingFetchId ?: return
+    val reqUrl = pendingFetchUrl ?: ""
+    pendingFetchId = null
+    pendingFetchUrl = null
+    clearPendingFetchTimers()
+
+    evaluateReaderSnapshot { finalUrl, title, text, html ->
+      val effectiveUrl = finalUrl.ifBlank { reqUrl }
+      val reason = detectVerificationReason(reqUrl, effectiveUrl, title, text, html)
+      val payload = JSONObject()
+      if (reason != null || html.trim().isEmpty()) {
+        // Verification needed -> reveal the in-app WebView overlay right away!
+        showReaderOverlay()
+        payload.put("status", "needs_verification")
+        payload.put("final_url", effectiveUrl)
+        payload.put("html", "")
+        payload.put("reason", reason ?: "请在内置页面完成验证后点击右上角「提取正文」")
+      } else {
+        hideReaderOverlay()
+        payload.put("status", "extracted")
+        payload.put("final_url", effectiveUrl)
+        payload.put("html", html)
+        payload.put("reason", JSONObject.NULL)
+      }
+      dispatchJsCallback("__docrunResolveAndroidReader", reqId, payload)
+    }
+  }
+
+  private fun captureAndPushFromOverlay() {
+    evaluateReaderSnapshot { finalUrl, title, text, html ->
+      val reason = detectVerificationReason(finalUrl, finalUrl, title, text, html)
+      val payload = JSONObject()
+      if (reason == null && html.trim().isNotEmpty()) {
+        hideReaderOverlay()
+        payload.put("status", "extracted")
+        payload.put("final_url", finalUrl)
+        payload.put("html", html)
+        payload.put("reason", JSONObject.NULL)
+        dispatchJsCallback("__docrunPushAndroidReader", null, payload)
+      } else {
+        readerTitleView?.text = "仍在验证页，请完成验证后再点提取"
+      }
+    }
+  }
+
+  inner class AndroidBridge {
+    @JavascriptInterface
+    fun setSystemBars(bgHex: String, isLight: Boolean) {
+      getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_BG, bgHex)
+        .putBoolean(KEY_LIGHT, isLight)
+        .apply()
+      runOnUiThread {
+        applySystemBarStyle(bgHex, isLight)
+      }
+    }
+
+    @JavascriptInterface
+    fun consumePendingIntent(): String {
+      val payload = pendingIncomingIntent ?: return ""
+      pendingIncomingIntent = null
+      return payload.toString()
+    }
+
+    @JavascriptInterface
+    fun openExternalUrl(url: String) {
+      runOnUiThread {
+        try {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          startActivity(intent)
+        } catch (_: Throwable) {
+          // Ignore if no browser installed
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun readerOpenWebview(url: String) {
+      runOnUiThread {
+        val wv = ensureReaderOverlay()
+        showReaderOverlay()
+        if (url.isNotBlank() && wv.url != url) {
+          readerTitleView?.text = url
+          wv.loadUrl(url)
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun readerWebviewFetch(requestId: String, url: String) {
+      runOnUiThread {
+        // Cancel any previous pending fetch cleanly
+        clearPendingFetchTimers()
+        val wv = ensureReaderOverlay()
+        hideReaderOverlay()
+        pendingFetchId = requestId
+        pendingFetchUrl = url
+        readerTitleView?.text = url
+
+        val timeoutRunnable = Runnable { finalizePendingHeadlessFetch() }
+        pendingTimeoutRunnable = timeoutRunnable
+        mainHandler.postDelayed(timeoutRunnable, 12000L)
+
+        wv.loadUrl(url)
+      }
+    }
+
+    @JavascriptInterface
+    fun readerWebviewCapture(requestId: String) {
+      runOnUiThread {
+        evaluateReaderSnapshot { finalUrl, title, text, html ->
+          val reason = detectVerificationReason(finalUrl, finalUrl, title, text, html)
+          val payload = JSONObject()
+          if (reason != null || html.trim().isEmpty()) {
+            showReaderOverlay()
+            payload.put("status", "needs_verification")
+            payload.put("final_url", finalUrl)
+            payload.put("html", "")
+            payload.put("reason", reason ?: "当前页面仍在验证或尚未加载完成，请完成后再提取")
+          } else {
+            hideReaderOverlay()
+            payload.put("status", "extracted")
+            payload.put("final_url", finalUrl)
+            payload.put("html", html)
+            payload.put("reason", JSONObject.NULL)
+          }
+          dispatchJsCallback("__docrunResolveAndroidReader", requestId, payload)
+        }
+      }
+    }
+  }
+}

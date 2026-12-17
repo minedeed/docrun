@@ -1,0 +1,9 @@
+id = "zig"
+display_name = "Zig"
+aliases = []
+file_ext = "zig"
+compile = ["zig", "build-exe", "{file}", "-femit-bin={out}"]
+run = ["{out}"]
+timeout_secs = 20
+memory_mb = 512
+allow_network = false

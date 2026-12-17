@@ -1,0 +1,30 @@
+# Rust
+/target
+Cargo.lock
+
+# Frontend / Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+*.local
+
+# Tauri
+src-tauri/gen/schemas/
+src-tauri/gen/android/app/src/main/assets/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/buildSrc/.kotlin/
+src-tauri/target/
+dist-apk/
+*.apk
+*.aab
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# User vault scratch data
+.docrun/

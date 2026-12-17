@@ -1,0 +1,2725 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AppWindow,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Bookmark,
+  BookOpen,
+  BookPlus,
+  Check,
+  CheckCheck,
+  Copy,
+  Download,
+  ExternalLink,
+  FileDown,
+  Globe,
+  Highlighter,
+  Image,
+  Library,
+  Link2,
+  ListTree,
+  Loader2,
+  Maximize2,
+  MessageSquarePlus,
+  Minimize2,
+  Minus,
+  Plus,
+  Quote,
+  RefreshCw,
+  Rss,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import {
+  ebookListBooks,
+  isTauriRuntime,
+  onAndroidReaderPush,
+  openExternalUrl,
+  pickAndImportBookToShelf,
+  readerAddHighlight,
+  readerDeleteArticle,
+  readerDeleteHighlight,
+  readerFetchImageBlobUrl,
+  readerFetchUrl,
+  readerListArticles,
+  readerLoadArticle,
+  readerLocalizeImages,
+  readerOpenWebview,
+  readerSaveArticle,
+  readerUpdateHighlightNote,
+  readerWebviewCapture,
+  readerWebviewFetch,
+  rssExportOpml,
+  rssImportOpml,
+  rssListState,
+  rssMarkRead,
+  rssRefreshAll,
+  rssRefreshFeed,
+  rssSubscribe,
+  rssUnsubscribe,
+  type EbookBookMeta,
+  type LoadedArticle,
+  type RssItem,
+  type RssState,
+  type SavedArticle,
+} from "../lib/ipc";
+import ContextMenu, {
+  type ContextMenuItem,
+  type ContextMenuState,
+} from "./ContextMenu";
+import EbookReaderView from "./EbookReaderView";
+import {
+  clipArticleToMarkdown,
+  DEMO_TUTORIAL_HTML,
+  DEMO_TUTORIAL_URL,
+  detectVerificationChallenge,
+  extractArticleHeadings,
+  extractArticleImageUrls,
+  extractCleanArticle,
+  formatQuoteMarkdown,
+  isLikelyFrameBlockedHost,
+  makeArticleSlug,
+  segmentArticleHtml,
+} from "../lib/reader";
+import { useDocRunStore } from "../store/docrunStore";
+import { APP_THEMES, THEME_BY_ID, type AppTheme } from "../lib/themes";
+import { CURATED_RSS_PRESETS, RSS_PRESET_TAGS } from "../lib/rssPresets";
+import ReaderCodeCard from "./ReaderCodeCard";
+
+type ReaderTheme = AppTheme;
+
+interface SelectionPopup {
+  quote: string;
+  prefix: string;
+  suffix: string;
+  x: number;
+  y: number;
+}
+
+export interface ReaderJumpTarget {
+  articleId?: string;
+  highlightId?: string;
+  url?: string;
+  importedArticle?: LoadedArticle;
+  importedBook?: EbookBookMeta;
+  nonce: number;
+}
+
+interface ReaderPaneProps {
+  vaultRoot: string | null;
+  onAppendToNote: (markdownSnippet: string) => void;
+  onClipArticleToVault?: (
+    relPath: string,
+    markdown: string,
+    imageStats?: { savedCount: number; failedCount: number }
+  ) => Promise<void>;
+  jumpTarget: ReaderJumpTarget | null;
+  isFullWidth?: boolean;
+  onToggleFullWidth?: () => void;
+  booksRefreshNonce?: number;
+  onBooksChange?: (books: EbookBookMeta[], activeBookId: string | null) => void;
+}
+
+const PROGRESS_STORAGE_PREFIX = "docrun_reader_progress_v1:";
+
+function normalizeRssUrlKey(url: string): string {
+  return url
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+function formatRssTime(unixSec: number): string {
+  if (!unixSec) return "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = nowSec - unixSec;
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
+  try {
+    const d = new Date(unixSec * 1000);
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  } catch {
+    return "";
+  }
+}
+
+const ReaderPane = memo(function ReaderPane({
+  vaultRoot,
+  onAppendToNote,
+  onClipArticleToVault,
+  jumpTarget,
+  isFullWidth = false,
+  onToggleFullWidth,
+  booksRefreshNonce = 0,
+  onBooksChange,
+}: ReaderPaneProps) {
+  const [urlInput, setUrlInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [clipping, setClipping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [clippedNotice, setClippedNotice] = useState(false);
+
+  const [savedList, setSavedList] = useState<SavedArticle[]>([]);
+  const [article, setArticle] = useState<LoadedArticle | null>(null);
+  const [panelView, setPanelView] = useState<
+    "article" | "webpage" | "library" | "books" | "rss" | "highlights" | "toc"
+  >("article");
+
+  // Native E-Book Bookshelf state (non-destructive direct reading)
+  const [books, setBooks] = useState<EbookBookMeta[]>([]);
+  const [activeBook, setActiveBook] = useState<EbookBookMeta | null>(null);
+
+  // RSS Subscription state
+  const [rssState, setRssState] = useState<RssState>({ feeds: [], items: [] });
+  const [rssUrlInput, setRssUrlInput] = useState("");
+  const [rssBusy, setRssBusy] = useState(false);
+  const [rssSubscribingUrl, setRssSubscribingUrl] = useState<string | null>(null);
+  const [selectedFeedId, setSelectedFeedId] = useState<string>("all");
+  const [rssUnreadOnly, setRssUnreadOnly] = useState(false);
+  const [rssShowPresets, setRssShowPresets] = useState(false);
+  const [rssPresetTag, setRssPresetTag] = useState<string>("全部");
+  const [rssPresetQuery, setRssPresetQuery] = useState("");
+  const [rssPresetLimit, setRssPresetLimit] = useState(40);
+  const [webpageState, setWebpageState] = useState<{
+    url: string;
+    reason: string | null;
+    frameBlocked: boolean;
+    forceIframe?: boolean;
+  } | null>(null);
+
+  // SimpRead-style reading typography & scroll progress (follows global theme by default, still overridable)
+  const appTheme = useDocRunStore((s) => s.appTheme);
+  const lineHeight = useDocRunStore((s) => s.settings.lineHeight);
+  const [theme, setTheme] = useState<ReaderTheme>(appTheme);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setTheme(appTheme);
+  }, [appTheme]);
+  useEffect(() => {
+    if (!themeMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        themeMenuRef.current &&
+        !themeMenuRef.current.contains(e.target as Node)
+      ) {
+        setThemeMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setThemeMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [themeMenuOpen]);
+  const [fontSize, setFontSize] = useState(15);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const progressLabelRef = useRef<HTMLSpanElement | null>(null);
+  const scrollSaveTimerRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const [selectionPopup, setSelectionPopup] = useState<SelectionPopup | null>(
+    null
+  );
+  const [popupNoteMode, setPopupNoteMode] = useState(false);
+  const [popupNoteDraft, setPopupNoteDraft] = useState("");
+  const [readerCtxMenu, setReaderCtxMenu] = useState<ContextMenuState | null>(
+    null
+  );
+
+  // Inline editing of an existing highlight's note
+  const [editingHlId, setEditingHlId] = useState<string | null>(null);
+  const [editingHlNote, setEditingHlNote] = useState("");
+
+  // Navigation history for in-reader link browsing (e.g. docs/interview index sites)
+  const [navHistory, setNavHistory] = useState<string[]>([]);
+  const [navIndex, setNavIndex] = useState(-1);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const articleBodyRef = useRef<HTMLDivElement | null>(null);
+  const imageCacheRef = useRef<Map<string, string>>(new Map());
+
+  const refreshSavedList = useCallback(async () => {
+    try {
+      const items = await readerListArticles();
+      setSavedList(items);
+    } catch {
+      // ignore before vault opens
+    }
+  }, []);
+
+  const refreshBooksList = useCallback(async () => {
+    try {
+      const list = await ebookListBooks();
+      setBooks(list);
+    } catch {
+      // ignore before vault opens
+    }
+  }, []);
+
+  const refreshRssList = useCallback(async () => {
+    try {
+      const st = await rssListState();
+      setRssState(st);
+    } catch {
+      // ignore before vault opens
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!vaultRoot) return;
+    void refreshSavedList();
+    void refreshBooksList();
+    void refreshRssList();
+  }, [vaultRoot, refreshSavedList, refreshBooksList, refreshRssList]);
+
+  useEffect(() => {
+    if (!vaultRoot || booksRefreshNonce <= 0) return;
+    void refreshBooksList();
+  }, [vaultRoot, booksRefreshNonce, refreshBooksList]);
+
+  const onBooksChangeRef = useRef(onBooksChange);
+  onBooksChangeRef.current = onBooksChange;
+  useEffect(() => {
+    onBooksChangeRef.current?.(books, activeBook?.id ?? null);
+  }, [books, activeBook?.id]);
+
+  const updateProgressDom = (pct: number) => {
+    if (progressBarRef.current) {
+      progressBarRef.current.style.transform = `scaleX(${Math.max(0, Math.min(1, pct / 100))})`;
+    }
+    if (progressLabelRef.current) {
+      progressLabelRef.current.textContent = `${pct}%`;
+    }
+  };
+
+  // Restore saved reading scroll position when switching articles
+  useEffect(() => {
+    if (!article || panelView !== "article") return;
+    const key = `${PROGRESS_STORAGE_PREFIX}${article.meta.id}`;
+    const savedRatio = Number(localStorage.getItem(key) || "0");
+    window.setTimeout(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll > 0 && savedRatio > 0 && savedRatio <= 1) {
+        el.scrollTop = savedRatio * maxScroll;
+        updateProgressDom(Math.round(savedRatio * 100));
+      } else {
+        updateProgressDom(0);
+      }
+    }, 80);
+  }, [article?.meta.id, panelView]);
+
+  const handleArticleScroll = () => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollContainerRef.current;
+      if (!el || !article) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      const ratio =
+        maxScroll > 0
+          ? Math.min(1, Math.max(0, el.scrollTop / maxScroll))
+          : 0;
+      updateProgressDom(Math.round(ratio * 100));
+
+      const articleId = article.meta.id;
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+      }
+      scrollSaveTimerRef.current = window.setTimeout(() => {
+        try {
+          localStorage.setItem(
+            `${PROGRESS_STORAGE_PREFIX}${articleId}`,
+            ratio.toFixed(4)
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }, 400);
+    });
+  };
+
+  const scrollToHighlight = useCallback((highlightId: string) => {
+    window.setTimeout(() => {
+      const container = articleBodyRef.current;
+      if (!container) return;
+      const mark = container.querySelector(
+        `mark[data-highlight-id="${CSS.escape(highlightId)}"]`
+      );
+      if (mark) {
+        mark.scrollIntoView({ behavior: "smooth", block: "center" });
+        mark.classList.add("docrun-hl-pulse");
+        window.setTimeout(() => mark.classList.remove("docrun-hl-pulse"), 1800);
+      }
+    }, 120);
+  }, []);
+
+  const scrollToHeadingIndex = useCallback((headingIndex: number) => {
+    setPanelView("article");
+    window.setTimeout(() => {
+      const container = articleBodyRef.current;
+      if (!container) return;
+      const headings = container.querySelectorAll(
+        ".docrun-reader-prose h1, .docrun-reader-prose h2, .docrun-reader-prose h3"
+      );
+      const target = headings[headingIndex];
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }, 80);
+  }, []);
+
+  // Respond to bi-directional backlink clicks or web URL opens from the Markdown editor
+  useEffect(() => {
+    if (!jumpTarget) return;
+    void (async () => {
+      try {
+        setError(null);
+        if (jumpTarget.importedBook) {
+          setActiveBook(jumpTarget.importedBook);
+          setPanelView("books");
+          void refreshBooksList();
+          return;
+        }
+        if (jumpTarget.importedArticle) {
+          setArticle(jumpTarget.importedArticle);
+          setUrlInput(jumpTarget.importedArticle.meta.source_url);
+          setPanelView("article");
+          void refreshSavedList();
+          return;
+        }
+        if (jumpTarget.url) {
+          await handleFetchUrl(jumpTarget.url);
+          return;
+        }
+        if (
+          jumpTarget.articleId &&
+          (!article || article.meta.id !== jumpTarget.articleId)
+        ) {
+          const loaded = await readerLoadArticle(jumpTarget.articleId);
+          setArticle(loaded);
+          setUrlInput(loaded.meta.source_url);
+        }
+        setPanelView("article");
+        if (jumpTarget.highlightId) {
+          scrollToHighlight(jumpTarget.highlightId);
+        }
+      } catch (err) {
+        setError(`无法打开目标文章: ${String(err)}`);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpTarget]);
+
+  const segments = useMemo(() => {
+    if (!article) return [];
+    return segmentArticleHtml(article.html, article.highlights);
+  }, [article]);
+
+  const headings = useMemo(() => {
+    if (!article) return [];
+    return extractArticleHeadings(article.html);
+  }, [article]);
+
+  // Proxy remote article images via Rust reqwest cache to bypass anti-hotlink / CORS
+  useEffect(() => {
+    if (!article || panelView !== "article" || !articleBodyRef.current) return;
+    const imgs = articleBodyRef.current.querySelectorAll("img");
+    imgs.forEach((img) => {
+      const src = img.getAttribute("src") ?? "";
+      if (!src.startsWith("http://") && !src.startsWith("https://")) return;
+      const cached = imageCacheRef.current.get(src);
+      if (cached) {
+        img.src = cached;
+        return;
+      }
+      void readerFetchImageBlobUrl(src, article.meta.source_url).then((blobUrl) => {
+        if (blobUrl) {
+          imageCacheRef.current.set(src, blobUrl);
+          img.src = blobUrl;
+        }
+      });
+    });
+  }, [article, panelView, segments]);
+
+  const pushNavHistory = useCallback(
+    (url: string) => {
+      setNavHistory((prev) => {
+        const base = prev.slice(0, navIndex + 1);
+        if (base[base.length - 1] === url) return base;
+        const next = [...base, url];
+        setNavIndex(next.length - 1);
+        return next;
+      });
+    },
+    [navIndex]
+  );
+
+  const switchToNormalWebpage = useCallback(
+    (
+      url: string,
+      reason: string | null,
+      frameBlocked: boolean,
+      pushHistory: boolean,
+      alreadyOpenedWindow = false
+    ) => {
+      const blocked = frameBlocked || isLikelyFrameBlockedHost(url);
+      setWebpageState({
+        url,
+        reason,
+        frameBlocked: blocked,
+        forceIframe: false,
+      });
+      setUrlInput(url);
+      setPanelView("webpage");
+      if (pushHistory) {
+        pushNavHistory(url);
+      }
+      if (blocked && isTauriRuntime() && !alreadyOpenedWindow) {
+        void readerOpenWebview(url).catch(() => {});
+      }
+    },
+    [pushNavHistory]
+  );
+
+  const saveAndOpenExtracted = async (
+    finalUrl: string,
+    rawHtml: string,
+    frameBlocked: boolean,
+    pushHistory: boolean
+  ) => {
+    const clean = extractCleanArticle(rawHtml, finalUrl);
+    const saved = await readerSaveArticle({
+      sourceUrl: finalUrl,
+      title: clean.title,
+      byline: clean.byline,
+      siteName: clean.siteName,
+      cleanedHtml: clean.html,
+    });
+    setArticle(saved);
+    setWebpageState({
+      url: finalUrl,
+      reason: null,
+      frameBlocked: frameBlocked || isLikelyFrameBlockedHost(finalUrl),
+      forceIframe: false,
+    });
+    setUrlInput(finalUrl);
+    setPanelView("article");
+    if (pushHistory) {
+      pushNavHistory(finalUrl);
+    }
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+    await refreshSavedList();
+  };
+
+  /**
+   * Headless-first fallback via hidden native WebView (Chrome UA):
+   * - No verification -> silently extracts rendered DOM into SimpRead clean reader!
+   * - Verification detected -> Rust pops open the visible window ("有验证就打开头")!
+   */
+  const tryHeadlessWebviewFallback = async (
+    targetUrl: string,
+    fallbackReason: string | null,
+    frameBlocked: boolean,
+    pushHistory: boolean
+  ) => {
+    if (!isTauriRuntime()) {
+      switchToNormalWebpage(targetUrl, fallbackReason, frameBlocked, pushHistory);
+      return;
+    }
+    const wv = await readerWebviewFetch(targetUrl);
+    if (wv.status === "extracted" && wv.html.trim()) {
+      const wvClean = extractCleanArticle(wv.html, wv.final_url);
+      const wvText = wvClean.html
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const postCheck = detectVerificationChallenge({
+        requestedUrl: targetUrl,
+        finalUrl: wv.final_url,
+        rawHtml: wv.html,
+        cleanedText: wvText,
+      });
+      if (!postCheck.detected && wvText.length >= 60) {
+        await saveAndOpenExtracted(
+          wv.final_url,
+          wv.html,
+          frameBlocked,
+          pushHistory
+        );
+        return;
+      }
+      // Still looks like verification after rendering -> pop visible window
+      switchToNormalWebpage(
+        postCheck.fallbackUrl,
+        postCheck.reason ?? fallbackReason,
+        true,
+        pushHistory,
+        false
+      );
+      return;
+    }
+
+    // Rust already revealed the visible window for user verification
+    switchToNormalWebpage(
+      wv.final_url || targetUrl,
+      wv.reason ?? fallbackReason,
+      true,
+      pushHistory,
+      true
+    );
+  };
+
+  const handleCaptureFromWebview = async () => {
+    if (!isTauriRuntime()) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const wv = await readerWebviewCapture();
+      if (wv.status === "extracted" && wv.html.trim()) {
+        await saveAndOpenExtracted(wv.final_url, wv.html, true, true);
+      } else {
+        setWebpageState((prev) => ({
+          url: wv.final_url || prev?.url || urlInput,
+          reason: wv.reason ?? "浏览窗口仍在验证页，请完成验证后再点击提取",
+          frameBlocked: true,
+          forceIframe: false,
+        }));
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Receive 1-tap extracted DOM pushed from Android native in-app verification overlay
+  const saveAndOpenExtractedRef = useRef(saveAndOpenExtracted);
+  saveAndOpenExtractedRef.current = saveAndOpenExtracted;
+  useEffect(() => {
+    return onAndroidReaderPush((wv) => {
+      if (wv.status === "extracted" && wv.html.trim()) {
+        setLoading(true);
+        setError(null);
+        void saveAndOpenExtractedRef
+          .current(wv.final_url, wv.html, true, true)
+          .catch((err) => setError(String(err)))
+          .finally(() => setLoading(false));
+      }
+    });
+  }, []);
+
+  const handleFetchUrl = async (rawUrl?: string, pushHistory = true) => {
+    const target = (rawUrl ?? urlInput).trim();
+    if (!target) return;
+    const normalized = /^https?:\/\//i.test(target)
+      ? target
+      : `https://${target}`;
+
+    setLoading(true);
+    setError(null);
+    setSelectionPopup(null);
+    setPopupNoteMode(false);
+    try {
+      const page = await readerFetchUrl(normalized);
+      const rawCheck = detectVerificationChallenge({
+        requestedUrl: normalized,
+        finalUrl: page.final_url,
+        rawHtml: page.html,
+        statusCode: page.status_code,
+      });
+      if (rawCheck.detected) {
+        await tryHeadlessWebviewFallback(
+          rawCheck.fallbackUrl,
+          rawCheck.reason,
+          Boolean(page.frame_blocked),
+          pushHistory
+        );
+        return;
+      }
+
+      const clean = extractCleanArticle(page.html, page.final_url);
+      const cleanPlainText = clean.html
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const cleanCheck = detectVerificationChallenge({
+        requestedUrl: normalized,
+        finalUrl: page.final_url,
+        rawHtml: page.html,
+        cleanedText: cleanPlainText,
+        statusCode: page.status_code,
+      });
+      if (cleanCheck.detected || cleanPlainText.length < 100) {
+        await tryHeadlessWebviewFallback(
+          cleanCheck.detected ? cleanCheck.fallbackUrl : page.final_url,
+          cleanCheck.reason ??
+            "该页面依赖浏览器渲染，已尝试无头加载",
+          Boolean(page.frame_blocked),
+          pushHistory
+        );
+        return;
+      }
+
+      await saveAndOpenExtracted(
+        page.final_url,
+        page.html,
+        Boolean(page.frame_blocked),
+        pushHistory
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleNavBack = () => {
+    if (navIndex <= 0) return;
+    const nextIdx = navIndex - 1;
+    const targetUrl = navHistory[nextIdx];
+    if (!targetUrl) return;
+    setNavIndex(nextIdx);
+    void handleFetchUrl(targetUrl, false);
+  };
+
+  const handleNavForward = () => {
+    if (navIndex < 0 || navIndex >= navHistory.length - 1) return;
+    const nextIdx = navIndex + 1;
+    const targetUrl = navHistory[nextIdx];
+    if (!targetUrl) return;
+    setNavIndex(nextIdx);
+    void handleFetchUrl(targetUrl, false);
+  };
+
+  // Intercept ALL link clicks inside the rendered Reader article so clicking links
+  // NEVER navigates/hijacks the full Tauri app window.
+  const handleArticleClick = (e: React.MouseEvent<HTMLElement>) => {
+    const anchor = (e.target as HTMLElement | null)?.closest("a");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href")?.trim();
+    if (!href) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    // 1. Same-page anchor (`#section`)
+    if (href.startsWith("#")) {
+      const targetId = decodeURIComponent(href.slice(1));
+      const container = articleBodyRef.current;
+      if (container && targetId) {
+        const el = container.querySelector(`[id="${CSS.escape(targetId)}"]`);
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
+
+    // 2. Check if it's an anchor on the exact same article URL
+    if (article) {
+      try {
+        const cur = new URL(article.meta.source_url);
+        const dest = new URL(href, cur);
+        if (
+          dest.origin === cur.origin &&
+          dest.pathname === cur.pathname &&
+          dest.hash
+        ) {
+          const targetId = decodeURIComponent(dest.hash.slice(1));
+          const el = articleBodyRef.current?.querySelector(
+            `[id="${CSS.escape(targetId)}"]`
+          );
+          if (el) {
+            el.scrollIntoView({ behavior: "smooth", block: "start" });
+            return;
+          }
+        }
+      } catch {
+        // continue to standard link handling
+      }
+    }
+
+    // 3. Ctrl/Cmd/Shift + Click opens in system browser; normal click opens inside Reader Pane!
+    if (/^https?:\/\//i.test(href)) {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        void openExternalUrl(href).catch((err) => setError(String(err)));
+      } else {
+        void handleFetchUrl(href, true);
+      }
+    }
+  };
+
+  const handleLoadDemoTutorial = async () => {
+    setLoading(true);
+    setError(null);
+    setSelectionPopup(null);
+    try {
+      const clean = extractCleanArticle(DEMO_TUTORIAL_HTML, DEMO_TUTORIAL_URL);
+      const saved = await readerSaveArticle({
+        sourceUrl: DEMO_TUTORIAL_URL,
+        title: clean.title,
+        byline: "DocRun 官方示例",
+        siteName: "docrun.ink",
+        cleanedHtml: clean.html,
+      });
+      setArticle(saved);
+      setUrlInput(DEMO_TUTORIAL_URL);
+      setPanelView("article");
+      await refreshSavedList();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleClipToVault = async () => {
+    if (!article || !onClipArticleToVault || clipping) return;
+    setClipping(true);
+    setError(null);
+    try {
+      const { clippingsDir, autoLocalizeImages } =
+        useDocRunStore.getState().settings;
+      const cleanClipDir =
+        clippingsDir.replace(/^\/+|\/+$/g, "") || "clippings";
+      const slug = makeArticleSlug(article.meta.title);
+      const imageUrls = extractArticleImageUrls(article.html);
+      const targetDirRel = `${cleanClipDir}/assets/${slug}`;
+
+      let imagePathMap: Record<string, string> = {};
+      let savedCount = 0;
+      let failedCount = 0;
+
+      if (autoLocalizeImages && imageUrls.length > 0) {
+        const res = await readerLocalizeImages({
+          targetDirRel,
+          imageUrls,
+          refererUrl: article.meta.source_url,
+        });
+        failedCount = res.failed;
+        for (const [remoteUrl, filename] of Object.entries(res.saved)) {
+          imagePathMap[remoteUrl] = `assets/${slug}/${filename}`;
+          savedCount += 1;
+        }
+      }
+
+      const { markdown } = clipArticleToMarkdown(article, imagePathMap);
+      const relPath = `${cleanClipDir}/${slug}.md`;
+      await onClipArticleToVault(relPath, markdown, {
+        savedCount,
+        failedCount,
+      });
+      setClippedNotice(true);
+      window.setTimeout(() => setClippedNotice(false), 2000);
+    } catch (err) {
+      setError(`整理到本地失败: ${String(err)}`);
+    } finally {
+      setClipping(false);
+    }
+  };
+
+  const handleOpenSaved = async (articleId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const loaded = await readerLoadArticle(articleId);
+      setArticle(loaded);
+      setWebpageState({
+        url: loaded.meta.source_url,
+        reason: null,
+        frameBlocked: isLikelyFrameBlockedHost(loaded.meta.source_url),
+        forceIframe: false,
+      });
+      setUrlInput(loaded.meta.source_url);
+      setPanelView("article");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteSaved = async (articleId: string) => {
+    await readerDeleteArticle(articleId);
+    if (article?.meta.id === articleId) {
+      setArticle(null);
+    }
+    await refreshSavedList();
+  };
+
+  // Detect text selection in prose to pop up SimpRead highlight / note / quote-to-note bar
+  const handleProseMouseUp = () => {
+    if (!article || panelView !== "article") return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      if (!popupNoteMode) setSelectionPopup(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 2) {
+      setSelectionPopup(null);
+      return;
+    }
+
+    const range = sel.getRangeAt(0);
+    const containerEl = articleBodyRef.current;
+    if (!containerEl || !containerEl.contains(range.commonAncestorContainer)) {
+      setSelectionPopup(null);
+      return;
+    }
+    const anchorEl =
+      range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.commonAncestorContainer as HTMLElement)
+        : range.commonAncestorContainer.parentElement;
+    if (anchorEl?.closest(".cm-editor")) {
+      setSelectionPopup(null);
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    const fullText = range.startContainer.textContent ?? "";
+    const startIdx = Math.max(0, range.startOffset - 24);
+    const prefix = fullText.slice(startIdx, range.startOffset);
+    const suffix = fullText.slice(
+      range.endOffset,
+      Math.min(fullText.length, range.endOffset + 24)
+    );
+
+    setPopupNoteMode(false);
+    setPopupNoteDraft("");
+    setSelectionPopup({
+      quote: text,
+      prefix,
+      suffix,
+      x: Math.min(Math.max(rect.left + rect.width / 2, 130), window.innerWidth - 150),
+      y: Math.max(rect.top - 46, 52),
+    });
+  };
+
+  const handleCreateHighlight = async (
+    color: string,
+    alsoQuoteToNote: boolean,
+    noteText?: string
+  ) => {
+    if (!article || !selectionPopup) return;
+    const cleanNote = noteText?.trim() || null;
+    try {
+      const hl = await readerAddHighlight({
+        articleId: article.meta.id,
+        exactQuote: selectionPopup.quote,
+        prefix: selectionPopup.prefix,
+        suffix: selectionPopup.suffix,
+        color,
+        note: cleanNote,
+      });
+      setArticle((prev) =>
+        prev ? { ...prev, highlights: [...prev.highlights, hl] } : prev
+      );
+      if (alsoQuoteToNote) {
+        const baseQuote = formatQuoteMarkdown({
+          quote: selectionPopup.quote,
+          articleTitle: article.meta.title,
+          sourceUrl: article.meta.source_url,
+          articleId: article.meta.id,
+          highlightId: hl.id,
+        });
+        const fullMd = cleanNote
+          ? `${baseQuote}\n**批注想法**：${cleanNote}\n`
+          : baseQuote;
+        onAppendToNote(fullMd);
+      }
+      window.getSelection()?.removeAllRanges();
+      setSelectionPopup(null);
+      setPopupNoteMode(false);
+      setPopupNoteDraft("");
+    } catch (err) {
+      setError(`保存高亮失败: ${String(err)}`);
+    }
+  };
+
+  const handleSaveEditedHighlightNote = async (highlightId: string) => {
+    if (!article) return;
+    try {
+      const updated = await readerUpdateHighlightNote(
+        article.meta.id,
+        highlightId,
+        editingHlNote
+      );
+      setArticle((prev) =>
+        prev
+          ? {
+              ...prev,
+              highlights: prev.highlights.map((h) =>
+                h.id === highlightId ? updated : h
+              ),
+            }
+          : prev
+      );
+      setEditingHlId(null);
+      setEditingHlNote("");
+    } catch (err) {
+      setError(`更新批注失败: ${String(err)}`);
+    }
+  };
+
+  const handleRemoveHighlight = async (highlightId: string) => {
+    if (!article) return;
+    await readerDeleteHighlight(article.meta.id, highlightId);
+    setArticle((prev) =>
+      prev
+        ? {
+            ...prev,
+            highlights: prev.highlights.filter((h) => h.id !== highlightId),
+          }
+        : prev
+    );
+  };
+
+  const handleImportEbook = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const book = await pickAndImportBookToShelf();
+      if (!book) return;
+      await refreshBooksList();
+      setActiveBook(book);
+      setPanelView("books");
+    } catch (err) {
+      setError(`导入电子书失败: ${String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const totalRssUnread = useMemo(
+    () => rssState.feeds.reduce((acc, f) => acc + f.unread_count, 0),
+    [rssState.feeds]
+  );
+
+  const visibleRssItems = useMemo(() => {
+    return rssState.items.filter((item) => {
+      if (selectedFeedId !== "all" && item.feed_id !== selectedFeedId) {
+        return false;
+      }
+      if (rssUnreadOnly && item.is_read) return false;
+      return true;
+    });
+  }, [rssState.items, selectedFeedId, rssUnreadOnly]);
+
+  const subscribedRssUrlSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of rssState.feeds) {
+      s.add(normalizeRssUrlKey(f.url));
+    }
+    return s;
+  }, [rssState.feeds]);
+
+  const filteredRssPresets = useMemo(() => {
+    const q = rssPresetQuery.trim().toLowerCase();
+    return CURATED_RSS_PRESETS.filter((p) => {
+      if (rssPresetTag !== "全部" && p.tag !== rssPresetTag) return false;
+      if (
+        q &&
+        !p.title.toLowerCase().includes(q) &&
+        !p.url.toLowerCase().includes(q) &&
+        !p.tag.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [rssPresetTag, rssPresetQuery]);
+
+  const handleRssSubscribe = async (rawUrl?: string) => {
+    const target = (rawUrl ?? rssUrlInput).trim();
+    if (!target) return;
+    const normalized = /^https?:\/\//i.test(target)
+      ? target
+      : `https://${target}`;
+    setRssBusy(true);
+    setRssSubscribingUrl(normalized);
+    setError(null);
+    try {
+      const next = await rssSubscribe(normalized);
+      setRssState(next);
+      if (!rawUrl) setRssUrlInput("");
+    } catch (err) {
+      setError(`订阅失败: ${String(err)}`);
+    } finally {
+      setRssBusy(false);
+      setRssSubscribingUrl(null);
+    }
+  };
+
+  const handleRssRefresh = async () => {
+    setRssBusy(true);
+    setError(null);
+    try {
+      const next =
+        selectedFeedId !== "all"
+          ? await rssRefreshFeed(selectedFeedId)
+          : await rssRefreshAll();
+      setRssState(next);
+    } catch (err) {
+      setError(`刷新订阅失败: ${String(err)}`);
+    } finally {
+      setRssBusy(false);
+    }
+  };
+
+  const handleRssUnsubscribe = async (feedId: string) => {
+    try {
+      const next = await rssUnsubscribe(feedId);
+      setRssState(next);
+      if (selectedFeedId === feedId) setSelectedFeedId("all");
+    } catch (err) {
+      setError(`取消订阅失败: ${String(err)}`);
+    }
+  };
+
+  const handleRssOpenItem = async (item: RssItem, forceFetchFull = false) => {
+    // Mark read optimistically & persist
+    if (!item.is_read) {
+      void rssMarkRead({ itemId: item.id, read: true })
+        .then(setRssState)
+        .catch(() => {});
+    }
+
+    const rawHtml = item.content_html?.trim() ?? "";
+    const plainLen = rawHtml
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim().length;
+
+    if (!forceFetchFull && rawHtml && plainLen >= 220) {
+      setLoading(true);
+      setError(null);
+      try {
+        const clean = extractCleanArticle(
+          `<!doctype html><html><head><title>${item.title}</title></head><body><article><h1>${item.title}</h1>${rawHtml}</article></body></html>`,
+          item.link || "https://docrun.ink/rss"
+        );
+        const saved = await readerSaveArticle({
+          sourceUrl: item.link || `rss://${item.id}`,
+          title: item.title,
+          byline: item.author ?? item.feed_title,
+          siteName: item.feed_title,
+          cleanedHtml: clean.html || rawHtml,
+        });
+        setArticle(saved);
+        setUrlInput(item.link);
+        setPanelView("article");
+        await refreshSavedList();
+        return;
+      } catch (err) {
+        setError(`渲染订阅正文失败: ${String(err)}`);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    if (item.link) {
+      await handleFetchUrl(item.link, true);
+    }
+  };
+
+  const handleRssImportOpmlFile = () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".opml,.xml,text/xml,application/xml,text/x-opml";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      setRssBusy(true);
+      setError(null);
+      try {
+        const xml = await file.text();
+        const next = await rssImportOpml(xml);
+        setRssState(next);
+      } catch (err) {
+        setError(`导入 OPML 失败: ${String(err)}`);
+      } finally {
+        setRssBusy(false);
+      }
+    };
+    input.click();
+  };
+
+  const handleRssExportOpmlFile = async () => {
+    try {
+      const xml = await rssExportOpml();
+      if (!xml) return;
+      const blob = new Blob([xml], { type: "application/xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "docrun-rss-subscriptions.opml";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(`导出 OPML 失败: ${String(err)}`);
+    }
+  };
+
+  const t = THEME_BY_ID[theme].reader;
+  const activeReaderTheme = THEME_BY_ID[theme];
+
+  return (
+    <div className="relative flex h-full flex-col bg-slate-950">
+      {/* URL Fetch Bar + In-Reader Back/Forward */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleFetchUrl();
+        }}
+        className="flex items-center gap-1 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-2"
+      >
+        <button
+          type="button"
+          onClick={handleNavBack}
+          disabled={navIndex <= 0 || loading}
+          className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+          title="阅读器后退"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={handleNavForward}
+          disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || loading}
+          className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+          title="阅读器前进"
+        >
+          <ArrowRight className="h-3.5 w-3.5" />
+        </button>
+        <BookOpen className="ml-0.5 h-4 w-4 shrink-0 text-sky-400" />
+        <input
+          type="text"
+          value={urlInput}
+          onChange={(e) => setUrlInput(e.target.value)}
+          placeholder="输入网页链接回车阅读，支持博客、技术文档与公众号..."
+          className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={loading}
+          className="flex shrink-0 items-center gap-1 rounded-md bg-sky-500/20 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 disabled:opacity-50"
+        >
+          {loading ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <span>阅读</span>
+          )}
+        </button>
+      </form>
+
+      {/* SimpRead Controls Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              setPanelView((v) => (v === "library" ? "article" : "library"))
+            }
+            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              panelView === "library"
+                ? "bg-sky-500/20 text-sky-300"
+                : "hover:bg-slate-800 hover:text-slate-200"
+            }`}
+            title="稍后读离线库"
+          >
+            <Library className="h-3 w-3" />
+            <span>书库 ({savedList.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setPanelView((v) => {
+                if (v === "books") {
+                  if (activeBook) {
+                    setActiveBook(null);
+                    return "books";
+                  }
+                  return "article";
+                }
+                return "books";
+              })
+            }
+            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              panelView === "books"
+                ? "bg-emerald-500/20 text-emerald-300"
+                : "hover:bg-slate-800 hover:text-slate-200"
+            }`}
+            title="原生电子书架（EPUB / AZW3 / MOBI 原版直读）"
+          >
+            <BookOpen className="h-3 w-3 text-emerald-400" />
+            <span>书架 ({books.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setPanelView((v) => (v === "rss" ? "article" : "rss"))
+            }
+            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              panelView === "rss"
+                ? "bg-sky-500/20 text-sky-300"
+                : "hover:bg-slate-800 hover:text-slate-200"
+            }`}
+            title="RSS / Atom 订阅阅读"
+          >
+            <Rss className="h-3 w-3 text-amber-400" />
+            <span>订阅</span>
+            {totalRssUnread > 0 && (
+              <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-medium text-amber-300">
+                {totalRssUnread > 99 ? "99+" : totalRssUnread}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void handleImportEbook()}
+            className="flex items-center gap-1 rounded px-2 py-0.5 text-emerald-400 transition hover:bg-emerald-500/15 disabled:opacity-50"
+            title="导入本地 EPUB / AZW3 / MOBI 电子书"
+          >
+            <BookPlus className="h-3 w-3" />
+            <span>导入图书</span>
+          </button>
+
+          {(article || webpageState) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (panelView === "webpage") {
+                  if (article) {
+                    setPanelView("article");
+                  } else if (webpageState) {
+                    void handleFetchUrl(webpageState.url, false);
+                  }
+                } else {
+                  const targetUrl =
+                    webpageState?.url || article?.meta.source_url;
+                  if (targetUrl) {
+                    const blocked = isLikelyFrameBlockedHost(targetUrl);
+                    setWebpageState((prev) =>
+                      prev && prev.url === targetUrl
+                        ? prev
+                        : {
+                            url: targetUrl,
+                            reason: null,
+                            frameBlocked: blocked,
+                            forceIframe: false,
+                          }
+                    );
+                    setPanelView("webpage");
+                    if (blocked && isTauriRuntime()) {
+                      void readerOpenWebview(targetUrl).catch(() => {});
+                    }
+                  }
+                }
+              }}
+              className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                panelView === "webpage"
+                  ? "bg-sky-500/20 text-sky-300"
+                  : "hover:bg-slate-800 hover:text-slate-200"
+              }`}
+              title={
+                panelView === "webpage"
+                  ? "返回简洁阅读模式"
+                  : "切换到正常原网页展示"
+              }
+            >
+              <Globe className="h-3 w-3" />
+              <span>原网页</span>
+            </button>
+          )}
+
+          {article && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setPanelView((v) =>
+                    v === "highlights" ? "article" : "highlights"
+                  )
+                }
+                className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                  panelView === "highlights"
+                    ? "bg-amber-500/20 text-amber-300"
+                    : "hover:bg-slate-800 hover:text-slate-200"
+                }`}
+                title="当前文章高亮与想法批注"
+              >
+                <Highlighter className="h-3 w-3" />
+                <span>批注 ({article.highlights.length})</span>
+              </button>
+
+              {headings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPanelView((v) => (v === "toc" ? "article" : "toc"))
+                  }
+                  className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                    panelView === "toc"
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "hover:bg-slate-800 hover:text-slate-200"
+                  }`}
+                  title="阅读器文章大纲"
+                >
+                  <ListTree className="h-3 w-3" />
+                  <span>目录</span>
+                </button>
+              )}
+
+              {onClipArticleToVault && (
+                <button
+                  type="button"
+                  disabled={clipping}
+                  onClick={() => void handleClipToVault()}
+                  className="flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-60"
+                  title="一键整理到本地 Vault（自动将文章图片下载缓存到 clippings/assets/，随笔记目录一起同步）"
+                >
+                  {clipping ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>缓存图片中...</span>
+                    </>
+                  ) : clippedNotice ? (
+                    <>
+                      <Check className="h-3 w-3" />
+                      <span>已整理到本地</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileDown className="h-3 w-3" />
+                      <span>整理到本地</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Reading Theme, Progress & Font Size */}
+        <div className="flex items-center gap-1">
+          {article && panelView === "article" && (
+            <span
+              ref={progressLabelRef}
+              className="mr-1 font-mono text-[10px] text-slate-500"
+            >
+              0%
+            </span>
+          )}
+          <div ref={themeMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setThemeMenuOpen((v) => !v)}
+              title={`切换阅读器纸面主题（当前：${activeReaderTheme.name}）`}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] transition ${
+                themeMenuOpen
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              }`}
+            >
+              <span
+                className="relative inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
+                style={{ backgroundColor: activeReaderTheme.swatchBg }}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: activeReaderTheme.swatchAccent }}
+                />
+              </span>
+              <span>{activeReaderTheme.shortName}</span>
+            </button>
+
+            {themeMenuOpen && (
+              <div className="docrun-popover absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-slate-700/80 p-2 backdrop-blur">
+                <div className="mb-1.5 px-1 text-[10px] font-medium text-slate-500">
+                  阅读器纸面主题
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {APP_THEMES.map((item) => {
+                    const active = theme === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setTheme(item.id);
+                          setThemeMenuOpen(false);
+                        }}
+                        className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[11px] transition ${
+                          active
+                            ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                            : "border-transparent text-slate-300 hover:bg-slate-800/70 hover:text-slate-100"
+                        }`}
+                        title={item.description}
+                      >
+                        <span
+                          className="relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
+                          style={{ backgroundColor: item.swatchBg }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: item.swatchAccent }}
+                          />
+                        </span>
+                        <span className="truncate">{item.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <span className="mx-1 h-3.5 w-px bg-slate-800" />
+
+          <button
+            type="button"
+            onClick={() => setFontSize((s) => Math.max(13, s - 1))}
+            className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
+            title="缩小字号"
+          >
+            A-
+          </button>
+          <button
+            type="button"
+            onClick={() => setFontSize((s) => Math.min(20, s + 1))}
+            className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
+            title="放大字号"
+          >
+            A+
+          </button>
+
+          {onToggleFullWidth && (
+            <>
+              <span className="mx-1 hidden h-3.5 w-px bg-slate-800 lg:inline-block" />
+              <button
+                type="button"
+                onClick={onToggleFullWidth}
+                className={`hidden items-center gap-1 rounded px-1.5 py-0.5 transition lg:inline-flex ${
+                  isFullWidth
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                }`}
+                title={isFullWidth ? "恢复笔记与阅读器分屏" : "全宽专注阅读"}
+              >
+                {isFullWidth ? (
+                  <Minimize2 className="h-3 w-3" />
+                ) : (
+                  <Maximize2 className="h-3 w-3" />
+                )}
+                <span>{isFullWidth ? "分屏" : "全宽"}</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Reading Progress Bar */}
+      {article && panelView === "article" && (
+        <div className="h-0.5 w-full overflow-hidden bg-slate-800/70">
+          <div
+            ref={progressBarRef}
+            className="h-full w-full origin-left bg-sky-400"
+            style={{ transform: "scaleX(0)" }}
+          />
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
+          <span className="truncate">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="ml-2 shrink-0 underline"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* Main Reader Content Area */}
+      {panelView === "books" ? (
+        <EbookReaderView
+          books={books}
+          activeBook={activeBook}
+          theme={theme}
+          fontSize={fontSize}
+          lineHeight={lineHeight}
+          loading={loading}
+          onSelectBook={setActiveBook}
+          onBookProgressUpdated={(prog) => {
+            setBooks((prev) =>
+              prev.map((b) =>
+                b.id === prog.book_id
+                  ? {
+                      ...b,
+                      current_chapter: prog.current_chapter,
+                      current_progress: prog.current_progress,
+                      last_read_unix: prog.last_read_unix,
+                    }
+                  : b
+              )
+            );
+            setActiveBook((prev) =>
+              prev && prev.id === prog.book_id
+                ? {
+                    ...prev,
+                    current_chapter: prog.current_chapter,
+                    current_progress: prog.current_progress,
+                    last_read_unix: prog.last_read_unix,
+                  }
+                : prev
+            );
+          }}
+          onRefreshBooks={refreshBooksList}
+          onImportBook={handleImportEbook}
+          onAppendQuoteToNote={onAppendToNote}
+        />
+      ) : panelView === "rss" ? (
+        <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
+          {/* Add RSS Feed Bar + Actions */}
+          <div className="space-y-2 border-b border-slate-800/80 bg-slate-900/60 p-3">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleRssSubscribe();
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={rssUrlInput}
+                onChange={(e) => setRssUrlInput(e.target.value)}
+                placeholder="输入 RSS / Atom 链接，或直接粘贴博客首页..."
+                className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={rssBusy || !rssUrlInput.trim()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 disabled:opacity-40"
+              >
+                {rssBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                <span>订阅</span>
+              </button>
+            </form>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  disabled={rssBusy || rssState.feeds.length === 0}
+                  onClick={() => void handleRssRefresh()}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300 disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3 w-3 ${rssBusy ? "animate-spin" : ""}`} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={totalRssUnread === 0}
+                  onClick={() =>
+                    void rssMarkRead({
+                      feedId: selectedFeedId === "all" ? undefined : selectedFeedId,
+                      read: true,
+                    })
+                      .then(setRssState)
+                      .catch((e) => setError(String(e)))
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
+                >
+                  <CheckCheck className="h-3 w-3" />
+                  <span>全部已读</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRssUnreadOnly((v) => !v)}
+                  className={`rounded-md border px-2 py-1 transition ${
+                    rssUnreadOnly
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                      : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  仅看未读
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRssShowPresets((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 transition ${
+                    rssShowPresets || rssState.feeds.length === 0
+                      ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
+                      : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="浏览内置热门 RSS 推荐目录"
+                >
+                  <Rss className="h-3 w-3" />
+                  <span>推荐源 ({CURATED_RSS_PRESETS.length})</span>
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={rssBusy}
+                  onClick={handleRssImportOpmlFile}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200"
+                  title="导入 OPML 订阅列表"
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>导入 OPML</span>
+                </button>
+                {rssState.feeds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRssExportOpmlFile()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200"
+                    title="导出 OPML 备份"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>导出</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Subscribed Feed Filter Chips */}
+            {rssState.feeds.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setSelectedFeedId("all")}
+                  className={`shrink-0 rounded-full border px-2.5 py-0.5 transition ${
+                    selectedFeedId === "all"
+                      ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  全部 ({rssState.feeds.length})
+                </button>
+                {rssState.feeds.map((feed) => (
+                  <div
+                    key={feed.id}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border pl-2.5 pr-1 py-0.5 transition ${
+                      selectedFeedId === feed.id
+                        ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
+                        : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFeedId(feed.id)}
+                      className="inline-flex items-center gap-1"
+                      title={feed.last_error ?? feed.url}
+                    >
+                      <span className="max-w-[120px] truncate">{feed.title}</span>
+                      {feed.unread_count > 0 && (
+                        <span className="rounded-full bg-amber-500/25 px-1 text-[10px] text-amber-300">
+                          {feed.unread_count}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRssUnsubscribe(feed.id)}
+                      className="rounded-full p-0.5 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                      title="取消订阅"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* RSS Items / Curated Top-RSS-List Catalog */}
+          <div className="flex-1 overflow-y-auto p-3">
+            {rssState.feeds.length === 0 || rssShowPresets ? (
+              <div className="mx-auto max-w-xl space-y-3 py-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-200">
+                      热门中文 RSS 推荐列表（共 {CURATED_RSS_PRESETS.length} 个）
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      收录 top-rss-list 热门源与精选技术博客，点击即可一键订阅，支持搜索与分类筛选。
+                    </p>
+                  </div>
+                  {rssState.feeds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRssShowPresets(false)}
+                      className="shrink-0 rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+                    >
+                      返回文章列表
+                    </button>
+                  )}
+                </div>
+
+                {/* Search + Category Filter */}
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    value={rssPresetQuery}
+                    onChange={(e) => {
+                      setRssPresetQuery(e.target.value);
+                      setRssPresetLimit(40);
+                    }}
+                    placeholder={`搜索 ${CURATED_RSS_PRESETS.length} 个推荐订阅源（名称、分类或网址）...`}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                    {RSS_PRESET_TAGS.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          setRssPresetTag(tag);
+                          setRssPresetLimit(40);
+                        }}
+                        className={`rounded-full border px-2.5 py-0.5 transition ${
+                          rssPresetTag === tag
+                            ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-900/50 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                    <span className="ml-auto text-[10px] text-slate-500">
+                      匹配 {filteredRssPresets.length} 项
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {filteredRssPresets.slice(0, rssPresetLimit).map((preset) => {
+                    const isSubscribed = subscribedRssUrlSet.has(
+                      normalizeRssUrlKey(preset.url)
+                    );
+                    const isThisBusy =
+                      rssSubscribingUrl !== null &&
+                      normalizeRssUrlKey(rssSubscribingUrl) ===
+                        normalizeRssUrlKey(preset.url);
+                    return (
+                      <div
+                        key={preset.url}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/50 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                            <span className="truncate">{preset.title}</span>
+                            <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              {preset.tag}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
+                            {preset.url}
+                          </div>
+                        </div>
+                        {isSubscribed ? (
+                          <span className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                            已订阅
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={rssBusy}
+                            onClick={() => void handleRssSubscribe(preset.url)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 disabled:opacity-40"
+                          >
+                            {isThisBusy && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            <span>{isThisBusy ? "订阅中" : "订阅"}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {filteredRssPresets.length === 0 && (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      未找到匹配的推荐订阅源，可以直接在上方输入任意 RSS 地址订阅
+                    </div>
+                  )}
+
+                  {filteredRssPresets.length > rssPresetLimit && (
+                    <div className="flex justify-center pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setRssPresetLimit((n) => n + 50)}
+                        className="rounded-lg border border-slate-800 bg-slate-900/70 px-4 py-1.5 text-xs text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300"
+                      >
+                        加载更多（剩余 {filteredRssPresets.length - rssPresetLimit} 个）
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : visibleRssItems.length === 0 ? (
+              <div className="py-12 text-center text-xs text-slate-500">
+                {rssUnreadOnly ? "当前没有未读文章" : "暂无订阅文章，点击上方「刷新」拉取最新更新"}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {visibleRssItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`group rounded-xl border p-3 transition ${
+                      item.is_read
+                        ? "border-slate-800/60 bg-slate-900/25 opacity-75 hover:opacity-100"
+                        : "border-slate-800 bg-slate-900/65 hover:border-sky-500/40"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleRssOpenItem(item, false)}
+                      className="block w-full text-left"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          {!item.is_read && (
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                          )}
+                          <span className="truncate font-medium text-sky-400/90">
+                            {item.feed_title}
+                          </span>
+                          {item.author && (
+                            <span className="truncate">· {item.author}</span>
+                          )}
+                        </span>
+                        <span className="shrink-0">
+                          {formatRssTime(item.published_unix)}
+                        </span>
+                      </div>
+                      <div
+                        className={`text-xs leading-snug ${
+                          item.is_read
+                            ? "font-normal text-slate-400"
+                            : "font-semibold text-slate-100"
+                        }`}
+                      >
+                        {item.title}
+                      </div>
+                      {item.summary && (
+                        <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                          {item.summary}
+                        </p>
+                      )}
+                    </button>
+                    <div className="mt-2 flex items-center justify-end gap-2 text-[10px]">
+                      {item.link && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRssOpenItem(item, true)}
+                          className="rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                        >
+                          抓取完整原文
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void rssMarkRead({
+                            itemId: item.id,
+                            read: !item.is_read,
+                          })
+                            .then(setRssState)
+                            .catch(() => {})
+                        }
+                        className="rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                      >
+                        {item.is_read ? "标为未读" : "标为已读"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : panelView === "webpage" && webpageState ? (
+        <div className="flex min-h-0 flex-1 flex-col bg-slate-950">
+          {/* Fallback / Normal Webpage Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/75 px-3 py-1.5 text-[11px]">
+            <div className="flex min-w-0 items-center gap-1.5 text-slate-300">
+              {webpageState.reason ? (
+                <>
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="truncate" title={webpageState.reason}>
+                    {webpageState.reason}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span className="truncate font-mono text-slate-400">
+                    {webpageState.url}
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  onClick={() => void handleCaptureFromWebview()}
+                  disabled={loading}
+                  className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                  title="在内置浏览窗口完成验证或加载后，一键提取正文到简洁阅读器"
+                >
+                  <FileDown className="h-3 w-3" />
+                  <span>提取窗口正文</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleFetchUrl(webpageState.url, false)}
+                disabled={loading}
+                className="inline-flex items-center gap-1 rounded border border-slate-700/80 px-2 py-0.5 text-slate-300 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50"
+                title="重新尝试无头抓取并提取为简洁阅读视图"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>重试抓取</span>
+              </button>
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void readerOpenWebview(webpageState.url).catch((err) =>
+                      setError(String(err))
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-sky-300 transition hover:bg-sky-500/25"
+                  title="在内置独立浏览器窗口打开（不受 iframe 限制）"
+                >
+                  <AppWindow className="h-3 w-3" />
+                  <span>内置窗口</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  void openExternalUrl(webpageState.url).catch((err) =>
+                    setError(String(err))
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded border border-slate-700/80 px-2 py-0.5 text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+                title="在系统默认浏览器中打开"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>外部浏览器</span>
+              </button>
+            </div>
+          </div>
+
+          {!webpageState.frameBlocked || webpageState.forceIframe ? (
+            <iframe
+              key={webpageState.url}
+              src={webpageState.url}
+              title="正常网页浏览"
+              className="min-h-0 w-full flex-1 border-0 bg-white"
+              referrerPolicy="no-referrer-when-downgrade"
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
+                <Globe className="h-6 w-6" />
+              </div>
+              <div className="max-w-sm space-y-1.5">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  已切换到正常页面模式
+                </h3>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  {isTauriRuntime()
+                    ? "无头加载遇到验证或禁嵌限制，已自动弹出内置浏览窗口。你在窗口里完成验证或看到正文后，点击下方「提取窗口正文」即可导入简洁阅读器。"
+                    : "该站点禁止内嵌（X-Frame-Options / CSP），请点击下方按钮在浏览器标签页中直接打开正常网页。"}
+                </p>
+                <p className="truncate font-mono text-[11px] text-slate-500">
+                  {webpageState.url}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCaptureFromWebview()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3.5 py-2 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/30 disabled:opacity-50"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    <span>提取窗口正文到阅读器</span>
+                  </button>
+                )}
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void readerOpenWebview(webpageState.url).catch((err) =>
+                        setError(String(err))
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3.5 py-2 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 transition hover:bg-sky-500/30"
+                  >
+                    <AppWindow className="h-3.5 w-3.5" />
+                    <span>置顶 / 重开浏览窗口</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(webpageState.url).catch((err) =>
+                      setError(String(err))
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 transition hover:bg-slate-800"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>用系统浏览器打开</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWebpageState((prev) =>
+                      prev ? { ...prev, forceIframe: true } : prev
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+                >
+                  仍尝试页内嵌入
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : panelView === "library" ? (
+        <div className="flex-1 overflow-y-auto p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              离线稍后读文章（保存于 .docrun/reader）
+            </h3>
+            <button
+              type="button"
+              onClick={() => void handleLoadDemoTutorial()}
+              className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/25"
+            >
+              + 载入示例教程
+            </button>
+          </div>
+          {savedList.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500">
+              暂无离线文章，粘贴网页 URL 或载入示例教程开始体验。
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {savedList.map((item) => (
+                <li
+                  key={item.id}
+                  className="group flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 transition hover:border-slate-700"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenSaved(item.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="truncate text-xs font-medium text-slate-100">
+                      {item.title}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[11px] text-slate-500">
+                      {item.source_url}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteSaved(item.id)}
+                    className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                    title="删除离线文章"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : panelView === "toc" && article ? (
+        <div className="flex-1 overflow-y-auto p-4">
+          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+            文章目录大纲 ({headings.length})
+          </h3>
+          <ul className="space-y-1 text-xs">
+            {headings.map((h) => (
+              <li key={`${h.index}-${h.text}`}>
+                <button
+                  type="button"
+                  onClick={() => scrollToHeadingIndex(h.index)}
+                  className="block w-full truncate rounded-md px-2 py-1.5 text-left text-slate-300 hover:bg-slate-800 hover:text-sky-300"
+                  style={{ paddingLeft: `${(h.level - 1) * 14 + 8}px` }}
+                >
+                  {h.text}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : panelView === "highlights" && article ? (
+        <div className="flex-1 overflow-y-auto p-4">
+          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+            本文高亮与想法批注 ({article.highlights.length})
+          </h3>
+          {article.highlights.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500">
+              在文章中划选任意文字即可添加高亮、写下想法批注或一键摘录到左侧笔记。
+            </p>
+          ) : (
+            <ul className="space-y-2.5">
+              {article.highlights.map((hl) => (
+                <li
+                  key={hl.id}
+                  className="rounded-lg border border-slate-800 bg-slate-900/75 p-3 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPanelView("article");
+                      scrollToHighlight(hl.id);
+                    }}
+                    className="block w-full text-left leading-relaxed text-slate-200 hover:text-sky-300"
+                  >
+                    “{hl.exact_quote}”
+                  </button>
+
+                  {editingHlId === hl.id ? (
+                    <div className="mt-2 space-y-1.5">
+                      <textarea
+                        rows={2}
+                        autoFocus
+                        value={editingHlNote}
+                        onChange={(e) => setEditingHlNote(e.target.value)}
+                        placeholder="写下你对这段话的理解或疑问..."
+                        className="w-full rounded border border-sky-500/50 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setEditingHlId(null)}
+                          className="rounded px-2 py-0.5 text-slate-400 hover:bg-slate-800"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleSaveEditedHighlightNote(hl.id)
+                          }
+                          className="rounded bg-sky-500/20 px-2 py-0.5 text-sky-300 hover:bg-sky-500/30"
+                        >
+                          保存想法
+                        </button>
+                      </div>
+                    </div>
+                  ) : hl.note ? (
+                    <div className="mt-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+                      想法：{hl.note}
+                    </div>
+                  ) : null}
+
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingHlId(hl.id);
+                          setEditingHlNote(hl.note ?? "");
+                        }}
+                        className="text-amber-300 hover:underline"
+                      >
+                        {hl.note ? "编辑想法" : "+ 写想法"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const base = formatQuoteMarkdown({
+                            quote: hl.exact_quote,
+                            articleTitle: article.meta.title,
+                            sourceUrl: article.meta.source_url,
+                            articleId: article.meta.id,
+                            highlightId: hl.id,
+                          });
+                          onAppendToNote(
+                            hl.note ? `${base}\n**批注想法**：${hl.note}\n` : base
+                          );
+                        }}
+                        className="text-sky-400 hover:underline"
+                      >
+                        摘录进笔记
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveHighlight(hl.id)}
+                      className="text-slate-500 hover:text-rose-400"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : article ? (
+        <div
+          ref={scrollContainerRef}
+          data-reader-theme={theme}
+          onScroll={handleArticleScroll}
+          className={`docrun-scroll-canvas flex-1 overflow-y-auto px-5 py-6 transition-colors ${t.bg} ${t.text}`}
+          onMouseUp={handleProseMouseUp}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setSelectionPopup(null);
+
+            const target = e.target as HTMLElement | null;
+            const selText = window.getSelection()?.toString().trim() ?? "";
+            const anchorEl = target?.closest?.("a") as HTMLAnchorElement | null;
+            const linkHref = anchorEl?.getAttribute("href")?.trim() ?? "";
+            const imgEl = target?.closest?.("img") as HTMLImageElement | null;
+            const imgSrc =
+              imgEl?.getAttribute("data-orig-src")?.trim() ||
+              imgEl?.getAttribute("src")?.trim() ||
+              "";
+
+            const items: ContextMenuItem[] = [];
+
+            if (selText) {
+              const saveHighlightQuick = (
+                color: "amber" | "green" | "blue" | "pink",
+                alsoQuote: boolean
+              ) => {
+                void readerAddHighlight({
+                  articleId: article.meta.id,
+                  exactQuote: selText,
+                  prefix: "",
+                  suffix: "",
+                  color,
+                })
+                  .then((hl) => {
+                    setArticle((prev) =>
+                      prev
+                        ? { ...prev, highlights: [...prev.highlights, hl] }
+                        : prev
+                    );
+                    if (alsoQuote) {
+                      onAppendToNote(
+                        formatQuoteMarkdown({
+                          quote: selText,
+                          articleTitle: article.meta.title,
+                          sourceUrl: article.meta.source_url,
+                          articleId: article.meta.id,
+                          highlightId: hl.id,
+                        })
+                      );
+                    }
+                  })
+                  .catch((err) => setError(`高亮保存失败: ${String(err)}`));
+              };
+
+              items.push(
+                {
+                  id: "copy-sel",
+                  label: "复制选中文字",
+                  shortcut: "Ctrl+C",
+                  icon: <Copy className="h-3.5 w-3.5" />,
+                  onClick: () => void navigator.clipboard?.writeText(selText),
+                },
+                {
+                  id: "quote-sel",
+                  label: "摘录并引用到当前笔记",
+                  icon: <Quote className="h-3.5 w-3.5" />,
+                  onClick: () => saveHighlightQuick("amber", true),
+                },
+                {
+                  id: "highlight-sel",
+                  label: "高亮标记选中文字",
+                  icon: <Highlighter className="h-3.5 w-3.5" />,
+                  dividerAfter: true,
+                  children: [
+                    {
+                      id: "hl-amber",
+                      label: "琥珀黄高亮",
+                      onClick: () => saveHighlightQuick("amber", false),
+                    },
+                    {
+                      id: "hl-green",
+                      label: "翡翠绿高亮",
+                      onClick: () => saveHighlightQuick("green", false),
+                    },
+                    {
+                      id: "hl-blue",
+                      label: "晴空蓝高亮",
+                      onClick: () => saveHighlightQuick("blue", false),
+                    },
+                    {
+                      id: "hl-pink",
+                      label: "玫瑰粉高亮",
+                      onClick: () => saveHighlightQuick("pink", false),
+                    },
+                  ],
+                }
+              );
+            }
+
+            if (linkHref && /^https?:\/\//i.test(linkHref)) {
+              items.push(
+                {
+                  id: "open-link-reader",
+                  label: "在阅读器中打开链接",
+                  icon: <BookOpen className="h-3.5 w-3.5" />,
+                  onClick: () => void handleFetchUrl(linkHref, true),
+                },
+                {
+                  id: "open-link-browser",
+                  label: "在系统浏览器打开链接",
+                  icon: <ExternalLink className="h-3.5 w-3.5" />,
+                  onClick: () => void openExternalUrl(linkHref),
+                },
+                {
+                  id: "copy-link",
+                  label: "复制链接地址",
+                  icon: <Link2 className="h-3.5 w-3.5" />,
+                  dividerAfter: true,
+                  onClick: () => void navigator.clipboard?.writeText(linkHref),
+                }
+              );
+            }
+
+            if (imgSrc && !imgSrc.startsWith("blob:")) {
+              items.push(
+                {
+                  id: "copy-img-url",
+                  label: "复制图片地址",
+                  icon: <Image className="h-3.5 w-3.5" />,
+                  onClick: () => void navigator.clipboard?.writeText(imgSrc),
+                },
+                {
+                  id: "insert-img-note",
+                  label: "插入图片到当前笔记",
+                  icon: <Quote className="h-3.5 w-3.5" />,
+                  dividerAfter: true,
+                  onClick: () =>
+                    onAppendToNote(
+                      `\n![${imgEl?.alt?.trim() || article.meta.title}](${imgSrc})\n`
+                    ),
+                }
+              );
+            }
+
+            if (onClipArticleToVault) {
+              items.push({
+                id: "clip-article",
+                label: "剪藏全文为 Markdown 笔记",
+                icon: <FileDown className="h-3.5 w-3.5" />,
+                onClick: () => void handleClipToVault(),
+              });
+            }
+
+            if (article.meta.source_url && /^https?:\/\//i.test(article.meta.source_url)) {
+              items.push(
+                {
+                  id: "open-src-browser",
+                  label: "在浏览器打开原文",
+                  icon: <ExternalLink className="h-3.5 w-3.5" />,
+                  onClick: () => void openExternalUrl(article.meta.source_url),
+                },
+                {
+                  id: "copy-src-url",
+                  label: "复制原文链接",
+                  icon: <Link2 className="h-3.5 w-3.5" />,
+                  dividerAfter: true,
+                  onClick: () =>
+                    void navigator.clipboard?.writeText(article.meta.source_url),
+                }
+              );
+            }
+
+            items.push(
+              {
+                id: "font-inc",
+                label: `增大正文字号 (${Math.min(24, fontSize + 1)}px)`,
+                icon: <Plus className="h-3.5 w-3.5" />,
+                disabled: fontSize >= 24,
+                onClick: () => setFontSize((f) => Math.min(24, f + 1)),
+              },
+              {
+                id: "font-dec",
+                label: `减小正文字号 (${Math.max(12, fontSize - 1)}px)`,
+                icon: <Minus className="h-3.5 w-3.5" />,
+                disabled: fontSize <= 12,
+                dividerAfter: true,
+                onClick: () => setFontSize((f) => Math.max(12, f - 1)),
+              }
+            );
+
+            if (onToggleFullWidth) {
+              items.push({
+                id: "toggle-full",
+                label: isFullWidth ? "退出全宽（恢复分屏）" : "全宽沉浸阅读",
+                icon: isFullWidth ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                ),
+                onClick: onToggleFullWidth,
+              });
+            }
+
+            items.push({
+              id: "scroll-top",
+              label: "返回文章顶部",
+              icon: <ArrowUp className="h-3.5 w-3.5" />,
+              onClick: () => {
+                scrollContainerRef.current?.scrollTo({
+                  top: 0,
+                  behavior: "smooth",
+                });
+              },
+            });
+
+            setReaderCtxMenu({ x: e.clientX, y: e.clientY, items });
+          }}
+        >
+          <article
+            ref={articleBodyRef}
+            onClick={handleArticleClick}
+            className="mx-auto max-w-prose"
+          >
+            {/* Article Header */}
+            <header className={`mb-5 border-b pb-4 ${t.border}`}>
+              <h1 className="text-xl font-bold leading-snug">
+                {article.meta.title}
+              </h1>
+              <div
+                className={`mt-2 flex flex-wrap items-center gap-2 text-xs ${t.muted}`}
+              >
+                {article.meta.site_name && <span>{article.meta.site_name}</span>}
+                {article.meta.byline && <span>· {article.meta.byline}</span>}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(article.meta.source_url).catch((err) =>
+                      setError(String(err))
+                    )
+                  }
+                  className="inline-flex items-center gap-1 hover:underline"
+                  title="在系统默认浏览器中打开原网页（点击正文链接则直接在阅读器内跳转）"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>浏览器打开原文</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Alternating Sanitized Prose + In-Place Runnable Code Cards (memoized so popup state never re-renders prose) */}
+            <ReaderSegmentsBody
+              articleId={article.meta.id}
+              fontSize={fontSize}
+              segments={segments}
+              onAppendToNote={onAppendToNote}
+            />
+          </article>
+        </div>
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
+            <Bookmark className="h-6 w-6" />
+          </div>
+          <div className="max-w-sm space-y-1.5">
+            <h3 className="text-sm font-semibold text-slate-100">
+              DocRun 沉浸阅读空间
+            </h3>
+            <p className="text-xs leading-relaxed text-slate-400">
+              集网页正文净化、原生电子书直读与 RSS 订阅于一体，支持划词高亮批注、一键剪藏入库，还能在文档中原地试跑代码。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPanelView("books")}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/25"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>打开电子书架</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPanelView("rss")}
+              className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30 transition hover:bg-amber-500/25"
+            >
+              <Rss className="h-3.5 w-3.5" />
+              <span>浏览 RSS 订阅</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLoadDemoTutorial()}
+              className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 transition hover:bg-sky-500/30"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>体验示例文档</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Highlight, Note & Quote-to-Note Selection Bar */}
+      {selectionPopup && (
+        <div
+          className="docrun-popover docrun-menu-pop fixed z-50 -translate-x-1/2 rounded-2xl border border-slate-700 px-2.5 py-1.5 backdrop-blur"
+          style={{ left: selectionPopup.x, top: selectionPopup.y }}
+          onMouseDown={(e) => {
+            if ((e.target as HTMLElement).tagName !== "INPUT") {
+              e.preventDefault();
+            }
+          }}
+        >
+          <div className="flex items-center gap-1.5">
+            {(
+              [
+                ["amber", "bg-amber-400", "琥珀黄高亮"],
+                ["sky", "bg-sky-400", THEME_BY_ID[theme].highlightSkyLabel],
+                ["emerald", "bg-emerald-400", "翡翠绿高亮"],
+              ] as const
+            ).map(([color, dot, title]) => (
+              <button
+                key={color}
+                type="button"
+                onClick={() => void handleCreateHighlight(color, false)}
+                title={title}
+                className={`h-4 w-4 rounded-full ${dot} transition hover:scale-110`}
+              />
+            ))}
+
+            <span className="mx-0.5 h-3.5 w-px bg-slate-700" />
+
+            <button
+              type="button"
+              onClick={() => setPopupNoteMode((v) => !v)}
+              className="flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/25"
+            >
+              <MessageSquarePlus className="h-3 w-3" />
+              <span>写批注</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCreateHighlight("amber", true)}
+              className="flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/30"
+            >
+              <Quote className="h-3 w-3" />
+              <span>摘录进笔记</span>
+            </button>
+          </div>
+
+          {popupNoteMode && (
+            <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800 pt-2">
+              <input
+                type="text"
+                autoFocus
+                value={popupNoteDraft}
+                onChange={(e) => setPopupNoteDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    void handleCreateHighlight("amber", false, popupNoteDraft);
+                  } else if (e.key === "Escape") {
+                    setPopupNoteMode(false);
+                    setSelectionPopup(null);
+                  }
+                }}
+                placeholder="输入批注想法，回车保存..."
+                className="w-52 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCreateHighlight("amber", true, popupNoteDraft)
+                }
+                className="shrink-0 rounded bg-sky-500/25 px-2 py-1 text-[11px] text-sky-200 hover:bg-sky-500/35"
+              >
+                保存并摘录
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <ContextMenu
+        menu={readerCtxMenu}
+        onClose={() => setReaderCtxMenu(null)}
+      />
+    </div>
+  );
+});
+
+export default ReaderPane;
+
+const ReaderSegmentsBody = memo(function ReaderSegmentsBody({
+  articleId,
+  fontSize,
+  segments,
+  onAppendToNote,
+}: {
+  articleId: string;
+  fontSize: number;
+  segments: ReturnType<typeof segmentArticleHtml>;
+  onAppendToNote: (markdownSnippet: string) => void;
+}) {
+  return (
+    <div style={{ fontSize: `${fontSize}px` }}>
+      {segments.map((seg) =>
+        seg.type === "html" ? (
+          <div
+            key={seg.key}
+            className="docrun-reader-prose"
+            dangerouslySetInnerHTML={{ __html: seg.html }}
+          />
+        ) : (
+          <ReaderCodeCard
+            key={`${articleId}-${seg.key}`}
+            initialLanguage={seg.language}
+            initialCode={seg.code}
+            onCloneToNote={onAppendToNote}
+          />
+        )
+      )}
+    </div>
+  );
+});

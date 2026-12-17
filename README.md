@@ -1,0 +1,128 @@
+# DocRun (`docrun.ink`)
+
+本地优先的跨端编程学习与技术写作软件：**标准 Markdown 双模笔记 × 类简悦专注阅读器 × 不限制语言的本地隔离沙箱**。
+
+> **核心闭环**：在类简悦阅读器里干净地读网页教程 → 原地修改并安全试跑教程里的代码 → 划词高亮/一键摘录或克隆代码进左侧笔记 → 在本地沙箱中继续实验、用双链与全文检索沉淀知识。
+
+---
+
+## 核心特性
+
+- **100% 本地标准 `.md` 文件**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，随时可用 Git / VSCode / Obsidian 协同管理。
+- **双模编辑器**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图实时预览、粘贴截图自动落盘 `assets/`。
+- **类简悦阅读器**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持暗夜 / 护眼羊皮纸 / 明亮主题、划词多色高亮、摘录回链卡片，以及**教程代码块原地断网沙箱试运行**。
+- **不限制语言的本地沙箱引擎**：
+  - **Linux**：优先使用 **Bubblewrap (`bwrap`)** 无特权命名空间（只读宿主机、隔离 `$HOME`、默认断网、临时 `/workspace` 可写、超时自动强杀），无 `bwrap` 或受 AppArmor 限制时自动降级为纯 Rust **Landlock + `rlimit`**；
+  - **macOS**：`sandbox-exec`（Apple Seatbelt 策略）+ `setrlimit` + 进程组清理；
+  - **Windows**：Win32 **Job Objects**（强制进程树销毁 + 进程数上限 + 隔离环境）；
+  - **移动端 / 浏览器**：内置离线 **Web Worker** 本地运行 JavaScript，并可一键配对同 Wi-Fi 下的 **局域网桌面伴侣** 远程调用桌面端本地沙箱运行 Python/C/C++/Rust/Go/Bash；
+  - 内置 Python / JavaScript (Node.js) / C / C++ / Rust / Go / Bash，并支持在 `<Vault>/.docrun/runners/*.toml` 中声明式扩展任意语言（详见 [docs/RUNNERS.md](docs/RUNNERS.md)）。
+- **知识管理与初学者辅助**：
+  - SQLite FTS5 本地全文索引（`Ctrl+K` / `Ctrl+P` 命令面板）、`#tag` 标签聚合筛选、笔记底部反向链接面板；
+  - 编译/运行报错行号自动解析、CodeMirror 红色出错行高亮与中文排错建议、缺失编译器按发行版给出安装命令；
+  - 支持一键导出独立离线 HTML、附带最新运行输出的 Markdown，以及打印/导出 PDF。
+
+---
+
+## 架构概览
+
+```text
+├── crates/
+│   ├── docrun-sandbox/   # 跨平台本地沙箱 Trait（Linux bwrap 主力 + landlock 兜底）
+│   ├── docrun-runner/    # 声明式 TOML 多语言调度、工具链探测与 Vault 自定义覆写
+│   ├── docrun-vault/     # 本地 .md 读写、POSIX 路径规范、SQLite FTS5 全文/标签/双链索引
+│   └── docrun-reader/    # 网页抓取、防盗链图片离线缓存与高亮批注持久化
+├── runners/              # 内置语言 TOML 模板（打包时随安装包自动分发）
+├── src-tauri/            # Tauri v2 跨端壳子、IPC 流式 Channel 与 Linux 打包配置
+├── frontend/             # React 19 + TypeScript + Tailwind CSS v4 + TipTap + CodeMirror 6
+└── docs/RUNNERS.md       # 自定义多语言 Runner TOML 编写指南
+```
+
+---
+
+## 常用快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl+K` / `Ctrl+P` | 打开全局命令面板与全文搜索（`>` 过滤命令、`#` 过滤标签） |
+| `Ctrl+Enter` | 在当前代码块内运行代码 |
+| `Ctrl+/` | 切换所见即所得渲染 / 纯 Markdown 源码模式 |
+| `Ctrl+S` | 立即保存当前笔记 |
+| `Ctrl+N` | 新建 Markdown 笔记 |
+| `Ctrl+O` | 打开其他本地文件夹作为 Vault |
+| `Ctrl+B` / `Ctrl+\` | 显示/隐藏左侧边栏 / 右侧阅读器 |
+| `/` | 正文唤起快捷插入块菜单（标题/代码块/KaTeX/Mermaid/表格） |
+| `[[` | 正文唤起双向链接自动补全 |
+
+---
+
+## Linux 开发与打包依赖
+
+### Ubuntu / Debian
+
+```bash
+sudo apt update && sudo apt install -y \
+  build-essential git curl wget file pkg-config \
+  libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev \
+  librsvg2-dev libxdo-dev bubblewrap
+```
+
+### Arch Linux
+
+```bash
+sudo pacman -S --needed base-devel webkit2gtk-4.1 openssl appmenu-gtk-module \
+  libappindicator-gtk3 librsvg xdotool bubblewrap
+```
+
+### Fedora
+
+```bash
+sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file \
+  libappindicator-gtk3-devel librsvg2-devel libxdo-devel bubblewrap
+```
+
+---
+
+## 启动开发与测试
+
+```bash
+pnpm install
+pnpm tauri:dev
+```
+
+运行全量前后端测试：
+
+```bash
+pnpm --dir frontend test
+pnpm typecheck
+cargo test --workspace
+```
+
+---
+
+## Linux 打包发布（`.deb` / `.AppImage`）
+
+```bash
+# 同时构建 .deb 与 .AppImage（产物位于 target/release/bundle/）
+pnpm tauri:build
+
+# 仅构建 .deb（Ubuntu / Debian）
+pnpm tauri build --bundles deb
+
+# 仅构建 .AppImage（跨发行版便携包）
+pnpm tauri build --bundles appimage
+```
+
+安装本地构建出的 `.deb` 包：
+
+```bash
+sudo apt install ./target/release/bundle/deb/DocRun_*.deb
+```
+
+---
+
+## Linux 桌面兼容性说明
+
+1. **Wayland + NVIDIA 显卡**：DocRun 在检测到 Wayland + NVIDIA 驱动环境时会自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1` 避免 WebKitGTK 4.1 出现白屏/黑屏；如需手动关闭自动兜底，可设置环境变量 `DOCRUN_KEEP_DMABUF=1`。
+2. **中文输入法（fcitx5 / ibus）**：所有弹出菜单（`/` 块菜单、`[[` 双链补全、`Ctrl+K` 搜索面板）均已处理 `isComposing` 组合态，拼音选词按 `Enter` 不会误触菜单确认。若在 XWayland 下遇到候选框位置异常，建议使用 Wayland 原生输入法协议或配置 `GTK_IM_MODULE=fcitx`。
+3. **Ubuntu 24.04+ AppArmor 沙箱**：系统自带 `bubblewrap` AppArmor 策略时自动启用完整 `bwrap` 命名空间隔离（含断网隔离）；在无 `bwrap` 或受限容器环境下会自动平滑降级至内核 **Landlock + `rlimit`** 文件隔离并提示状态。

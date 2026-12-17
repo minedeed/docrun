@@ -1,0 +1,9 @@
+id = "rust"
+display_name = "Rust (rustc)"
+aliases = ["rs"]
+file_ext = "rs"
+compile = ["rustc", "--edition=2021", "{file}", "-o", "{out}"]
+run = ["{out}"]
+timeout_secs = 15
+memory_mb = 512
+allow_network = false

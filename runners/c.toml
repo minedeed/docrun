@@ -1,0 +1,12 @@
+id = "c"
+display_name = "C (GCC)"
+aliases = ["gcc"]
+file_ext = "c"
+compile = ["gcc", "-O1", "-Wall", "{file}", "-o", "{out}", "-lm"]
+run = ["{out}"]
+timeout_secs = 10
+memory_mb = 256
+allow_network = false
+
+[platform.windows]
+compile = ["gcc", "-O1", "-Wall", "{file}", "-o", "{out}"]
