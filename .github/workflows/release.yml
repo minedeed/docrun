@@ -50,6 +50,9 @@ jobs:
             - **Linux**：`.deb` / `.AppImage`
             - **Windows**：`.msi` / `.exe` (NSIS)
             - **macOS**：Apple Silicon (`aarch64`) & Intel (`x86_64`) `.dmg`
+
+            > **macOS 首次打开提示**：若提示「已损坏」或「无法验证开发者」，拖入「应用程序」后在终端执行一次：
+            > `xattr -cr /Applications/DocRun.app`
           draft: false
           prerelease: false
 
@@ -103,6 +106,25 @@ jobs:
           key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-android-
+
+      - name: Decode permanent Android Release Keystore (if configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KS_PATH="${RUNNER_TEMP}/docrun-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "Permanent Android release signing enabled."
+          else
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; falling back to ephemeral debug keystore."
+          fi
 
       - name: Install dependencies & build Standard + Ink APKs
         run: |
@@ -171,6 +193,12 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ needs.create-release.outputs.tag_name }}
           releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
