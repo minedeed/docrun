@@ -2216,6 +2216,134 @@ export async function readLocalTextFile(
   });
 }
 
+export async function writeLocalTextFile(
+  path: string,
+  content: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("写入本地任意文件仅在桌面端 (Tauri) 可用");
+  }
+  await invoke("write_local_text_file", { path, content });
+}
+
+export async function getLaunchOpenFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<string[]>("get_launch_open_files");
+  } catch {
+    return [];
+  }
+}
+
+export async function listenOpenFiles(
+  handler: () => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const unlisten = await listen("docrun://open-files", () => {
+      handler();
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}
+
+export type PickedLocalMarkdown =
+  | { mode: "path"; path: string }
+  | { mode: "content"; fileName: string; content: string };
+
+/**
+ * Pick a single local Markdown / text file to open directly.
+ * - Desktop Tauri: returns real filesystem path for direct in-place read/write.
+ * - Mobile / Web: opens browser file picker and returns `{ fileName, content }`.
+ */
+export async function pickLocalMarkdownFile(): Promise<PickedLocalMarkdown | null> {
+  if (isTauriRuntime() && !isMobilePlatform()) {
+    const selected = await openDialog({
+      multiple: false,
+      title: "打开本地 Markdown 文档",
+      filters: [
+        { name: "Markdown 与文本文档", extensions: ["md", "markdown", "txt"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return { mode: "path", path: selected };
+  }
+
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".md,.markdown,.txt,text/markdown,text/plain";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      try {
+        const content = await file.text();
+        resolve({ mode: "content", fileName: file.name, content });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    input.click();
+  });
+}
+
+/**
+ * Pick one or multiple local Markdown / text files to batch-import into the current Vault.
+ */
+export async function pickImportMarkdownFiles(): Promise<
+  Array<{ fileName: string; content: string }>
+> {
+  if (isTauriRuntime() && !isMobilePlatform()) {
+    const selected = await openDialog({
+      multiple: true,
+      title: "导入 Markdown 文档到当前笔记库",
+      filters: [
+        { name: "Markdown 与文本文档", extensions: ["md", "markdown", "txt"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (!selected) return [];
+    const paths = Array.isArray(selected) ? selected : [selected];
+    const results: Array<{ fileName: string; content: string }> = [];
+    for (const p of paths) {
+      const content = await readLocalTextFile(p);
+      const fileName = p.split(/[\\/]/).pop() || "imported.md";
+      results.push({ fileName, content });
+    }
+    return results;
+  }
+
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = ".md,.markdown,.txt,text/markdown,text/plain";
+    input.onchange = async () => {
+      const files = Array.from(input.files ?? []);
+      if (files.length === 0) {
+        resolve([]);
+        return;
+      }
+      try {
+        const out: Array<{ fileName: string; content: string }> = [];
+        for (const f of files) {
+          out.push({ fileName: f.name, content: await f.text() });
+        }
+        resolve(out);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    input.click();
+  });
+}
+
 export interface BinaryToBase64Result {
   input_path: string;
   output_path: string | null;

@@ -1,4 +1,5 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
@@ -12,7 +13,9 @@ import {
   Copy,
   FilePlus2,
   FileText,
+  FileUp,
   Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   FolderTree,
@@ -92,19 +95,25 @@ import {
   createVaultNote,
   deleteVaultNote,
   ebookDeleteBook,
+  ebookImportBytes,
   ebookImportFile,
   ebookListBooks,
   fetchAppStatus,
   fetchRunners,
   flushVaultSaves,
+  getLaunchOpenFiles,
   isMobilePlatform,
   isTauriRuntime,
+  listenOpenFiles,
   listenVaultChanged,
   onAndroidIntent,
   openDefaultVault,
   openExternalUrl,
   pickAndImportBookToShelf,
   pickAndOpenVault,
+  pickImportMarkdownFiles,
+  pickLocalMarkdownFile,
+  readLocalTextFile,
   readVaultNote,
   refreshVault,
   renameVaultNote,
@@ -113,6 +122,7 @@ import {
   vaultGetBacklinks,
   vaultListTags,
   vaultResolveWikilink,
+  writeLocalTextFile,
   writeVaultNote,
   type AndroidIncomingIntent,
   type AppUpdateInfo,
@@ -125,6 +135,48 @@ import { extractOutline } from "./lib/markdown";
 import { useDocRunStore } from "./store/docrunStore";
 
 type MobileTab = "files" | "editor" | "books" | "rss";
+
+const EXTERNAL_NOTE_PREFIX = "external:";
+
+function isExternalNotePath(path: string | null | undefined): boolean {
+  return Boolean(path && path.startsWith(EXTERNAL_NOTE_PREFIX));
+}
+
+function toExternalNoteKey(absPath: string): string {
+  return `${EXTERNAL_NOTE_PREFIX}${absPath}`;
+}
+
+function unwrapExternalNotePath(path: string): string {
+  return path.startsWith(EXTERNAL_NOTE_PREFIX)
+    ? path.slice(EXTERNAL_NOTE_PREFIX.length)
+    : path;
+}
+
+function getNoteDisplayName(noteKey: string): string {
+  const raw = unwrapExternalNotePath(noteKey);
+  return raw.split(/[\\/]/).pop()?.replace(/\.(md|markdown)$/i, "") || raw;
+}
+
+function resolveVaultRelPathIfInside(
+  absPath: string,
+  vaultRoot: string | null | undefined
+): string | null {
+  if (!vaultRoot) return null;
+  const normFile = absPath.replace(/\\/g, "/");
+  const normRoot = vaultRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normFile.startsWith(`${normRoot}/`)) {
+    return normFile.slice(normRoot.length + 1);
+  }
+  return null;
+}
+
+function isEbookExt(nameOrPath: string): boolean {
+  return /\.(epub|azw3|mobi|kf8|azw)$/i.test(nameOrPath);
+}
+
+function isMarkdownLikeExt(nameOrPath: string): boolean {
+  return /\.(md|markdown|txt)$/i.test(nameOrPath);
+}
 
 function findFirstNote(entries: NoteEntry[]): string | null {
   for (const e of entries) {
@@ -198,6 +250,7 @@ export default function App() {
     isEinkEdition() ? "books" : "files"
   );
   const [mobileImmersiveBook, setMobileImmersiveBook] = useState(false);
+  const [dragDropActive, setDragDropActive] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
     if (typeof localStorage === "undefined") return "split";
@@ -572,7 +625,7 @@ export default function App() {
       // ignore before vault opens
     }
     const target = notePath ?? activeNoteRef.current;
-    if (target) {
+    if (target && !isExternalNotePath(target)) {
       try {
         const bls = await vaultGetBacklinks(target);
         startTransition(() => {
@@ -607,12 +660,20 @@ export default function App() {
 
     setSaveState("saving");
     try {
-      await writeVaultNote(targetPath, latestMarkdownRef.current);
-      setSaveState("saved");
-      // Refresh tags & backlinks lazily in background after async SQLite index finishes
-      window.setTimeout(() => {
-        void refreshKnowledgeMeta(targetPath);
-      }, 300);
+      if (isExternalNotePath(targetPath)) {
+        await writeLocalTextFile(
+          unwrapExternalNotePath(targetPath),
+          latestMarkdownRef.current
+        );
+        setSaveState("saved");
+      } else {
+        await writeVaultNote(targetPath, latestMarkdownRef.current);
+        setSaveState("saved");
+        // Refresh tags & backlinks lazily in background after async SQLite index finishes
+        window.setTimeout(() => {
+          void refreshKnowledgeMeta(targetPath);
+        }, 300);
+      }
     } catch (err) {
       setErrorBanner(`保存失败: ${String(err)}`);
       setSaveState("dirty");
@@ -625,7 +686,9 @@ export default function App() {
         await flushSave();
       }
       try {
-        const content = await readVaultNote(relPath);
+        const content = isExternalNotePath(relPath)
+          ? await readLocalTextFile(unwrapExternalNotePath(relPath))
+          : await readVaultNote(relPath);
         setActiveNotePath(relPath);
         setOpenTabs((prev) =>
           prev.includes(relPath) ? prev : [...prev, relPath]
@@ -635,15 +698,317 @@ export default function App() {
         setErrorBanner(null);
         setMobileTab("editor");
         setWorkspaceView((v) => (v === "reader" ? "editor" : v));
-        window.setTimeout(() => {
-          void refreshKnowledgeMeta(relPath);
-        }, 250);
+        if (!isExternalNotePath(relPath)) {
+          window.setTimeout(() => {
+            void refreshKnowledgeMeta(relPath);
+          }, 250);
+        } else {
+          setBacklinks([]);
+        }
       } catch (err) {
         setErrorBanner(`读取笔记失败: ${String(err)}`);
       }
     },
     [flushSave, refreshKnowledgeMeta, setActiveNotePath]
   );
+
+  // Import one Markdown text payload into the active Vault with collision-safe naming
+  const importMarkdownContentToVault = useCallback(
+    async (rawFileName: string, content: string, openAfter = true): Promise<string> => {
+      const base = rawFileName
+        .split(/[\\/]/)
+        .pop()
+        ?.replace(/[/\\:*?"<>|]/g, "_")
+        .replace(/\.(md|markdown|txt)$/i, "")
+        .trim() || `导入笔记-${Date.now()}`;
+
+      const existing = new Set(
+        flattenNotes(vault?.entries ?? []).map((n) => n.relPath.toLowerCase())
+      );
+      let candidate = `${base}.md`;
+      let suffix = 2;
+      while (existing.has(candidate.toLowerCase())) {
+        candidate = `${base} (${suffix}).md`;
+        suffix += 1;
+      }
+
+      const created = await createVaultNote(candidate, content);
+      const snap = await refreshVault();
+      setVault(snap);
+      if (openAfter) {
+        await loadNote(created.rel_path);
+      }
+      return created.rel_path;
+    },
+    [loadNote, setVault, vault?.entries]
+  );
+
+  // Open a local Markdown file directly in-place (Desktop) or import (Mobile/Web)
+  const handleOpenLocalMarkdown = useCallback(async () => {
+    try {
+      const picked = await pickLocalMarkdownFile();
+      if (!picked) return;
+      if (picked.mode === "path") {
+        const insideRel = resolveVaultRelPathIfInside(picked.path, vault?.root);
+        if (insideRel) {
+          await loadNote(insideRel);
+          showToast(`已打开笔记：${insideRel}`);
+        } else {
+          await loadNote(toExternalNoteKey(picked.path));
+          showToast(
+            `已直接打开本地文件：${getNoteDisplayName(toExternalNoteKey(picked.path))}（可直接编辑保存，也可一键导入笔记库）`
+          );
+        }
+      } else {
+        const rel = await importMarkdownContentToVault(
+          picked.fileName,
+          picked.content,
+          true
+        );
+        showToast(`已导入并打开：${rel}`);
+      }
+    } catch (err) {
+      setErrorBanner(`打开本地 Markdown 文档失败: ${String(err)}`);
+    }
+  }, [importMarkdownContentToVault, loadNote, showToast, vault?.root]);
+
+  // Batch-import one or multiple local Markdown files into the current Vault
+  const handleImportMarkdownFiles = useCallback(async () => {
+    try {
+      const items = await pickImportMarkdownFiles();
+      if (items.length === 0) return;
+      let firstRel: string | null = null;
+      for (const item of items) {
+        const rel = await importMarkdownContentToVault(
+          item.fileName,
+          item.content,
+          false
+        );
+        if (!firstRel) firstRel = rel;
+      }
+      if (firstRel) {
+        await loadNote(firstRel);
+      }
+      showToast(
+        items.length === 1
+          ? `已导入 Markdown 笔记：${firstRel}`
+          : `已批量导入 ${items.length} 篇 Markdown 笔记`
+      );
+    } catch (err) {
+      setErrorBanner(`导入 Markdown 文档失败: ${String(err)}`);
+    }
+  }, [importMarkdownContentToVault, loadNote, showToast]);
+
+  // 1-click import of currently open external local .md file into the Vault
+  const handleImportActiveExternalToVault = useCallback(async () => {
+    const cur = activeNoteRef.current;
+    if (!cur || !isExternalNotePath(cur)) return;
+    if (saveStateRef.current === "dirty") {
+      await flushSave();
+    }
+    try {
+      const absPath = unwrapExternalNotePath(cur);
+      const fileName = absPath.split(/[\\/]/).pop() || "imported.md";
+      const rel = await importMarkdownContentToVault(
+        fileName,
+        latestMarkdownRef.current,
+        true
+      );
+      setOpenTabs((prev) => prev.filter((p) => p !== cur));
+      showToast(`已导入到当前笔记库：${rel}`);
+    } catch (err) {
+      setErrorBanner(`导入到笔记库失败: ${String(err)}`);
+    }
+  }, [flushSave, importMarkdownContentToVault, showToast]);
+
+  // Handle dropped or CLI-passed local file paths (supports .md / .markdown / .txt / .epub / .azw3 / .mobi)
+  const handleIncomingLocalPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const mdPaths = paths.filter(isMarkdownLikeExt);
+      const bookPaths = paths.filter(isEbookExt);
+
+      for (const bp of bookPaths) {
+        try {
+          const book = await ebookImportFile(bp);
+          setShowReader(true);
+          setMobileTab("books");
+          setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
+          showToast(`已导入电子书并打开：《${book.title}》`);
+        } catch (err) {
+          setErrorBanner(`导入电子书失败: ${String(err)}`);
+        }
+      }
+
+      if (mdPaths.length === 1) {
+        const p = mdPaths[0];
+        const insideRel = resolveVaultRelPathIfInside(p, vault?.root);
+        if (insideRel) {
+          await loadNote(insideRel);
+          showToast(`已打开笔记：${insideRel}`);
+        } else {
+          await loadNote(toExternalNoteKey(p));
+          showToast(
+            `已直接打开拖入的文档：${getNoteDisplayName(toExternalNoteKey(p))}`
+          );
+        }
+      } else if (mdPaths.length > 1) {
+        let firstRel: string | null = null;
+        for (const p of mdPaths) {
+          try {
+            const content = await readLocalTextFile(p);
+            const rel = await importMarkdownContentToVault(p, content, false);
+            if (!firstRel) firstRel = rel;
+          } catch (err) {
+            setErrorBanner(`导入失败 (${p}): ${String(err)}`);
+          }
+        }
+        if (firstRel) {
+          await loadNote(firstRel);
+          showToast(`已批量导入 ${mdPaths.length} 篇拖入的 Markdown 文档`);
+        }
+      } else if (bookPaths.length === 0) {
+        showToast("暂仅支持拖入 .md / .markdown / .txt / .epub / .azw3 文档");
+      }
+    },
+    [importMarkdownContentToVault, loadNote, setShowReader, showToast, vault?.root]
+  );
+
+  const handleIncomingLocalPathsRef = useRef(handleIncomingLocalPaths);
+  handleIncomingLocalPathsRef.current = handleIncomingLocalPaths;
+
+  // Tauri native OS drag-and-drop listener + HTML5 browser fallback
+  useEffect(() => {
+    let unlistenTauri: (() => void) | null = null;
+    if (isTauriRuntime() && !isMobilePlatform()) {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const t = event.payload.type;
+          if (t === "enter" || t === "over") {
+            setDragDropActive(true);
+          } else if (t === "leave") {
+            setDragDropActive(false);
+          } else if (t === "drop") {
+            setDragDropActive(false);
+            if (event.payload.paths && event.payload.paths.length > 0) {
+              void handleIncomingLocalPathsRef.current(event.payload.paths);
+            }
+          }
+        })
+        .then((fn) => {
+          unlistenTauri = fn;
+        })
+        .catch(() => {});
+    }
+
+    // Browser / PWA fallback for HTML5 drag-and-drop
+    let dragDepth = 0;
+    const hasFilePayload = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFilePayload(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      setDragDropActive(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFilePayload(e)) return;
+      e.preventDefault();
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFilePayload(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setDragDropActive(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFilePayload(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      setDragDropActive(false);
+      // In desktop Tauri, native onDragDropEvent handles real paths; only run HTML5 FileReader outside desktop Tauri
+      if (isTauriRuntime() && !isMobilePlatform()) return;
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      void (async () => {
+        let importedMd = 0;
+        let firstRel: string | null = null;
+        for (const f of files) {
+          if (isEbookExt(f.name)) {
+            try {
+              const bytes = new Uint8Array(await f.arrayBuffer());
+              const book = await ebookImportBytes(f.name, bytes);
+              setShowReader(true);
+              setMobileTab("books");
+              setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
+              showToast(`已导入电子书：《${book.title}》`);
+            } catch (err) {
+              setErrorBanner(`导入电子书失败: ${String(err)}`);
+            }
+          } else if (isMarkdownLikeExt(f.name)) {
+            try {
+              const text = await f.text();
+              const rel = await importMarkdownContentToVault(f.name, text, false);
+              if (!firstRel) firstRel = rel;
+              importedMd += 1;
+            } catch (err) {
+              setErrorBanner(`导入文档失败: ${String(err)}`);
+            }
+          }
+        }
+        if (firstRel) {
+          await loadNote(firstRel);
+          showToast(
+            importedMd === 1
+              ? `已导入并打开：${firstRel}`
+              : `已批量导入 ${importedMd} 篇 Markdown 笔记`
+          );
+        }
+      })();
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      unlistenTauri?.();
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [importMarkdownContentToVault, loadNote, setShowReader, showToast]);
+
+  // Open any .md / .epub / .azw3 files passed on Desktop cold-start OR warm-start ("Open With DocRun")
+  useEffect(() => {
+    if (!vault?.root) return;
+    let disposed = false;
+    const drainPendingOpenFiles = () => {
+      void getLaunchOpenFiles().then((paths) => {
+        if (!disposed && paths.length > 0) {
+          void handleIncomingLocalPathsRef.current(paths);
+        }
+      });
+    };
+    drainPendingOpenFiles();
+
+    let unlisten: (() => void) | null = null;
+    void listenOpenFiles(() => {
+      drainPendingOpenFiles();
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [vault?.root]);
 
   const handleCloseTab = useCallback(
     async (relPath: string) => {
@@ -898,12 +1263,14 @@ export default function App() {
 
   const loadSecondaryNote = useCallback(async (relPath: string) => {
     try {
-      const content = await readVaultNote(relPath);
+      const content = isExternalNotePath(relPath)
+        ? await readLocalTextFile(unwrapExternalNotePath(relPath))
+        : await readVaultNote(relPath);
       setSecondaryNotePath(relPath);
       setSecondaryMarkdown(content);
       setSecondarySeedMarkdown(content);
     } catch (err) {
-      setErrorBanner(`无法打开分屏笔记 ${relPath}: ${String(err)}`);
+      setErrorBanner(`无法打开分屏笔记 ${getNoteDisplayName(relPath)}: ${String(err)}`);
     }
   }, []);
 
@@ -931,7 +1298,11 @@ export default function App() {
         window.clearTimeout(secondarySaveTimerRef.current);
       }
       secondarySaveTimerRef.current = window.setTimeout(() => {
-        void writeVaultNote(target, nextMd).catch(() => {});
+        if (isExternalNotePath(target)) {
+          void writeLocalTextFile(unwrapExternalNotePath(target), nextMd).catch(() => {});
+        } else {
+          void writeVaultNote(target, nextMd).catch(() => {});
+        }
       }, settings.autoSaveDelayMs);
     },
     [settings.autoSave, settings.autoSaveDelayMs]
@@ -958,7 +1329,13 @@ export default function App() {
         setCreatingMode("note");
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
+        void handleOpenLocalMarkdown();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
         void handlePickVault();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        void handleImportMarkdownFiles();
       } else if (matchesShortcut(e, kb.openSettings)) {
         e.preventDefault();
         setSettingsOpen((v) => !v);
@@ -1033,7 +1410,13 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [flushSave, settings.keybindings, handleToggleSplit]);
+  }, [
+    flushSave,
+    settings.keybindings,
+    handleToggleSplit,
+    handleOpenLocalMarkdown,
+    handleImportMarkdownFiles,
+  ]);
 
   const handleEditorChange = useCallback(
     (nextMd: string) => {
@@ -1268,12 +1651,7 @@ export default function App() {
 
   const activeNoteTitle = useMemo(() => {
     if (!activeNotePath) return "DocRun-Note";
-    return (
-      activeNotePath
-        .split("/")
-        .pop()
-        ?.replace(/\.md$/i, "") ?? "DocRun-Note"
-    );
+    return getNoteDisplayName(activeNotePath) || "DocRun-Note";
   }, [activeNotePath]);
 
   const handleExportHtml = useCallback(async () => {
@@ -1469,6 +1847,20 @@ export default function App() {
         hint: settings.keybindings.openSettings,
         icon: "focus",
         run: () => setSettingsOpen(true),
+      },
+      {
+        id: "open-local-md",
+        label: "打开本地任意 Markdown 文档（原地编辑）",
+        hint: "Ctrl+O",
+        icon: "new",
+        run: () => void handleOpenLocalMarkdown(),
+      },
+      {
+        id: "import-md",
+        label: "批量导入 Markdown 文档到当前笔记库",
+        hint: "Ctrl+Shift+I",
+        icon: "new",
+        run: () => void handleImportMarkdownFiles(),
       },
       {
         id: "open-templates",
@@ -1804,6 +2196,21 @@ export default function App() {
         },
       },
       {
+        id: "sb-open-local-md",
+        label: "打开本地 Markdown 文档...",
+        shortcut: "Ctrl+O",
+        icon: <FolderInput className="h-3.5 w-3.5" />,
+        onClick: () => void handleOpenLocalMarkdown(),
+      },
+      {
+        id: "sb-import-md",
+        label: "导入 Markdown 到笔记库...",
+        shortcut: "Ctrl+Shift+I",
+        icon: <FileUp className="h-3.5 w-3.5" />,
+        dividerAfter: true,
+        onClick: () => void handleImportMarkdownFiles(),
+      },
+      {
         id: "sb-new-folder",
         label: "新建文件夹",
         icon: <FolderPlus className="h-3.5 w-3.5" />,
@@ -1852,7 +2259,8 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
     const tabIdx = openTabs.indexOf(tabPath);
-    const title = tabPath.split("/").pop()?.replace(/\.md$/i, "") ?? tabPath;
+    const isExternal = isExternalNotePath(tabPath);
+    const title = getNoteDisplayName(tabPath);
     const items: ContextMenuItem[] = [
       {
         id: "tab-close",
@@ -1895,25 +2303,63 @@ export default function App() {
           void loadSecondaryNote(tabPath);
         },
       },
-      {
-        id: "tab-diff",
-        label: "与当前笔记差异对比",
-        icon: <GitCompare className="h-3.5 w-3.5" />,
-        disabled: tabPath === activeNotePath,
-        onClick: () => {
-          setDiffInitialRightPath(tabPath);
-          setDiffCompareOpen(true);
-        },
-      },
-      {
-        id: "tab-copy-link",
-        label: "复制双链引用",
-        icon: <Link2 className="h-3.5 w-3.5" />,
-        onClick: () => {
-          void navigator.clipboard.writeText(`[[${title}]]`);
-          showToast(`已复制双链：[[${title}]]`);
-        },
-      },
+      ...(isExternal
+        ? [
+            {
+              id: "tab-import-external",
+              label: "导入到当前笔记库",
+              icon: <FileUp className="h-3.5 w-3.5" />,
+              onClick: () => {
+                void (async () => {
+                  try {
+                    if (tabPath === activeNotePath) {
+                      await handleImportActiveExternalToVault();
+                    } else {
+                      const absPath = unwrapExternalNotePath(tabPath);
+                      const fileName = absPath.split(/[\\/]/).pop() || "imported.md";
+                      const text = await readLocalTextFile(absPath);
+                      const rel = await importMarkdownContentToVault(fileName, text, true);
+                      setOpenTabs((prev) => prev.filter((p) => p !== tabPath));
+                      showToast(`已导入到当前笔记库：${rel}`);
+                    }
+                  } catch (err) {
+                    setErrorBanner(`导入到笔记库失败: ${String(err)}`);
+                  }
+                })();
+              },
+            },
+            {
+              id: "tab-copy-abs-path",
+              label: "复制本地文件路径",
+              icon: <Copy className="h-3.5 w-3.5" />,
+              onClick: () => {
+                const absPath = unwrapExternalNotePath(tabPath);
+                void navigator.clipboard.writeText(absPath);
+                showToast(`已复制路径：${absPath}`);
+              },
+            },
+          ]
+        : [
+            {
+              id: "tab-diff",
+              label: "与当前笔记差异对比",
+              icon: <GitCompare className="h-3.5 w-3.5" />,
+              disabled: tabPath === activeNotePath,
+              onClick: () => {
+                setDiffInitialRightPath(tabPath);
+                setDiffCompareOpen(true);
+              },
+            },
+            {
+              id: "tab-copy-link",
+              label: "复制双链引用",
+              icon: <Link2 className="h-3.5 w-3.5" />,
+              onClick: () => {
+                void navigator.clipboard.writeText(`[[${title}]]`);
+                showToast(`已复制双链：[[${title}]]`);
+              },
+            },
+          ]),
     ];
     setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
@@ -2039,7 +2485,9 @@ export default function App() {
       {/* Custom Frameless TitleBar with Top-Left Menu */}
       <TitleBar
         status={status}
-        activeNotePath={activeNotePath}
+        activeNotePath={
+          activeNotePath ? unwrapExternalNotePath(activeNotePath) : null
+        }
         saveState={saveState}
         editorMode={editorMode}
         showSidebar={showSidebar}
@@ -2054,6 +2502,8 @@ export default function App() {
           setMobileTab("files");
           setCreatingMode("note");
         }}
+        onOpenLocalMarkdown={() => void handleOpenLocalMarkdown()}
+        onImportMarkdown={() => void handleImportMarkdownFiles()}
         onOpenDailyNote={() => void handleOpenDailyNote()}
         onOpenTemplates={() => setTemplatesOpen(true)}
         onImportEbook={() => {
@@ -2186,6 +2636,22 @@ export default function App() {
                 title="新建子文件夹"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenLocalMarkdown()}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                title="打开本地 Markdown 文档（原地编辑）"
+              >
+                <FolderInput className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleImportMarkdownFiles()}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300"
+                title="导入 Markdown 文档到当前笔记库"
+              >
+                <FileUp className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
@@ -2597,7 +3063,7 @@ export default function App() {
               <span>全部笔记</span>
             </button>
             <span className="min-w-0 truncate px-2 font-medium text-slate-200">
-              {activeNotePath?.split("/").pop()?.replace(/\.md$/i, "") ?? "未打开笔记"}
+              {activeNotePath ? getNoteDisplayName(activeNotePath) : "未打开笔记"}
             </span>
             <button
               type="button"
@@ -2610,16 +3076,37 @@ export default function App() {
             </button>
           </div>
 
+          {/* External Local Markdown File Banner (with 1-click Import to Vault) */}
+          {activeNotePath && isExternalNotePath(activeNotePath) && (
+            <div className="docrun-no-print flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <FolderInput className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span className="shrink-0 font-medium">本地外部文件</span>
+                <span
+                  className="min-w-0 truncate font-mono text-[10px] opacity-80"
+                  title={unwrapExternalNotePath(activeNotePath)}
+                >
+                  {unwrapExternalNotePath(activeNotePath)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleImportActiveExternalToVault()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-0.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30"
+              >
+                <FileUp className="h-3 w-3" />
+                <span>导入到笔记库</span>
+              </button>
+            </div>
+          )}
+
           {/* Open Note Tabs Bar (Desktop only — mobile switches notes via the Files tab) */}
           {openTabs.length > 0 && (
             <div className="docrun-no-print hidden min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1 lg:flex">
               {openTabs.map((tabPath) => {
                 const isActive = tabPath === activeNotePath;
-                const label =
-                  tabPath
-                    .split("/")
-                    .pop()
-                    ?.replace(/\.md$/i, "") ?? tabPath;
+                const isExt = isExternalNotePath(tabPath);
+                const label = getNoteDisplayName(tabPath);
                 return (
                   <div
                     key={tabPath}
@@ -2640,9 +3127,13 @@ export default function App() {
                       type="button"
                       onClick={() => void loadNote(tabPath)}
                       className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
-                      title={tabPath}
+                      title={unwrapExternalNotePath(tabPath)}
                     >
-                      <FileText className="h-3 w-3 shrink-0 opacity-70" />
+                      {isExt ? (
+                        <FolderInput className="h-3 w-3 shrink-0 text-amber-400" />
+                      ) : (
+                        <FileText className="h-3 w-3 shrink-0 opacity-70" />
+                      )}
                       <span className="truncate">{label}</span>
                       {isActive && saveState === "dirty" && (
                         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
@@ -3369,6 +3860,21 @@ export default function App() {
         onClose={() => setAvailableUpdate(null)}
         onShowToast={showToast}
       />
+
+      {/* Full-Window Drag-and-Drop Overlay for .md / .txt / .epub / .azw3 */}
+      {dragDropActive && (
+        <div className="pointer-events-none fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/75 backdrop-blur-xs">
+          <div className="flex flex-col items-center gap-2.5 rounded-2xl border-2 border-dashed border-sky-400 bg-slate-900/95 px-8 py-6 text-center shadow-2xl">
+            <FileUp className="h-9 w-9 text-sky-400" />
+            <div className="text-sm font-semibold text-slate-100">
+              松开即可打开或导入文档
+            </div>
+            <div className="text-xs text-slate-400">
+              支持拖入本地 Markdown（.md / .markdown / .txt）与电子书（.epub / .azw3 / .mobi）
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Global Sidebar & Tab Context Menu */}
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />

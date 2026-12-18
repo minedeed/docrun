@@ -180,6 +180,7 @@ pub struct AppState {
     vault_watcher: Mutex<Option<RecommendedWatcher>>,
     last_internal_write: Arc<Mutex<Instant>>,
     save_worker: SaveWorker,
+    pending_open_files: Mutex<Vec<String>>,
     #[allow(dead_code)]
     reader_webview_load_seq: Arc<AtomicU64>,
     #[allow(dead_code)]
@@ -193,6 +194,7 @@ impl Default for AppState {
         let last_internal_write =
             Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
         let save_worker = SaveWorker::spawn(Arc::clone(&last_internal_write));
+        let initial_open_files = extract_openable_paths(std::env::args().skip(1));
         Self {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             current_vault: Arc::new(Mutex::new(None)),
@@ -200,6 +202,7 @@ impl Default for AppState {
             vault_watcher: Mutex::new(None),
             last_internal_write,
             save_worker,
+            pending_open_files: Mutex::new(initial_open_files),
             reader_webview_load_seq: Arc::new(AtomicU64::new(0)),
             reader_webview_finished: Arc::new(Notify::new()),
             reader_webview_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2077,6 +2080,102 @@ async fn read_local_text_file(path: String, max_bytes: Option<usize>) -> Result<
 }
 
 #[tauri::command]
+async fn write_local_text_file(path: String, content: String) -> Result<(), String> {
+    let p = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        std::fs::write(&p, content.as_bytes()).map_err(|e| format!("保存本地文件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("write_local_text_file failed: {e}"))?
+}
+
+fn parse_openable_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("file://") || trimmed.starts_with("FILE://") {
+        Url::parse(trimmed).ok().and_then(|u| u.to_file_path().ok())?
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    let ext = candidate
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "md" | "markdown" | "txt" | "epub" | "azw3" | "mobi" | "kf8" | "azw"
+    ) {
+        Some(
+            candidate
+                .canonicalize()
+                .unwrap_or(candidate)
+                .to_string_lossy()
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+fn extract_openable_paths<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for arg in args {
+        if let Some(p) = parse_openable_path(arg.as_ref()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(desktop, target_os = "ios"))]
+fn enqueue_open_files(app: &AppHandle, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if let Ok(mut pending) = state.pending_open_files.lock() {
+        for p in paths {
+            if !pending.contains(&p) {
+                pending.push(p);
+            }
+        }
+    }
+    let _ = app.emit("docrun://open-files", ());
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_launch_open_files(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .pending_open_files
+        .lock()
+        .map(|mut pending| std::mem::take(&mut *pending))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 async fn app_check_update(edition: Option<String>) -> Result<AppUpdateInfo, String> {
     check_github_update(edition).await
 }
@@ -2097,7 +2196,21 @@ fn app_open_downloaded_update(path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        let paths = extract_openable_paths(argv.iter().skip(1));
+        if !paths.is_empty() {
+            enqueue_open_files(app, paths);
+        } else if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }));
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
@@ -2182,10 +2295,53 @@ pub fn run() {
             list_system_fonts,
             set_ui_zoom,
             read_local_text_file,
+            write_local_text_file,
+            get_launch_open_files,
             app_check_update,
             app_download_update,
             app_open_downloaded_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DocRun");
+        .build(tauri::generate_context!())
+        .expect("error while building DocRun");
+
+    app.run(|_app_handle, _event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            let paths = extract_openable_paths(urls.iter().map(|u| u.as_str()));
+            enqueue_open_files(_app_handle, paths);
+        }
+    });
+}
+
+#[cfg(test)]
+mod open_files_tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_openable_paths_handles_plain_and_file_urls() {
+        let dir = std::env::temp_dir().join(format!("docrun-open-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_file = dir.join("我的 笔记.md");
+        let epub_file = dir.join("book.EPUB");
+        let ignored_file = dir.join("binary.exe");
+        std::fs::write(&md_file, "# Hello").unwrap();
+        std::fs::write(&epub_file, b"PK").unwrap();
+        std::fs::write(&ignored_file, b"MZ").unwrap();
+
+        let md_url = Url::from_file_path(&md_file).unwrap().to_string();
+        let results = extract_openable_paths([
+            "--flag".to_string(),
+            md_url,
+            md_file.to_string_lossy().to_string(),
+            epub_file.to_string_lossy().to_string(),
+            ignored_file.to_string_lossy().to_string(),
+            "/nonexistent/path/foo.md".to_string(),
+        ]);
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|p| p.ends_with("我的 笔记.md")));
+        assert!(results.iter().any(|p| p.ends_with("book.EPUB")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

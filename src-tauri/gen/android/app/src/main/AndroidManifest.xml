@@ -53,13 +53,19 @@
                 <data android:host="*" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.md" />
+                <data android:pathPattern=".*\\.MD" />
                 <data android:pathPattern=".*\\.markdown" />
+                <data android:pathPattern=".*\\.MARKDOWN" />
                 <data android:pathPattern=".*\\.txt" />
+                <data android:pathPattern=".*\\.TXT" />
                 <data android:pathPattern=".*\\.csv" />
                 <data android:pathPattern=".*\\.tsv" />
                 <data android:pathPattern=".*\\.epub" />
+                <data android:pathPattern=".*\\.EPUB" />
                 <data android:pathPattern=".*\\.azw3" />
+                <data android:pathPattern=".*\\.AZW3" />
                 <data android:pathPattern=".*\\.mobi" />
+                <data android:pathPattern=".*\\.MOBI" />
                 <data android:pathPattern=".*\\.kf8" />
                 <data android:pathPattern=".*\\.azw" />
             </intent-filter>

@@ -33,6 +33,47 @@
     "license": "MIT OR Apache-2.0",
     "shortDescription": "Local-first Markdown notes, clean reader, and multi-language sandbox",
     "longDescription": "DocRun (docrun.ink) combines a standard GFM Markdown dual-mode editor, an immersive web/RSS/EPUB/AZW3 reader with highlights and backlinks, and a local sandboxed code runner supporting Python, JavaScript, C, C++, Rust, Go, Bash, and custom TOML languages.",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown Document",
+        "description": "Markdown 文档",
+        "role": "Editor",
+        "rank": "Alternate",
+        "mimeType": "text/markdown",
+        "contentTypes": ["net.daringfireball.markdown", "public.plain-text"]
+      },
+      {
+        "ext": ["txt"],
+        "name": "Plain Text Document",
+        "description": "纯文本文档",
+        "role": "Editor",
+        "rank": "Alternate",
+        "mimeType": "text/plain",
+        "contentTypes": ["public.plain-text"]
+      },
+      {
+        "ext": ["epub"],
+        "name": "EPUB E-Book",
+        "description": "EPUB 电子书",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "mimeType": "application/epub+zip",
+        "contentTypes": ["org.idpf.epub-container"]
+      },
+      {
+        "ext": ["azw3", "mobi", "kf8", "azw"],
+        "name": "Kindle E-Book",
+        "description": "Kindle 电子书",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "mimeType": "application/x-mobipocket-ebook",
+        "exportedType": {
+          "identifier": "ink.docrun.kindle-ebook",
+          "conformsTo": ["public.data"]
+        }
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

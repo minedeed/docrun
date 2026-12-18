@@ -10,6 +10,8 @@ import {
   Copy,
   Download,
   FilePlus2,
+  FileUp,
+  FolderInput,
   Info,
   Menu,
   Minus,
@@ -72,6 +74,8 @@ interface TitleBarProps {
   appTheme: AppTheme;
   mobileHidden?: boolean;
   onNewNote: () => void;
+  onOpenLocalMarkdown: () => void;
+  onImportMarkdown: () => void;
   onOpenDailyNote: () => void;
   onOpenTemplates: () => void;
   onImportEbook: () => void;
@@ -117,6 +121,8 @@ export default function TitleBar({
   appTheme,
   mobileHidden = false,
   onNewNote,
+  onOpenLocalMarkdown,
+  onImportMarkdown,
   onOpenDailyNote,
   onOpenTemplates,
   onImportEbook,
@@ -292,12 +298,22 @@ export default function TitleBar({
           onClick: onOpenTemplates,
         },
         {
+          label: "打开本地 Markdown 文档...",
+          shortcut: "Ctrl+O",
+          onClick: onOpenLocalMarkdown,
+        },
+        {
+          label: "导入 Markdown 文档到笔记库...",
+          shortcut: "Ctrl+Shift+I",
+          onClick: onImportMarkdown,
+        },
+        {
           label: "导入电子书（EPUB / AZW3）...",
           onClick: onImportEbook,
         },
         {
           label: t("menu.openVault"),
-          shortcut: "Ctrl+O",
+          shortcut: "Ctrl+Shift+O",
           onClick: onOpenVault,
           dividerAfter: true,
         },
@@ -815,6 +831,16 @@ export default function TitleBar({
                       label: t("menu.newNote"),
                       icon: <FilePlus2 className="h-4 w-4 text-sky-400" />,
                       action: onNewNote,
+                    },
+                    {
+                      label: "打开本地 Markdown 文档",
+                      icon: <FolderInput className="h-4 w-4 text-sky-400" />,
+                      action: onOpenLocalMarkdown,
+                    },
+                    {
+                      label: "导入 Markdown 到笔记库",
+                      icon: <FileUp className="h-4 w-4 text-emerald-400" />,
+                      action: onImportMarkdown,
                     },
                     {
                       label: t("menu.dailyNote"),
