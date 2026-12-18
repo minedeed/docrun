@@ -37,7 +37,7 @@
       {
         "ext": ["md", "markdown"],
         "name": "Markdown Document",
-        "description": "Markdown 文档",
+        "description": "Markdown Document",
         "role": "Editor",
         "rank": "Alternate",
         "mimeType": "text/markdown",
@@ -46,7 +46,7 @@
       {
         "ext": ["txt"],
         "name": "Plain Text Document",
-        "description": "纯文本文档",
+        "description": "Plain Text Document",
         "role": "Editor",
         "rank": "Alternate",
         "mimeType": "text/plain",
@@ -55,7 +55,7 @@
       {
         "ext": ["epub"],
         "name": "EPUB E-Book",
-        "description": "EPUB 电子书",
+        "description": "EPUB E-Book",
         "role": "Viewer",
         "rank": "Alternate",
         "mimeType": "application/epub+zip",
@@ -64,7 +64,7 @@
       {
         "ext": ["azw3", "mobi", "kf8", "azw"],
         "name": "Kindle E-Book",
-        "description": "Kindle 电子书",
+        "description": "Kindle E-Book",
         "role": "Viewer",
         "rank": "Alternate",
         "mimeType": "application/x-mobipocket-ebook",

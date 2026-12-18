@@ -86,11 +86,28 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+fn prefer_linux_deb() -> bool {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return false;
+    }
+    Path::new("/etc/debian_version").exists() || Path::new("/usr/bin/dpkg").exists()
+}
+
 fn pick_best_asset<'a>(
     assets: &'a [GithubReleaseAsset],
     os: &str,
     arch: &str,
     edition: &str,
+) -> Option<&'a GithubReleaseAsset> {
+    pick_best_asset_with_prefs(assets, os, arch, edition, prefer_linux_deb())
+}
+
+fn pick_best_asset_with_prefs<'a>(
+    assets: &'a [GithubReleaseAsset],
+    os: &str,
+    arch: &str,
+    edition: &str,
+    prefer_deb: bool,
 ) -> Option<&'a GithubReleaseAsset> {
     let is_eink = edition.eq_ignore_ascii_case("eink");
     let mut best: Option<(i32, &GithubReleaseAsset)> = None;
@@ -140,10 +157,25 @@ fn pick_best_asset<'a>(
                 }
             }
             "linux" => {
-                if lower.ends_with(".appimage") {
-                    300
-                } else if lower.ends_with(".deb") {
-                    260
+                let arch_bonus = if arch == "aarch64" {
+                    if lower.contains("arm64") || lower.contains("aarch64") {
+                        20
+                    } else if lower.contains("amd64") || lower.contains("x86_64") {
+                        -200
+                    } else {
+                        0
+                    }
+                } else if lower.contains("amd64") || lower.contains("x86_64") {
+                    20
+                } else if lower.contains("arm64") || lower.contains("aarch64") {
+                    -200
+                } else {
+                    0
+                };
+                if lower.ends_with(".deb") {
+                    (if prefer_deb { 300 } else { 260 }) + arch_bonus
+                } else if lower.ends_with(".appimage") {
+                    (if prefer_deb { 260 } else { 300 }) + arch_bonus
                 } else {
                     -1
                 }
@@ -387,20 +419,32 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        // Make AppImage executable automatically so opening/running works smoothly
-        if path.to_ascii_lowercase().ends_with(".appimage") {
+        let lower = path.to_ascii_lowercase();
+        // Make AppImage executable automatically and reveal its folder;
+        // for .deb packages, open directly with system installer via xdg-open.
+        if lower.ends_with(".appimage") {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = std::fs::metadata(&p) {
                 let mut perms = meta.permissions();
                 perms.set_mode(perms.mode() | 0o755);
                 let _ = std::fs::set_permissions(&p, perms);
             }
+            let target = p.parent().unwrap_or(&p);
+            std::process::Command::new("xdg-open")
+                .arg(target)
+                .spawn()
+                .map_err(|e| format!("无法打开下载目录: {e}"))?;
+            return Ok(());
         }
-        let target = p.parent().unwrap_or(&p);
+        let target: &Path = if lower.ends_with(".deb") {
+            &p
+        } else {
+            p.parent().unwrap_or(&p)
+        };
         std::process::Command::new("xdg-open")
             .arg(target)
             .spawn()
-            .map_err(|e| format!("无法打开下载目录: {e}"))?;
+            .map_err(|e| format!("无法打开更新安装包: {e}"))?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -454,6 +498,11 @@ mod tests {
                 size: 88_000_000,
             },
             GithubReleaseAsset {
+                name: "DocRun_0.2.0_amd64.deb".into(),
+                browser_download_url: "https://github.com/minedeed/docrun/releases/download/v0.2.0/DocRun_0.2.0_amd64.deb".into(),
+                size: 15_000_000,
+            },
+            GithubReleaseAsset {
                 name: "DocRun_0.2.0_x64-setup.exe".into(),
                 browser_download_url: "https://github.com/minedeed/docrun/releases/download/v0.2.0/DocRun_0.2.0_x64-setup.exe".into(),
                 size: 10_000_000,
@@ -478,7 +527,13 @@ mod tests {
             "DocRun-Ink-android-arm64.apk"
         );
         assert_eq!(
-            pick_best_asset(&assets, "linux", "x86_64", "standard")
+            pick_best_asset_with_prefs(&assets, "linux", "x86_64", "standard", true)
+                .unwrap()
+                .name,
+            "DocRun_0.2.0_amd64.deb"
+        );
+        assert_eq!(
+            pick_best_asset_with_prefs(&assets, "linux", "x86_64", "standard", false)
                 .unwrap()
                 .name,
             "DocRun_0.2.0_amd64.AppImage"
