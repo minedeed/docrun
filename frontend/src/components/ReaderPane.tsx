@@ -121,6 +121,8 @@ interface ReaderPaneProps {
   jumpTarget: ReaderJumpTarget | null;
   isFullWidth?: boolean;
   onToggleFullWidth?: () => void;
+  mobileSection?: "books" | "rss";
+  onMobileImmersiveChange?: (immersive: boolean) => void;
   booksRefreshNonce?: number;
   onBooksChange?: (books: EbookBookMeta[], activeBookId: string | null) => void;
 }
@@ -158,6 +160,8 @@ const ReaderPane = memo(function ReaderPane({
   jumpTarget,
   isFullWidth = false,
   onToggleFullWidth,
+  mobileSection,
+  onMobileImmersiveChange,
   booksRefreshNonce = 0,
   onBooksChange,
 }: ReaderPaneProps) {
@@ -188,6 +192,7 @@ const ReaderPane = memo(function ReaderPane({
   const [rssPresetTag, setRssPresetTag] = useState<string>("全部");
   const [rssPresetQuery, setRssPresetQuery] = useState("");
   const [rssPresetLimit, setRssPresetLimit] = useState(40);
+  const [mobileUrlOpen, setMobileUrlOpen] = useState(false);
   const [webpageState, setWebpageState] = useState<{
     url: string;
     reason: string | null;
@@ -295,6 +300,25 @@ const ReaderPane = memo(function ReaderPane({
   useEffect(() => {
     onBooksChangeRef.current?.(books, activeBook?.id ?? null);
   }, [books, activeBook?.id]);
+
+  // Sync ReaderPane view cleanly with Mobile 3-tab shell ("books" vs "rss")
+  useEffect(() => {
+    if (!mobileSection) return;
+    if (typeof window !== "undefined" && window.innerWidth >= 1024) return;
+    if (mobileSection === "books") {
+      setPanelView("books");
+      setMobileUrlOpen(false);
+    } else if (mobileSection === "rss") {
+      setPanelView((cur) => (cur === "article" || cur === "webpage" ? cur : "rss"));
+    }
+  }, [mobileSection]);
+
+  // Notify App.tsx when a book is actively open so mobile enters clean fullscreen reading
+  const onMobileImmersiveRef = useRef(onMobileImmersiveChange);
+  onMobileImmersiveRef.current = onMobileImmersiveChange;
+  useEffect(() => {
+    onMobileImmersiveRef.current?.(panelView === "books" && activeBook !== null);
+  }, [panelView, activeBook]);
 
   const updateProgressDom = (pct: number) => {
     if (progressBarRef.current) {
@@ -1193,13 +1217,16 @@ const ReaderPane = memo(function ReaderPane({
 
   return (
     <div className="relative flex h-full flex-col bg-slate-950">
-      {/* URL Fetch Bar + In-Reader Back/Forward */}
+      {/* URL Fetch Bar + In-Reader Back/Forward (Desktop always visible; Mobile hidden unless opened) */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          setMobileUrlOpen(false);
           void handleFetchUrl();
         }}
-        className="flex items-center gap-1 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-2"
+        className={`${
+          mobileUrlOpen ? "flex" : "hidden lg:flex"
+        } items-center gap-1 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-2`}
       >
         <button
           type="button"
@@ -1240,8 +1267,8 @@ const ReaderPane = memo(function ReaderPane({
         </button>
       </form>
 
-      {/* SimpRead Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400">
+      {/* Desktop Controls Bar (hidden on mobile < lg to eliminate multi-row toolbar clutter) */}
+      <div className="hidden flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400 lg:flex">
         <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
@@ -1550,6 +1577,57 @@ const ReaderPane = memo(function ReaderPane({
         </div>
       </div>
 
+      {/* Clean Single-Row Mobile Article Bar (< lg only, when reading an RSS/web article) */}
+      {(panelView === "article" || panelView === "webpage") && (article || webpageState) && (
+        <div className="flex items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px] text-slate-300 lg:hidden">
+          <button
+            type="button"
+            onClick={() => setPanelView("rss")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-800 px-2 py-1 text-slate-300"
+          >
+            <ArrowLeft className="h-3 w-3" />
+            <span>返回</span>
+          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setFontSize((f) => Math.max(12, f - 1))}
+              className="rounded border border-slate-800 px-2 py-0.5 text-slate-300"
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              onClick={() => setFontSize((f) => Math.min(24, f + 1))}
+              className="rounded border border-slate-800 px-2 py-0.5 text-slate-300"
+            >
+              A+
+            </button>
+            {article && onClipArticleToVault && (
+              <button
+                type="button"
+                disabled={clipping}
+                onClick={() => void handleClipToVault()}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-300"
+              >
+                <FileDown className="h-3 w-3" />
+                <span>{clippedNotice ? "已剪藏" : "剪藏"}</span>
+              </button>
+            )}
+            {article?.meta.source_url && /^https?:\/\//i.test(article.meta.source_url) && (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(article.meta.source_url)}
+                className="rounded border border-slate-800 p-1 text-slate-300"
+                title="浏览器打开原文"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Reading Progress Bar */}
       {article && panelView === "article" && (
         <div className="h-0.5 w-full overflow-hidden bg-slate-800/70">
@@ -1584,6 +1662,7 @@ const ReaderPane = memo(function ReaderPane({
           lineHeight={lineHeight}
           loading={loading}
           onSelectBook={setActiveBook}
+          onFontSizeChange={setFontSize}
           onBookProgressUpdated={(prog) => {
             setBooks((prev) =>
               prev.map((b) =>
@@ -1694,6 +1773,19 @@ const ReaderPane = memo(function ReaderPane({
                 >
                   <Rss className="h-3 w-3" />
                   <span>推荐源 ({CURATED_RSS_PRESETS.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileUrlOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 lg:hidden ${
+                    mobileUrlOpen
+                      ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
+                      : "border-slate-800 bg-slate-950/70 text-slate-400"
+                  }`}
+                  title="输入单个网页链接净化阅读"
+                >
+                  <Globe className="h-3 w-3" />
+                  <span>读网页</span>
                 </button>
               </div>
               <div className="flex items-center gap-1">

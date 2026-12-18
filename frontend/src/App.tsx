@@ -1,6 +1,7 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowLeft,
   BookOpen,
   BookPlus,
   Calendar,
@@ -24,6 +25,7 @@ import {
   Network,
   Pencil,
   RefreshCw,
+  Rss,
   Trash2,
   Wrench,
   X,
@@ -122,7 +124,7 @@ import {
 import { extractOutline } from "./lib/markdown";
 import { useDocRunStore } from "./store/docrunStore";
 
-type MobileTab = "files" | "editor" | "reader";
+type MobileTab = "files" | "editor" | "books" | "rss";
 
 function findFirstNote(entries: NoteEntry[]): string | null {
   for (const e of entries) {
@@ -192,7 +194,10 @@ export default function App() {
   } = useDocRunStore();
   const { t } = useT();
 
-  const [mobileTab, setMobileTab] = useState<MobileTab>("editor");
+  const [mobileTab, setMobileTab] = useState<MobileTab>(() =>
+    isEinkEdition() ? "books" : "files"
+  );
+  const [mobileImmersiveBook, setMobileImmersiveBook] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
     if (typeof localStorage === "undefined") return "split";
@@ -303,7 +308,7 @@ export default function App() {
     setActiveBookId(book.id);
     setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
     setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
-    setMobileTab("reader");
+    setMobileTab("books");
   }, []);
 
   const handleImportBookFromSidebar = useCallback(async () => {
@@ -759,7 +764,7 @@ export default function App() {
       try {
         if (incoming.type === "open_url") {
           setShowReader(true);
-          setMobileTab("reader");
+          setMobileTab("rss");
           setReaderJumpTarget({ url: incoming.url, nonce: Date.now() });
           showToast("正在阅读器中打开分享链接...");
           return;
@@ -767,7 +772,7 @@ export default function App() {
 
         if (incoming.type === "open_ebook") {
           setShowReader(true);
-          setMobileTab("reader");
+          setMobileTab("books");
           const book = await ebookImportFile(incoming.cachePath);
           setReaderJumpTarget({
             importedBook: book,
@@ -1113,7 +1118,7 @@ export default function App() {
   const handleOpenReaderBacklink = useCallback(
     (target: { articleId?: string; highlightId?: string; url?: string }) => {
       setShowReader(true);
-      setMobileTab("reader");
+      setMobileTab("rss");
       setReaderJumpTarget({
         articleId: target.articleId,
         highlightId: target.highlightId,
@@ -2043,6 +2048,7 @@ export default function App() {
         splitMode={splitMode}
         focusMode={focusMode}
         appTheme={appTheme}
+        mobileHidden={mobileImmersiveBook && mobileTab === "books"}
         onNewNote={() => {
           setShowSidebar(true);
           setMobileTab("files");
@@ -2056,7 +2062,7 @@ export default function App() {
               const book = await pickAndImportBookToShelf();
               if (!book) return;
               setShowReader(true);
-              setMobileTab("reader");
+              setMobileTab("books");
               setReaderJumpTarget({
                 importedBook: book,
                 nonce: Date.now(),
@@ -2184,7 +2190,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTemplatesOpen(true)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
                 title="从模板库新建笔记"
               >
                 <LayoutTemplate className="h-3.5 w-3.5" />
@@ -2195,7 +2201,7 @@ export default function App() {
                   setHistoryTrashTab("trash");
                   setHistoryTrashOpen(true);
                 }}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
                 title="文档版本历史与回收站"
               >
                 <History className="h-3.5 w-3.5" />
@@ -2203,7 +2209,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleOpenDailyNote()}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300 lg:inline-flex"
                 title="打开/新建今日学习日记"
               >
                 <Calendar className="h-3.5 w-3.5" />
@@ -2211,7 +2217,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setGraphOpen(true)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
                 title="查看双链知识图谱"
               >
                 <Network className="h-3.5 w-3.5" />
@@ -2219,7 +2225,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handlePickVault()}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
                 title="打开其他本地文件夹"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
@@ -2235,8 +2241,8 @@ export default function App() {
             </div>
           </div>
 
-          {/* Sidebar Mode Switcher: Vault Notes | E-Book Bookshelf */}
-          <div className="flex items-center gap-1 border-b border-slate-800/80 px-2.5 py-1.5">
+          {/* Sidebar Mode Switcher: Desktop only (mobile has dedicated 书架 tab on bottom bar) */}
+          <div className="hidden items-center gap-1 border-b border-slate-800/80 px-2.5 py-1.5 lg:flex">
             <button
               type="button"
               onClick={() => setSidebarTab("files")}
@@ -2441,9 +2447,9 @@ export default function App() {
                 )}
               </div>
 
-              {/* Vault Tags */}
+              {/* Vault Tags (Desktop only to keep mobile note list calm & spacious) */}
               {tags.length > 0 && (
-                <div className="max-h-28 overflow-y-auto border-t border-slate-800/80 px-3 py-2">
+                <div className="hidden max-h-28 overflow-y-auto border-t border-slate-800/80 px-3 py-2 lg:block">
                   <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     <Hash className="h-3.5 w-3.5 text-amber-400" />
                     <span>标签 ({tags.length})</span>
@@ -2470,9 +2476,9 @@ export default function App() {
                 </div>
               )}
 
-              {/* Document Outline */}
+              {/* Document Outline (Desktop only) */}
               {outline.length > 0 && (
-                <div className="max-h-48 overflow-y-auto border-t border-slate-800/80 px-3 py-2">
+                <div className="hidden max-h-48 overflow-y-auto border-t border-slate-800/80 px-3 py-2 lg:block">
                   <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     <ListTree className="h-3.5 w-3.5" />
                     <span>大纲</span>
@@ -2502,8 +2508,8 @@ export default function App() {
             </>
           )}
 
-          {/* Installed Runners Status */}
-          <div className="border-t border-slate-800/80 px-3 py-2">
+          {/* Installed Runners Status (Desktop only — hidden on mobile) */}
+          <div className="hidden border-t border-slate-800/80 px-3 py-2 lg:block">
             <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               <span className="flex items-center gap-1.5">
                 <Code2 className="h-3.5 w-3.5" />
@@ -2580,6 +2586,30 @@ export default function App() {
                 : "hidden lg:flex"
           } min-w-0 flex-1 flex-col overflow-hidden`}
         >
+          {/* Mobile Back-to-Notes Bar (< lg only) */}
+          <div className="docrun-no-print flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5 text-xs lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileTab("files")}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-300 active:bg-slate-800"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>全部笔记</span>
+            </button>
+            <span className="min-w-0 truncate px-2 font-medium text-slate-200">
+              {activeNotePath?.split("/").pop()?.replace(/\.md$/i, "") ?? "未打开笔记"}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                switchEditorMode(editorMode === "wysiwyg" ? "source" : "wysiwyg")
+              }
+              className="shrink-0 rounded-md border border-slate-800 px-2 py-0.5 text-[11px] text-slate-300"
+            >
+              {editorMode === "wysiwyg" ? "源码" : "渲染"}
+            </button>
+          </div>
+
           {/* Open Note Tabs Bar (Desktop only — mobile switches notes via the Files tab) */}
           {openTabs.length > 0 && (
             <div className="docrun-no-print hidden min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1 lg:flex">
@@ -2777,7 +2807,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Right Pane: SimpRead-style Clean Reader (Split Resizable OR Full-Page Reader Mode) */}
+        {/* Right Pane: Clean Reader (Desktop: Split/Full; Mobile: Bookshelf or RSS) */}
         <aside
           style={
             workspaceView === "split"
@@ -2785,7 +2815,7 @@ export default function App() {
               : undefined
           }
           className={`docrun-no-print ${
-            mobileTab === "reader"
+            mobileTab === "books" || mobileTab === "rss"
               ? showReader
                 ? "flex"
                 : "flex lg:hidden"
@@ -2807,6 +2837,14 @@ export default function App() {
             onToggleFullWidth={() =>
               setWorkspaceView((v) => (v === "reader" ? "split" : "reader"))
             }
+            mobileSection={
+              mobileTab === "books"
+                ? "books"
+                : mobileTab === "rss"
+                  ? "rss"
+                  : undefined
+            }
+            onMobileImmersiveChange={setMobileImmersiveBook}
             booksRefreshNonce={booksRefreshNonce}
             onBooksChange={(list, curId) => {
               setSidebarBooks(list);
@@ -3335,51 +3373,57 @@ export default function App() {
       {/* Global Sidebar & Tab Context Menu */}
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />
 
-      {/* Mobile Bottom Tab Bar (< 1024px) */}
-      <nav className="docrun-no-print grid h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
-        <button
-          type="button"
-          onClick={() => setMobileTab("files")}
-          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
-            mobileTab === "files" ? "text-sky-400" : "text-slate-400"
-          }`}
-        >
-          <FolderTree
-            className={`h-4 w-4 transition-transform duration-200 ${
-              mobileTab === "files" ? "-translate-y-0.5 scale-110" : "scale-100"
+      {/* Mobile Bottom Tab Bar (< 1024px): Focused on 3 Core Pillars — 笔记 · 书架 · 订阅 */}
+      {!(mobileImmersiveBook && mobileTab === "books") && (
+        <nav className="docrun-no-print grid h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
+          <button
+            type="button"
+            onClick={() =>
+              setMobileTab((cur) => (cur === "editor" ? "files" : "files"))
+            }
+            className={`flex flex-col items-center justify-center gap-1 text-xs ${
+              mobileTab === "files" || mobileTab === "editor"
+                ? "text-sky-400"
+                : "text-slate-400"
             }`}
-          />
-          <span className={mobileTab === "files" ? "font-medium" : ""}>目录</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobileTab("editor")}
-          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
-            mobileTab === "editor" ? "text-sky-400" : "text-slate-400"
-          }`}
-        >
-          <FileText
-            className={`h-4 w-4 transition-transform duration-200 ${
-              mobileTab === "editor" ? "-translate-y-0.5 scale-110" : "scale-100"
+          >
+            <FileText className="h-4 w-4" />
+            <span
+              className={
+                mobileTab === "files" || mobileTab === "editor"
+                  ? "font-medium"
+                  : ""
+              }
+            >
+              笔记
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab("books")}
+            className={`flex flex-col items-center justify-center gap-1 text-xs ${
+              mobileTab === "books" ? "text-sky-400" : "text-slate-400"
             }`}
-          />
-          <span className={mobileTab === "editor" ? "font-medium" : ""}>笔记</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobileTab("reader")}
-          className={`flex flex-col items-center justify-center gap-1 text-xs transition-colors duration-200 ${
-            mobileTab === "reader" ? "text-sky-400" : "text-slate-400"
-          }`}
-        >
-          <BookOpen
-            className={`h-4 w-4 transition-transform duration-200 ${
-              mobileTab === "reader" ? "-translate-y-0.5 scale-110" : "scale-100"
+          >
+            <BookOpen className="h-4 w-4" />
+            <span className={mobileTab === "books" ? "font-medium" : ""}>
+              书架
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab("rss")}
+            className={`flex flex-col items-center justify-center gap-1 text-xs ${
+              mobileTab === "rss" ? "text-sky-400" : "text-slate-400"
             }`}
-          />
-          <span className={mobileTab === "reader" ? "font-medium" : ""}>阅读</span>
-        </button>
-      </nav>
+          >
+            <Rss className="h-4 w-4" />
+            <span className={mobileTab === "rss" ? "font-medium" : ""}>
+              订阅
+            </span>
+          </button>
+        </nav>
+      )}
     </div>
   );
 }

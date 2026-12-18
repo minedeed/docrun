@@ -2226,7 +2226,7 @@ const EditorToolbar = memo(function EditorToolbar({
   }, [editor]);
 
   return (
-    <div className="docrun-no-print flex flex-wrap items-center gap-0.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-slate-400">
+    <div className="docrun-no-print flex flex-nowrap items-center gap-0.5 overflow-x-auto border-b border-slate-800/70 bg-slate-950 px-2.5 py-1 text-slate-400 lg:flex-wrap lg:px-3 lg:py-1.5">
       <ToolbarBtn
         active={editor.isActive("heading", { level: 1 })}
         onClick={() =>
@@ -2245,15 +2245,17 @@ const EditorToolbar = memo(function EditorToolbar({
       >
         <Heading2 className="h-3.5 w-3.5" />
       </ToolbarBtn>
-      <ToolbarBtn
-        active={editor.isActive("heading", { level: 3 })}
-        onClick={() =>
-          editor.chain().focus().toggleHeading({ level: 3 }).run()
-        }
-        title="三级标题"
-      >
-        <Heading3 className="h-3.5 w-3.5" />
-      </ToolbarBtn>
+      <span className="hidden lg:inline-flex">
+        <ToolbarBtn
+          active={editor.isActive("heading", { level: 3 })}
+          onClick={() =>
+            editor.chain().focus().toggleHeading({ level: 3 }).run()
+          }
+          title="三级标题"
+        >
+          <Heading3 className="h-3.5 w-3.5" />
+        </ToolbarBtn>
+      </span>
 
       <span className="mx-1 h-4 w-px bg-slate-800" />
 
@@ -2328,90 +2330,92 @@ const EditorToolbar = memo(function EditorToolbar({
       >
         <Code2 className="h-3.5 w-3.5" />
       </ToolbarBtn>
-      <ToolbarBtn
-        active={false}
-        onClick={() =>
-          editor
-            .chain()
-            .focus()
-            .insertContent({
-              type: "mathBlock",
-              attrs: { latex: "E = mc^2" },
-            })
-            .run()
-        }
-        title="插入 KaTeX 数学公式"
-      >
-        <Sigma className="h-3.5 w-3.5" />
-      </ToolbarBtn>
-      <ToolbarBtn
-        active={false}
-        onClick={() =>
-          editor
-            .chain()
-            .focus()
-            .insertContent({
-              type: "codeBlock",
-              attrs: { language: "mermaid" },
-              content: [
-                {
-                  type: "text",
-                  text: "flowchart LR\n  A[开始] --> B[完成]",
-                },
-              ],
-            })
-            .run()
-        }
-        title="插入 Mermaid 流程图"
-      >
-        <Workflow className="h-3.5 w-3.5" />
-      </ToolbarBtn>
-      <ToolbarBtn
-        active={editor.isActive("table")}
-        onClick={() =>
-          editor
-            .chain()
-            .focus()
-            .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-            .run()
-        }
-        title="插入表格"
-      >
-        <TableIcon className="h-3.5 w-3.5" />
-      </ToolbarBtn>
-      <ToolbarBtn
-        active={false}
-        onClick={() => editor.chain().focus().setHorizontalRule().run()}
-        title="分割线"
-      >
-        <Minus className="h-3.5 w-3.5" />
-      </ToolbarBtn>
+      <span className="hidden items-center gap-0.5 lg:inline-flex">
+        <ToolbarBtn
+          active={false}
+          onClick={() =>
+            editor
+              .chain()
+              .focus()
+              .insertContent({
+                type: "mathBlock",
+                attrs: { latex: "E = mc^2" },
+              })
+              .run()
+          }
+          title="插入 KaTeX 数学公式"
+        >
+          <Sigma className="h-3.5 w-3.5" />
+        </ToolbarBtn>
+        <ToolbarBtn
+          active={false}
+          onClick={() =>
+            editor
+              .chain()
+              .focus()
+              .insertContent({
+                type: "codeBlock",
+                attrs: { language: "mermaid" },
+                content: [
+                  {
+                    type: "text",
+                    text: "flowchart LR\n  A[开始] --> B[完成]",
+                  },
+                ],
+              })
+              .run()
+          }
+          title="插入 Mermaid 流程图"
+        >
+          <Workflow className="h-3.5 w-3.5" />
+        </ToolbarBtn>
+        <ToolbarBtn
+          active={editor.isActive("table")}
+          onClick={() =>
+            editor
+              .chain()
+              .focus()
+              .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+              .run()
+          }
+          title="插入表格"
+        >
+          <TableIcon className="h-3.5 w-3.5" />
+        </ToolbarBtn>
+        <ToolbarBtn
+          active={false}
+          onClick={() => editor.chain().focus().setHorizontalRule().run()}
+          title="分割线"
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </ToolbarBtn>
 
-      <span className="mx-1 h-4 w-px bg-slate-800" />
+        <span className="mx-1 h-4 w-px bg-slate-800" />
 
-      <button
-        type="button"
-        onClick={() => setNotebookContextMode(!notebookContextMode)}
-        className={`flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
-          notebookContextMode
-            ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-            : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
-        }`}
-        title="开启后，Python/JS/SQL/Bash 代码块自动继承前面同语言代码块的变量与建表定义"
-      >
-        <Layers className="h-3 w-3" />
-        <span className="hidden sm:inline">串联上下文</span>
-      </button>
+        <button
+          type="button"
+          onClick={() => setNotebookContextMode(!notebookContextMode)}
+          className={`flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
+            notebookContextMode
+              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+              : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
+          }`}
+          title="开启后，Python/JS/SQL/Bash 代码块自动继承前面同语言代码块的变量与建表定义"
+        >
+          <Layers className="h-3 w-3" />
+          <span className="hidden sm:inline">串联上下文</span>
+        </button>
 
-      <button
-        type="button"
-        onClick={() => triggerRunAll()}
-        className="flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 transition hover:bg-emerald-500/20"
-        title="一键运行本文全部可执行代码块"
-      >
-        <PlayCircle className="h-3 w-3" />
-        <span className="hidden sm:inline">运行全部</span>
-      </button>
+        <button
+          type="button"
+          onClick={() => triggerRunAll()}
+          className="flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 transition hover:bg-emerald-500/20"
+          title="一键运行本文全部可执行代码块"
+        >
+          <PlayCircle className="h-3 w-3" />
+          <span className="hidden sm:inline">运行全部</span>
+        </button>
+      </span>
 
       <ToolbarBtn
         active={findOpen}

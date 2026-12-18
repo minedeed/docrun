@@ -55,6 +55,7 @@ interface EbookReaderViewProps {
   lineHeight: number;
   loading?: boolean;
   onSelectBook: (book: EbookBookMeta | null) => void;
+  onFontSizeChange?: (nextSize: number) => void;
   onBookProgressUpdated: (progress: EbookProgressState) => void;
   onRefreshBooks: () => Promise<void>;
   onImportBook: () => Promise<void>;
@@ -522,6 +523,7 @@ export default function EbookReaderView({
   lineHeight,
   loading = false,
   onSelectBook,
+  onFontSizeChange,
   onBookProgressUpdated,
   onRefreshBooks,
   onImportBook,
@@ -537,6 +539,7 @@ export default function EbookReaderView({
   const [loadingMorePrev, setLoadingMorePrev] = useState(false);
   const [chapterError, setChapterError] = useState<string | null>(null);
   const [tocOpen, setTocOpen] = useState(false);
+  const [chromeHidden, setChromeHidden] = useState(false);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
     if (typeof localStorage === "undefined") {
       return isEinkEdition() ? "paginated" : "scroll";
@@ -1016,6 +1019,7 @@ export default function EbookReaderView({
   // Load saved chapter whenever activeBook changes
   useEffect(() => {
     const book = activeBookRef.current;
+    setChromeHidden(false);
     if (!activeBookId || !book) {
       setLoadedChapters([]);
       setTocOpen(false);
@@ -1689,8 +1693,12 @@ export default function EbookReaderView({
 
   return (
     <div className="docrun-view-enter relative flex min-h-0 flex-1 flex-col bg-slate-950">
-      {/* Top Book Control Bar */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px]">
+      {/* Top Book Control Bar (Tap center on mobile/E-Ink to toggle 100% fullscreen immersive reading) */}
+      <div
+        className={`${
+          chromeHidden ? "hidden lg:flex" : "flex"
+        } items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px]`}
+      >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
@@ -1778,6 +1786,26 @@ export default function EbookReaderView({
                           : "3x"}
                 </button>
               )}
+            </div>
+          )}
+          {onFontSizeChange && (
+            <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 lg:hidden">
+              <button
+                type="button"
+                onClick={() => onFontSizeChange(Math.max(12, fontSize - 1))}
+                className="rounded px-1.5 py-0.5 text-slate-300"
+                title="减小字号"
+              >
+                A-
+              </button>
+              <button
+                type="button"
+                onClick={() => onFontSizeChange(Math.min(26, fontSize + 1))}
+                className="rounded px-1.5 py-0.5 text-slate-300"
+                title="增大字号"
+              >
+                A+
+              </button>
             </div>
           )}
           <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
@@ -1868,13 +1896,21 @@ export default function EbookReaderView({
             }
           }}
           onClick={(e) => {
-            if (readMode !== "paginated") return;
             if ((e.target as HTMLElement)?.closest?.("button, a")) return;
             if (selectedQuote) return;
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-            if (relX < 0.25) handleTurnPage(-1);
-            else if (relX > 0.75) handleTurnPage(1);
+            if (readMode === "paginated") {
+              if (relX < 0.28) {
+                handleTurnPage(-1);
+              } else if (relX > 0.72) {
+                handleTurnPage(1);
+              } else if (window.innerWidth < 1024) {
+                setChromeHidden((v) => !v);
+              }
+            } else if (window.innerWidth < 1024) {
+              setChromeHidden((v) => !v);
+            }
           }}
           style={{
             backgroundColor: pal.bg,
@@ -2038,7 +2074,11 @@ export default function EbookReaderView({
       </div>
 
       {/* Bottom Chapter & Page Navigation Footer */}
-      <div className="flex items-center justify-between border-t border-slate-800/80 bg-slate-900/85 px-3 py-1.5 text-[11px] text-slate-400">
+      <div
+        className={`${
+          chromeHidden ? "hidden lg:flex" : "flex"
+        } items-center justify-between border-t border-slate-800/80 bg-slate-900/85 px-3 py-1.5 text-[11px] text-slate-400`}
+      >
         <button
           type="button"
           disabled={chapterLoading || (readMode === "scroll" && curIdx <= 0)}

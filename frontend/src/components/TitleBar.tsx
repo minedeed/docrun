@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Binary,
   BookPlus,
   Calendar,
   Check,
@@ -10,20 +9,14 @@ import {
   Columns2,
   Copy,
   Download,
-  FileCode2,
   FilePlus2,
-  GitCompare,
-  HardDrive,
-  History,
   Info,
-  LayoutTemplate,
   Menu,
   Minus,
   Moon,
   Network,
   Palette,
   PanelLeft,
-  Replace,
   Save,
   Search,
   Settings,
@@ -31,8 +24,6 @@ import {
   Sparkles,
   Square,
   Sun,
-  Table2,
-  Wand2,
   Wifi,
   X,
 } from "lucide-react";
@@ -79,6 +70,7 @@ interface TitleBarProps {
   splitMode: boolean;
   focusMode: boolean;
   appTheme: AppTheme;
+  mobileHidden?: boolean;
   onNewNote: () => void;
   onOpenDailyNote: () => void;
   onOpenTemplates: () => void;
@@ -123,6 +115,7 @@ export default function TitleBar({
   splitMode,
   focusMode,
   appTheme,
+  mobileHidden = false,
   onNewNote,
   onOpenDailyNote,
   onOpenTemplates,
@@ -518,7 +511,9 @@ export default function TitleBar({
     <header
       data-tauri-drag-region
       onMouseDown={handleDragMouseDown}
-      className="docrun-no-print relative z-40 flex h-10 shrink-0 select-none items-center justify-between border-b border-slate-800/80 bg-slate-900 pl-2 pr-1"
+      className={`docrun-no-print relative z-40 h-10 shrink-0 select-none items-center justify-between border-b border-slate-800/80 bg-slate-900 pl-2 pr-1 ${
+        mobileHidden ? "hidden lg:flex" : "flex"
+      }`}
     >
       {/* Left: App Icon + Top-Left Menu Bar + Active File */}
       <div
@@ -811,20 +806,20 @@ export default function TitleBar({
                     </div>
                   </div>
 
-                  {/* Section 1: Common */}
+                  {/* Section 1: Core Mobile Actions (Clean — hides EmEditor/Sandbox/Graph desktop tools) */}
                   <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
-                    常用功能
+                    常用操作
                   </div>
                   {[
                     {
-                      label: t("menu.settings"),
-                      icon: <Settings className="h-4 w-4 text-sky-400" />,
-                      action: onOpenSettings,
+                      label: t("menu.newNote"),
+                      icon: <FilePlus2 className="h-4 w-4 text-sky-400" />,
+                      action: onNewNote,
                     },
                     {
-                      label: t("menu.companion"),
-                      icon: <Wifi className="h-4 w-4 text-emerald-400" />,
-                      action: onOpenCompanion,
+                      label: t("menu.dailyNote"),
+                      icon: <Calendar className="h-4 w-4 text-amber-400" />,
+                      action: onOpenDailyNote,
                     },
                     {
                       label: "导入电子书（EPUB / AZW3）",
@@ -837,34 +832,9 @@ export default function TitleBar({
                       action: onOpenCommandPalette,
                     },
                     {
-                      label: t("menu.newNote"),
-                      icon: <FilePlus2 className="h-4 w-4 text-slate-400" />,
-                      action: onNewNote,
-                    },
-                    {
-                      label: t("menu.dailyNote"),
-                      icon: <Calendar className="h-4 w-4 text-slate-400" />,
-                      action: onOpenDailyNote,
-                    },
-                    {
-                      label: t("menu.templates"),
-                      icon: <LayoutTemplate className="h-4 w-4 text-slate-400" />,
-                      action: onOpenTemplates,
-                    },
-                    {
-                      label: t("menu.graph"),
-                      icon: <Network className="h-4 w-4 text-slate-400" />,
-                      action: onOpenGraph,
-                    },
-                    {
-                      label: t("menu.historyTrash"),
-                      icon: <History className="h-4 w-4 text-slate-400" />,
-                      action: () => onOpenHistoryTrash("history"),
-                    },
-                    {
-                      label: t("menu.globalReplace"),
-                      icon: <Replace className="h-4 w-4 text-slate-400" />,
-                      action: onOpenGlobalReplace,
+                      label: t("menu.settings"),
+                      icon: <Settings className="h-4 w-4 text-sky-400" />,
+                      action: onOpenSettings,
                     },
                   ].map((entry) => (
                     <button
@@ -874,7 +844,7 @@ export default function TitleBar({
                         setMobileMenuOpen(false);
                         entry.action();
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left text-xs text-slate-200 transition active:bg-sky-500/20"
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left text-xs text-slate-200 active:bg-sky-500/20"
                     >
                       {entry.icon}
                       <span>{entry.label}</span>
@@ -883,75 +853,23 @@ export default function TitleBar({
 
                   <div className="my-2 border-t border-slate-800" />
 
-                  {/* Section 2: Power Tools */}
+                  {/* Section 2: Sync, Export & Updates */}
                   <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
-                    高效工具
+                    同步与关于
                   </div>
                   {[
                     {
-                      label: t("menu.textWorkbench"),
-                      icon: <Wand2 className="h-4 w-4 text-slate-400" />,
-                      action: onOpenTextWorkbench,
+                      label: t("menu.companion"),
+                      icon: <Wifi className="h-4 w-4 text-emerald-400" />,
+                      action: onOpenCompanion,
                     },
-                    {
-                      label: t("menu.encodeDecode"),
-                      icon: <Binary className="h-4 w-4 text-slate-400" />,
-                      action: onOpenEncodeDecode,
-                    },
-                    {
-                      label: t("menu.csvEditor"),
-                      icon: <Table2 className="h-4 w-4 text-slate-400" />,
-                      action: onOpenCsvEditor,
-                    },
-                    {
-                      label: t("menu.largeFile"),
-                      icon: <HardDrive className="h-4 w-4 text-slate-400" />,
-                      action: onOpenLargeFile,
-                    },
-                    {
-                      label: t("menu.diffCompare"),
-                      icon: <GitCompare className="h-4 w-4 text-slate-400" />,
-                      action: onOpenDiffCompare,
-                    },
-                    {
-                      label: t("menu.macros"),
-                      icon: <FileCode2 className="h-4 w-4 text-slate-400" />,
-                      action: onOpenMacros,
-                    },
-                  ].map((entry) => (
-                    <button
-                      key={entry.label}
-                      type="button"
-                      onClick={() => {
-                        setMobileMenuOpen(false);
-                        entry.action();
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left text-xs text-slate-200 transition active:bg-sky-500/20"
-                    >
-                      {entry.icon}
-                      <span>{entry.label}</span>
-                    </button>
-                  ))}
-
-                  <div className="my-2 border-t border-slate-800" />
-
-                  {/* Section 3: Export & About */}
-                  <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
-                    导出与关于
-                  </div>
-                  {[
                     {
                       label: t("menu.exportMd"),
                       icon: <Download className="h-4 w-4 text-slate-400" />,
                       action: onExportMarkdown,
                     },
                     {
-                      label: t("menu.exportHtml"),
-                      icon: <Download className="h-4 w-4 text-slate-400" />,
-                      action: onExportHtml,
-                    },
-                    {
-                      label: t("menu.about"),
+                      label: "关于与检查更新",
                       icon: <Info className="h-4 w-4 text-slate-400" />,
                       action: onOpenAbout,
                     },
