@@ -7,6 +7,7 @@ import {
   BookPlus,
   Calendar,
   Check,
+  CheckCheck,
   ChevronRight,
   Code2,
   Columns2,
@@ -27,8 +28,10 @@ import {
   ListTree,
   Network,
   Pencil,
+  Plus,
   RefreshCw,
   Rss,
+  Sparkles,
   Trash2,
   Wrench,
   X,
@@ -117,6 +120,12 @@ import {
   readVaultNote,
   refreshVault,
   renameVaultNote,
+  rssListState,
+  rssMarkRead,
+  rssRefreshAll,
+  rssRefreshFeed,
+  rssSubscribe,
+  rssUnsubscribe,
   vaultCreateBackup,
   vaultCreateFolder,
   vaultGetBacklinks,
@@ -129,6 +138,8 @@ import {
   type BacklinkItem,
   type EbookBookMeta,
   type NoteEntry,
+  type RssItem,
+  type RssState,
   type TagSummary,
 } from "./lib/ipc";
 import { extractOutline } from "./lib/markdown";
@@ -137,6 +148,21 @@ import { useDocRunStore } from "./store/docrunStore";
 type MobileTab = "files" | "editor" | "books" | "rss";
 
 const EXTERNAL_NOTE_PREFIX = "external:";
+
+function formatRssRelativeTime(unixSec: number): string {
+  if (!unixSec) return "";
+  const diff = Math.floor(Date.now() / 1000) - unixSec;
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
+  try {
+    const d = new Date(unixSec * 1000);
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  } catch {
+    return "";
+  }
+}
 
 function isExternalNotePath(path: string | null | undefined): boolean {
   return Boolean(path && path.startsWith(EXTERNAL_NOTE_PREFIX));
@@ -341,12 +367,127 @@ export default function App() {
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
 
-  // Left sidebar view switcher ("files" | "books") & synced native bookshelf
-  const [sidebarTab, setSidebarTab] = useState<"files" | "books">("files");
+  // Left sidebar view switcher ("files" | "books" | "rss") & synced bookshelf / RSS
+  const [sidebarTab, setSidebarTab] = useState<"files" | "books" | "rss">("files");
   const [sidebarBooks, setSidebarBooks] = useState<EbookBookMeta[]>([]);
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
   const [sidebarBooksBusy, setSidebarBooksBusy] = useState(false);
   const [booksRefreshNonce, setBooksRefreshNonce] = useState(0);
+
+  // Synced Left Sidebar RSS state
+  const [sidebarRss, setSidebarRss] = useState<RssState>({ feeds: [], items: [] });
+  const [sidebarRssBusy, setSidebarRssBusy] = useState(false);
+  const [sidebarRssUrl, setSidebarRssUrl] = useState("");
+  const [sidebarRssFeedId, setSidebarRssFeedId] = useState<string>("all");
+  const [sidebarRssUnreadOnly, setSidebarRssUnreadOnly] = useState(false);
+  const [activeRssItemId, setActiveRssItemId] = useState<string | null>(null);
+  const [rssRefreshNonce, setRssRefreshNonce] = useState(0);
+
+  const refreshSidebarRss = useCallback(async () => {
+    try {
+      const st = await rssListState();
+      setSidebarRss(st);
+    } catch {
+      // ignore before vault opens
+    }
+  }, []);
+
+  const handleSidebarRssSubscribe = useCallback(async () => {
+    const raw = sidebarRssUrl.trim();
+    if (!raw) return;
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    setSidebarRssBusy(true);
+    try {
+      const next = await rssSubscribe(normalized);
+      setSidebarRss(next);
+      setSidebarRssUrl("");
+      setRssRefreshNonce((n) => n + 1);
+      showToast("已成功添加 RSS 订阅源");
+    } catch (err) {
+      showToast(`订阅失败：${String(err)}`);
+    } finally {
+      setSidebarRssBusy(false);
+    }
+  }, [sidebarRssUrl]);
+
+  const handleSidebarRssRefresh = useCallback(async () => {
+    setSidebarRssBusy(true);
+    try {
+      const next =
+        sidebarRssFeedId !== "all"
+          ? await rssRefreshFeed(sidebarRssFeedId)
+          : await rssRefreshAll();
+      setSidebarRss(next);
+      setRssRefreshNonce((n) => n + 1);
+      showToast("RSS 订阅已更新");
+    } catch (err) {
+      showToast(`刷新订阅失败：${String(err)}`);
+    } finally {
+      setSidebarRssBusy(false);
+    }
+  }, [sidebarRssFeedId]);
+
+  const handleSidebarRssUnsubscribe = useCallback(
+    async (feedId: string, feedTitle: string) => {
+      try {
+        const next = await rssUnsubscribe(feedId);
+        setSidebarRss(next);
+        if (sidebarRssFeedId === feedId) {
+          setSidebarRssFeedId("all");
+        }
+        setRssRefreshNonce((n) => n + 1);
+        showToast(`已取消订阅：${feedTitle}`);
+      } catch (err) {
+        showToast(`取消订阅失败：${String(err)}`);
+      }
+    },
+    [sidebarRssFeedId]
+  );
+
+  const handleSidebarRssMarkAllRead = useCallback(async () => {
+    try {
+      const next = await rssMarkRead(
+        sidebarRssFeedId !== "all"
+          ? { feedId: sidebarRssFeedId, read: true }
+          : { read: true }
+      );
+      setSidebarRss(next);
+      setRssRefreshNonce((n) => n + 1);
+      showToast("已全部标记为已读");
+    } catch (err) {
+      showToast(`标记已读失败：${String(err)}`);
+    }
+  }, [sidebarRssFeedId]);
+
+  const handleOpenRssItemFromSidebar = useCallback((item: RssItem) => {
+    setActiveRssItemId(item.id);
+    setReaderJumpTarget({ rssItem: item, nonce: Date.now() });
+    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setMobileTab("rss");
+  }, []);
+
+  const handleOpenRssPresetsFromSidebar = useCallback(() => {
+    setReaderJumpTarget({ openRssPanel: { showPresets: true }, nonce: Date.now() });
+    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setMobileTab("rss");
+  }, []);
+
+  const sidebarRssUnreadCount = useMemo(
+    () => sidebarRss.items.filter((i) => !i.is_read).length,
+    [sidebarRss.items]
+  );
+
+  const visibleSidebarRssItems = useMemo(() => {
+    return sidebarRss.items.filter((item) => {
+      if (sidebarRssFeedId !== "all" && item.feed_id !== sidebarRssFeedId) {
+        return false;
+      }
+      if (sidebarRssUnreadOnly && item.is_read) {
+        return false;
+      }
+      return true;
+    });
+  }, [sidebarRss.items, sidebarRssFeedId, sidebarRssUnreadOnly]);
 
   const refreshSidebarBooks = useCallback(async () => {
     try {
@@ -400,7 +541,8 @@ export default function App() {
   useEffect(() => {
     if (!vault?.root) return;
     void refreshSidebarBooks();
-  }, [vault?.root, refreshSidebarBooks]);
+    void refreshSidebarRss();
+  }, [vault?.root, refreshSidebarBooks, refreshSidebarRss]);
 
   const [markdown, setMarkdown] = useState("");
   // Frozen seed passed to WYSIWYG mode so WYSIWYG's own auto-saves NEVER trigger
@@ -2707,18 +2849,18 @@ export default function App() {
             </div>
           </div>
 
-          {/* Sidebar Mode Switcher: Desktop only (mobile has dedicated 书架 tab on bottom bar) */}
-          <div className="hidden items-center gap-1 border-b border-slate-800/80 px-2.5 py-1.5 lg:flex">
+          {/* Sidebar Mode Switcher: Desktop only (mobile has dedicated 书架 / RSS tabs on bottom bar) */}
+          <div className="hidden items-center gap-1 border-b border-slate-800/80 px-2 py-1.5 lg:flex">
             <button
               type="button"
               onClick={() => setSidebarTab("files")}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition ${
+              className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
                 sidebarTab === "files"
                   ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30"
                   : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
               }`}
             >
-              <FolderTree className="h-3.5 w-3.5" />
+              <FolderTree className="h-3.5 w-3.5 shrink-0" />
               <span>笔记</span>
             </button>
             <button
@@ -2727,23 +2869,244 @@ export default function App() {
                 setSidebarTab("books");
                 void refreshSidebarBooks();
               }}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition ${
+              className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
                 sidebarTab === "books"
                   ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/30"
                   : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
               }`}
             >
-              <BookOpen className="h-3.5 w-3.5" />
+              <BookOpen className="h-3.5 w-3.5 shrink-0" />
               <span>书架</span>
               {sidebarBooks.length > 0 && (
-                <span className="rounded-full bg-slate-800/90 px-1.5 py-0.2 text-[10px] leading-tight text-slate-300">
+                <span className="rounded-full bg-slate-800/90 px-1 py-0.2 text-[10px] leading-tight text-slate-300">
                   {sidebarBooks.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarTab("rss");
+                void refreshSidebarRss();
+              }}
+              className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
+                sidebarTab === "rss"
+                  ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/30"
+                  : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+              }`}
+            >
+              <Rss className="h-3.5 w-3.5 shrink-0" />
+              <span>RSS</span>
+              {sidebarRssUnreadCount > 0 && (
+                <span className="rounded-full bg-amber-500/25 px-1 py-0.2 text-[10px] leading-tight text-amber-200">
+                  {sidebarRssUnreadCount > 99 ? "99+" : sidebarRssUnreadCount}
                 </span>
               )}
             </button>
           </div>
 
-          {sidebarTab === "books" ? (
+          {sidebarTab === "rss" ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              {/* Quick Subscribe + Actions */}
+              <div className="space-y-1.5 border-b border-slate-800/70 px-2.5 py-2">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSidebarRssSubscribe();
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    value={sidebarRssUrl}
+                    onChange={(e) => setSidebarRssUrl(e.target.value)}
+                    placeholder="输入 RSS 或网站地址..."
+                    className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sidebarRssBusy || !sidebarRssUrl.trim()}
+                    className="inline-flex shrink-0 items-center justify-center rounded-md bg-amber-500/20 p-1.5 text-amber-300 ring-1 ring-amber-500/30 transition hover:bg-amber-500/30 disabled:opacity-40"
+                    title="添加订阅"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={sidebarRssBusy}
+                      onClick={() => void handleSidebarRssRefresh()}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                      title="刷新订阅"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${sidebarRssBusy ? "animate-spin" : ""}`}
+                      />
+                      <span>刷新</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarRssUnreadOnly((v) => !v)}
+                      className={`rounded-md px-1.5 py-1 text-[11px] transition ${
+                        sidebarRssUnreadOnly
+                          ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/30"
+                          : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                      }`}
+                    >
+                      未读
+                    </button>
+                    {sidebarRssUnreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSidebarRssMarkAllRead()}
+                        className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                        title="全部标记已读"
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleOpenRssPresetsFromSidebar}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-1 text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/25 transition hover:bg-amber-500/25"
+                    title="在右侧打开精选订阅源与 OPML 导入"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>精选源</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Subscribed Feed Filter Chips */}
+              {sidebarRss.feeds.length > 0 && (
+                <div className="flex flex-wrap gap-1 border-b border-slate-800/60 px-2.5 py-1.5 max-h-24 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarRssFeedId("all")}
+                    className={`rounded-full px-2 py-0.5 text-[11px] transition ${
+                      sidebarRssFeedId === "all"
+                        ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-500/40"
+                        : "bg-slate-800/70 text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    全部 ({sidebarRss.items.length})
+                  </button>
+                  {sidebarRss.feeds.map((feed) => {
+                    const unread = sidebarRss.items.filter(
+                      (i) => i.feed_id === feed.id && !i.is_read
+                    ).length;
+                    const selected = sidebarRssFeedId === feed.id;
+                    return (
+                      <div
+                        key={feed.id}
+                        className={`group inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition ${
+                          selected
+                            ? "bg-amber-500/25 text-amber-200 ring-1 ring-amber-500/40"
+                            : "bg-slate-800/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSidebarRssFeedId(feed.id)}
+                          className="max-w-[130px] truncate text-left"
+                          title={feed.title}
+                        >
+                          {feed.title}
+                          {unread > 0 ? ` (${unread})` : ""}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleSidebarRssUnsubscribe(feed.id, feed.title);
+                          }}
+                          className="hidden rounded-full p-0.5 text-slate-400 hover:text-rose-300 group-hover:inline-flex"
+                          title="取消订阅"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* RSS Articles List */}
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+                {sidebarRss.feeds.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
+                    <Rss className="mb-2 h-7 w-7 text-amber-400/50" />
+                    <p className="text-xs font-medium text-slate-300">暂无 RSS 订阅</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                      在上方输入订阅地址，或一键挑选 339+ 中文精选 RSS 源。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleOpenRssPresetsFromSidebar}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30 transition hover:bg-amber-500/25"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>浏览精选订阅源</span>
+                    </button>
+                  </div>
+                ) : visibleSidebarRssItems.length === 0 ? (
+                  <div className="px-3 py-8 text-center text-xs text-slate-500">
+                    {sidebarRssUnreadOnly
+                      ? "当前没有未读文章"
+                      : "暂无文章，点击上方「刷新」拉取最新内容"}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {visibleSidebarRssItems.slice(0, 150).map((item) => {
+                      const isActive = item.id === activeRssItemId && showReader;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleOpenRssItemFromSidebar(item)}
+                          className={`block w-full rounded-lg border px-2.5 py-2 text-left transition ${
+                            isActive
+                              ? "border-amber-500/45 bg-amber-500/15"
+                              : "border-slate-800/80 bg-slate-900/45 hover:border-slate-700 hover:bg-slate-800/50"
+                          }`}
+                        >
+                          <div className="flex items-start gap-1.5">
+                            {!item.is_read && (
+                              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                            )}
+                            <div
+                              className={`line-clamp-2 text-xs leading-snug ${
+                                item.is_read
+                                  ? "font-normal text-slate-400"
+                                  : "font-medium text-slate-100"
+                              }`}
+                            >
+                              {item.title}
+                            </div>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                            <span className="truncate">{item.feed_title}</span>
+                            <span className="shrink-0">
+                              {formatRssRelativeTime(item.published_unix)}
+                            </span>
+                          </div>
+                          {item.summary && (
+                            <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                              {item.summary}
+                            </p>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : sidebarTab === "books" ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex items-center justify-between border-b border-slate-800/70 px-2.5 py-2">
                 <button
@@ -3341,6 +3704,8 @@ export default function App() {
               setSidebarBooks(list);
               setActiveBookId(curId);
             }}
+            rssRefreshNonce={rssRefreshNonce}
+            onRssChange={setSidebarRss}
           />
         </aside>
         </div>

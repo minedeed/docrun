@@ -107,6 +107,8 @@ export interface ReaderJumpTarget {
   url?: string;
   importedArticle?: LoadedArticle;
   importedBook?: EbookBookMeta;
+  rssItem?: RssItem;
+  openRssPanel?: { showPresets?: boolean };
   nonce: number;
 }
 
@@ -125,6 +127,8 @@ interface ReaderPaneProps {
   onMobileImmersiveChange?: (immersive: boolean) => void;
   booksRefreshNonce?: number;
   onBooksChange?: (books: EbookBookMeta[], activeBookId: string | null) => void;
+  rssRefreshNonce?: number;
+  onRssChange?: (state: RssState) => void;
 }
 
 const PROGRESS_STORAGE_PREFIX = "docrun_reader_progress_v1:";
@@ -164,6 +168,8 @@ const ReaderPane = memo(function ReaderPane({
   onMobileImmersiveChange,
   booksRefreshNonce = 0,
   onBooksChange,
+  rssRefreshNonce = 0,
+  onRssChange,
 }: ReaderPaneProps) {
   const [urlInput, setUrlInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -295,11 +301,22 @@ const ReaderPane = memo(function ReaderPane({
     void refreshBooksList();
   }, [vaultRoot, booksRefreshNonce, refreshBooksList]);
 
+  useEffect(() => {
+    if (!vaultRoot || rssRefreshNonce <= 0) return;
+    void refreshRssList();
+  }, [vaultRoot, rssRefreshNonce, refreshRssList]);
+
   const onBooksChangeRef = useRef(onBooksChange);
   onBooksChangeRef.current = onBooksChange;
   useEffect(() => {
     onBooksChangeRef.current?.(books, activeBook?.id ?? null);
   }, [books, activeBook?.id]);
+
+  const onRssChangeRef = useRef(onRssChange);
+  onRssChangeRef.current = onRssChange;
+  useEffect(() => {
+    onRssChangeRef.current?.(rssState);
+  }, [rssState]);
 
   // Sync ReaderPane view cleanly with Mobile 3-tab shell ("books" vs "rss")
   useEffect(() => {
@@ -428,6 +445,18 @@ const ReaderPane = memo(function ReaderPane({
           setActiveBook(jumpTarget.importedBook);
           setPanelView("books");
           void refreshBooksList();
+          return;
+        }
+        if (jumpTarget.rssItem) {
+          await handleRssOpenItem(jumpTarget.rssItem);
+          return;
+        }
+        if (jumpTarget.openRssPanel) {
+          setPanelView("rss");
+          if (jumpTarget.openRssPanel.showPresets) {
+            setRssShowPresets(true);
+          }
+          void refreshRssList();
           return;
         }
         if (jumpTarget.importedArticle) {
