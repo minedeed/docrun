@@ -275,6 +275,10 @@ const ReaderPane = memo(function ReaderPane({
     try {
       const list = await ebookListBooks();
       setBooks(list);
+      setActiveBook((prev) => {
+        if (!prev) return null;
+        return list.find((b) => b.id === prev.id) ?? null;
+      });
     } catch {
       // ignore before vault opens
     }
@@ -291,6 +295,7 @@ const ReaderPane = memo(function ReaderPane({
 
   useEffect(() => {
     if (!vaultRoot) return;
+    setActiveBook(null);
     void refreshSavedList();
     void refreshBooksList();
     void refreshRssList();

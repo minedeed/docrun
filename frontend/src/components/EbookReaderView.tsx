@@ -1016,11 +1016,26 @@ export default function EbookReaderView({
     [loadChapter]
   );
 
+  // Evict cached chapters for books removed from the shelf
+  useEffect(() => {
+    const validIds = new Set(books.map((b) => b.id));
+    for (const key of Array.from(chapterCacheRef.current.keys())) {
+      const bookId = key.split(":")[0];
+      if (!validIds.has(bookId)) {
+        chapterCacheRef.current.delete(key);
+      }
+    }
+  }, [books]);
+
   // Load saved chapter whenever activeBook changes
   useEffect(() => {
     const book = activeBookRef.current;
     setChromeHidden(false);
     if (!activeBookId || !book) {
+      if (progressTimerRef.current) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
       setLoadedChapters([]);
       setTocOpen(false);
       setSelectedQuote("");
@@ -1665,6 +1680,11 @@ export default function EbookReaderView({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        for (const key of Array.from(chapterCacheRef.current.keys())) {
+                          if (key.startsWith(`${book.id}:`)) {
+                            chapterCacheRef.current.delete(key);
+                          }
+                        }
                         void ebookDeleteBook(book.id)
                           .then(() => onRefreshBooks())
                           .catch(() => {});
