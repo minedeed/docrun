@@ -44,6 +44,7 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
+import EinkSidePageButtons from "./EinkSidePageButtons";
 
 type EbookReadMode = "scroll" | "paginated";
 
@@ -174,7 +175,13 @@ function buildShadowBookStyles(params: {
   const noMotion = theme === "eink" || isEinkEdition();
   const origCss = chapter.styles.map(scopeBookCssForShadow).join("\n");
 
-  const padX = viewportWidth < 480 ? 20 : 32;
+  const padX = noMotion
+    ? viewportWidth < 480
+      ? 38
+      : 48
+    : viewportWidth < 480
+      ? 20
+      : 32;
   const colW = Math.max(240, viewportWidth - padX * 2);
   const colH = Math.max(240, viewportHeight - 40);
 
@@ -1607,6 +1614,7 @@ export default function EbookReaderView({
           </button>
         </div>
 
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           onWheel={(e) => {
             if (!isEink || shelfTotalPages <= 1) return;
@@ -1618,8 +1626,10 @@ export default function EbookReaderView({
               Math.max(0, Math.min(shelfTotalPages - 1, p + (e.deltaY > 0 ? 1 : -1)))
             );
           }}
-          className={`flex-1 p-3.5 ${
-            isEink ? "overflow-hidden" : "overflow-y-auto"
+          className={`flex-1 ${
+            isEink
+              ? `overflow-hidden py-3.5 ${shelfTotalPages > 1 ? "px-10" : "px-3.5"}`
+              : "overflow-y-auto p-3.5"
           }`}
         >
           {books.length === 0 ? (
@@ -1743,6 +1753,17 @@ export default function EbookReaderView({
               })}
             </div>
           )}
+        </div>
+        {isEink && shelfTotalPages > 1 && (
+          <EinkSidePageButtons
+            canPrev={shelfPage > 0}
+            canNext={shelfPage < shelfTotalPages - 1}
+            onPrev={() => setShelfPage((p) => Math.max(0, p - 1))}
+            onNext={() =>
+              setShelfPage((p) => Math.min(shelfTotalPages - 1, p + 1))
+            }
+          />
+        )}
         </div>
         {isEink && books.length > einkShelfPageSize && (
           <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
@@ -2117,6 +2138,19 @@ export default function EbookReaderView({
             <div ref={paginatedHostRef} className="h-full w-full" />
           )}
         </div>
+
+        {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink */}
+        {isEink && (
+          <EinkSidePageButtons
+            canPrev={curIdx > 0 || pageInfo.page > 1}
+            canNext={
+              curIdx < activeBook.chapter_count - 1 ||
+              pageInfo.page < pageInfo.total
+            }
+            onPrev={() => handleTurnPage(-1)}
+            onNext={() => handleTurnPage(1)}
+          />
+        )}
 
         {/* Non-destructive Loading Overlay */}
         {chapterLoading && (

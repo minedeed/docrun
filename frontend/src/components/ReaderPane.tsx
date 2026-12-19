@@ -83,6 +83,7 @@ import ContextMenu, {
   type ContextMenuState,
 } from "./ContextMenu";
 import EbookReaderView from "./EbookReaderView";
+import EinkSidePageButtons from "./EinkSidePageButtons";
 import {
   clipArticleToMarkdown,
   DEMO_TUTORIAL_HTML,
@@ -2111,6 +2112,7 @@ const ReaderPane = memo(function ReaderPane({
           </div>
 
           {/* RSS Items / Curated Top-RSS-List Catalog */}
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
             onWheel={(e) => {
               if (!isEink || Math.abs(e.deltaY) < 12) return;
@@ -2128,8 +2130,16 @@ const ReaderPane = memo(function ReaderPane({
                 );
               }
             }}
-            className={`flex-1 p-3 ${
-              isEink ? "overflow-hidden" : "overflow-y-auto"
+            className={`flex-1 ${
+              isEink
+                ? `overflow-hidden py-3 ${
+                    (rssState.feeds.length === 0 || rssShowPresets
+                      ? einkPresetTotalPages > 1
+                      : einkRssTotalPages > 1)
+                      ? "px-10"
+                      : "px-3"
+                  }`
+                : "overflow-y-auto p-3"
             }`}
           >
             {rssState.feeds.length === 0 || rssShowPresets ? (
@@ -2346,6 +2356,42 @@ const ReaderPane = memo(function ReaderPane({
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+          {isEink &&
+            (rssState.feeds.length === 0 || rssShowPresets
+              ? einkPresetTotalPages > 1
+              : einkRssTotalPages > 1) && (
+              <EinkSidePageButtons
+                canPrev={
+                  rssState.feeds.length === 0 || rssShowPresets
+                    ? einkPresetPage > 0
+                    : einkRssPage > 0
+                }
+                canNext={
+                  rssState.feeds.length === 0 || rssShowPresets
+                    ? einkPresetPage < einkPresetTotalPages - 1
+                    : einkRssPage < einkRssTotalPages - 1
+                }
+                onPrev={() => {
+                  if (rssState.feeds.length === 0 || rssShowPresets) {
+                    setEinkPresetPage((p) => Math.max(0, p - 1));
+                  } else {
+                    setEinkRssPage((p) => Math.max(0, p - 1));
+                  }
+                }}
+                onNext={() => {
+                  if (rssState.feeds.length === 0 || rssShowPresets) {
+                    setEinkPresetPage((p) =>
+                      Math.min(einkPresetTotalPages - 1, p + 1)
+                    );
+                  } else {
+                    setEinkRssPage((p) =>
+                      Math.min(einkRssTotalPages - 1, p + 1)
+                    );
+                  }
+                }}
+              />
             )}
           </div>
           {isEink &&
@@ -2803,6 +2849,7 @@ const ReaderPane = memo(function ReaderPane({
         </div>
       ) : article ? (
         <div className={`flex min-h-0 flex-1 flex-col ${t.bg} ${t.text}`}>
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={scrollContainerRef}
           data-reader-theme={theme}
@@ -3081,7 +3128,7 @@ const ReaderPane = memo(function ReaderPane({
           }}
         >
           {(() => {
-            const padX = einkViewportSize.w < 480 ? 18 : 32;
+            const padX = einkViewportSize.w < 480 ? 38 : 48;
             const padY = 18;
             const colW = Math.max(220, einkViewportSize.w - padX * 2);
             const colH = Math.max(220, einkViewportSize.h - padY * 2);
@@ -3147,6 +3194,15 @@ const ReaderPane = memo(function ReaderPane({
           </article>
             );
           })()}
+        </div>
+        {isEink && (
+          <EinkSidePageButtons
+            canPrev={einkPage > 0}
+            canNext={einkPage < einkTotalPages - 1}
+            onPrev={() => turnEinkArticlePage(-1)}
+            onNext={() => turnEinkArticlePage(1)}
+          />
+        )}
         </div>
         {isEink && (
           <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
