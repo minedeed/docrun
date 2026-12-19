@@ -83,7 +83,7 @@ import ContextMenu, {
   type ContextMenuState,
 } from "./ContextMenu";
 import EbookReaderView from "./EbookReaderView";
-import EinkSidePageButtons from "./EinkSidePageButtons";
+import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 import {
   clipArticleToMarkdown,
   DEMO_TUTORIAL_HTML,
@@ -252,7 +252,9 @@ const ReaderPane = memo(function ReaderPane({
     };
   }, [themeMenuOpen]);
   const [fontSize, setFontSize] = useState(15);
-  const isEink = theme === "eink" || isEinkEdition();
+  const isEinkTheme = theme === "eink" || isEinkEdition();
+  const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
+  const isEink = isEinkTheme && einkNavMode === "paginated";
   const [einkViewportSize, setEinkViewportSize] = useState<{
     w: number;
     h: number;
@@ -1709,6 +1711,7 @@ const ReaderPane = memo(function ReaderPane({
 
         {/* Reading Theme, Progress & Font Size */}
         <div className="flex items-center gap-1">
+          {isEinkTheme && <EinkNavModeToggle compact />}
           {article && panelView === "article" && (
             <span
               ref={progressLabelRef}
@@ -1837,6 +1840,7 @@ const ReaderPane = memo(function ReaderPane({
             <span>返回</span>
           </button>
           <div className="flex items-center gap-1">
+            {isEinkTheme && <EinkNavModeToggle compact />}
             <button
               type="button"
               onClick={() => setFontSize((f) => Math.max(12, f - 1))}
@@ -2037,6 +2041,11 @@ const ReaderPane = memo(function ReaderPane({
                 </button>
               </div>
               <div className="flex items-center gap-1">
+                {isEinkTheme && (
+                  <span className="lg:hidden">
+                    <EinkNavModeToggle compact />
+                  </span>
+                )}
                 <button
                   type="button"
                   disabled={rssBusy}
@@ -3118,7 +3127,7 @@ const ReaderPane = memo(function ReaderPane({
                 } else {
                   scrollContainerRef.current?.scrollTo({
                     top: 0,
-                    behavior: "smooth",
+                    behavior: isEinkTheme ? "auto" : "smooth",
                   });
                 }
               },

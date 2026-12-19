@@ -594,6 +594,42 @@ export default function SettingsModal({
                 </div>
 
                 <SettingRow
+                  title={isEn ? "E-Ink Navigation Mode" : "水墨屏浏览方式"}
+                  desc={
+                    isEn
+                      ? "Choose instant page-turning or minimal-motion scrolling when using the E-Ink theme."
+                      : "在水墨纯黑皮肤或 DocRun Ink 中选择「翻页」（瞬时翻页 + 左右按钮）或「滑动」（普通上下滑动，仍保留无动画/无闪烁优化）。"
+                  }
+                >
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSettings({ einkNavMode: "paginated" })
+                      }
+                      className={`rounded-md px-3 py-1 font-medium ${
+                        settings.einkNavMode === "paginated"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {isEn ? "Page Turn" : "翻页（推荐）"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateSettings({ einkNavMode: "scroll" })}
+                      className={`rounded-md px-3 py-1 font-medium ${
+                        settings.einkNavMode === "scroll"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {isEn ? "Scroll (No Motion)" : "滑动（无动画）"}
+                    </button>
+                  </div>
+                </SettingRow>
+
+                <SettingRow
                   title={
                     isEn
                       ? `Interface Zoom (${settings.uiZoom}%)`

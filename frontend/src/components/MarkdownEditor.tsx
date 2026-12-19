@@ -78,7 +78,7 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
-import EinkSidePageButtons from "./EinkSidePageButtons";
+import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 import {
   createLongPressHandlers,
   type ContextPointEvent,
@@ -869,7 +869,9 @@ const MarkdownEditor = memo(function MarkdownEditor({
   }, [editor, markdown, mode, noteKey]);
 
   const appTheme = useDocRunStore((s) => s.appTheme);
-  const isEink = appTheme === "eink" || isEinkEdition();
+  const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
+  const isEinkTheme = appTheme === "eink" || isEinkEdition();
+  const isEink = isEinkTheme && einkNavMode === "paginated";
   const mdScrollRef = useRef<HTMLDivElement | null>(null);
   const mdWheelCooldownRef = useRef<number>(0);
   const mdTouchRef = useRef<{ x: number; y: number } | null>(null);
@@ -969,14 +971,14 @@ const MarkdownEditor = memo(function MarkdownEditor({
     const target = headings[scrollToHeadingIndex];
     if (target) {
       target.scrollIntoView({
-        behavior: isEink ? "auto" : "smooth",
+        behavior: isEinkTheme ? "auto" : "smooth",
         block: "start",
       });
       if (isEink) {
         window.requestAnimationFrame(syncMdPageInfo);
       }
     }
-  }, [scrollToHeadingIndex, mode, isEink, syncMdPageInfo]);
+  }, [scrollToHeadingIndex, mode, isEink, isEinkTheme, syncMdPageInfo]);
 
   const applySlashItem = (item: SlashCommandItem) => {
     if (!editor || !slash) return;
@@ -2002,7 +2004,10 @@ const MarkdownEditor = memo(function MarkdownEditor({
       >
         <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-4 py-1.5 text-xs text-slate-400">
           <span>纯源码编辑模式</span>
-          <span>{markdown.length} 字符</span>
+          <div className="flex items-center gap-2">
+            {isEinkTheme && <EinkNavModeToggle compact />}
+            <span>{markdown.length} 字符</span>
+          </div>
         </div>
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
@@ -2443,6 +2448,8 @@ const EditorToolbar = memo(function EditorToolbar({
   onToggleFind: () => void;
 }) {
   const [, setTick] = useState(0);
+  const appTheme = useDocRunStore((s) => s.appTheme);
+  const isEinkTheme = appTheme === "eink" || isEinkEdition();
 
   // Update toolbar active indicators lazily (debounced 140ms, never during pointer drag-selection)
   useEffect(() => {
@@ -2677,6 +2684,12 @@ const EditorToolbar = memo(function EditorToolbar({
       >
         <Search className="h-3.5 w-3.5" />
       </ToolbarBtn>
+
+      {isEinkTheme && (
+        <span className="ml-1 inline-flex shrink-0">
+          <EinkNavModeToggle compact />
+        </span>
+      )}
 
       <span className="ml-auto hidden text-[11px] text-slate-500 2xl:inline">
         <kbd className="rounded bg-slate-800 px-1 font-mono">/</kbd> 块菜单 ·{" "}

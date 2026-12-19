@@ -490,7 +490,9 @@ export default function App() {
     });
   }, [sidebarRss.items, sidebarRssFeedId, sidebarRssUnreadOnly]);
 
-  const isEinkUi = appTheme === "eink" || isEinkEdition();
+  const isEinkUi =
+    (appTheme === "eink" || isEinkEdition()) &&
+    settings.einkNavMode === "paginated";
   const [sidebarRssPage, setSidebarRssPage] = useState(0);
   const [sidebarBooksPage, setSidebarBooksPage] = useState(0);
   const sidebarWheelCooldownRef = useRef<number>(0);

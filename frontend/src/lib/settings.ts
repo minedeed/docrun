@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type AppLanguage = "zh-CN" | "en";
+export type EinkNavMode = "paginated" | "scroll";
 export type ContentWidthMode = "narrow" | "standard" | "wide" | "full";
 export type ProseFontFamily = "sans" | "serif" | "mono";
 export type UiFontPreset =
@@ -51,6 +52,7 @@ export const DEFAULT_KEYBINDINGS: Record<ShortcutActionId, string> = {
 
 export interface AppSettings {
   language: AppLanguage;
+  einkNavMode: EinkNavMode;
   defaultEditorMode: "wysiwyg" | "source";
   restoreLastNote: boolean;
   showStatusBar: boolean;
@@ -78,6 +80,7 @@ export interface AppSettings {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   language: "zh-CN",
+  einkNavMode: "paginated",
   defaultEditorMode: "wysiwyg",
   restoreLastNote: true,
   showStatusBar: true,

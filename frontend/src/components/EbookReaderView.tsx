@@ -44,7 +44,8 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
-import EinkSidePageButtons from "./EinkSidePageButtons";
+import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
+import { useDocRunStore } from "../store/docrunStore";
 
 type EbookReadMode = "scroll" | "paginated";
 
@@ -548,10 +549,14 @@ export default function EbookReaderView({
   const [tocOpen, setTocOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
   const isEink = theme === "eink" || isEinkEdition();
+  const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
+  const einkPaginated = isEink && einkNavMode === "paginated";
   const [shelfPage, setShelfPage] = useState(0);
   const wheelCooldownRef = useRef<number>(0);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
-    if (theme === "eink" || isEinkEdition()) return "paginated";
+    if (theme === "eink" || isEinkEdition()) {
+      return useDocRunStore.getState().settings.einkNavMode;
+    }
     if (typeof localStorage === "undefined") return "scroll";
     const saved = localStorage.getItem("docrun_ebook_mode_v1");
     if (saved === "paginated") return "paginated";
@@ -681,13 +686,13 @@ export default function EbookReaderView({
     [putChapterCache]
   );
 
-  // E-Ink skin / DocRun Ink strictly uses instant page-turning (no scrolling or scroll animations)
+  // In E-Ink mode, follow the global [翻页 | 滑动] setting while always disabling auto-scroll animation
   useEffect(() => {
     if (isEink) {
-      setReadMode("paginated");
+      setReadMode(einkNavMode);
       setAutoScrollOn(false);
     }
-  }, [isEink]);
+  }, [isEink, einkNavMode]);
 
   useEffect(() => {
     if (!isEink && typeof localStorage !== "undefined") {
@@ -1584,7 +1589,7 @@ export default function EbookReaderView({
 
   // --- VIEW 1: BOOKSHELF ---
   if (!activeBook) {
-    const displayedBooks = isEink
+    const displayedBooks = einkPaginated
       ? books.slice(
           shelfPage * einkShelfPageSize,
           (shelfPage + 1) * einkShelfPageSize
@@ -1592,32 +1597,35 @@ export default function EbookReaderView({
       : books;
     return (
       <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
-        <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/60 px-3.5 py-2.5">
-          <div className="flex items-center gap-2">
-            <BookOpen className="h-4 w-4 text-emerald-400" />
-            <span className="text-xs font-semibold text-slate-200">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/60 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <BookOpen className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="truncate text-xs font-semibold text-slate-200">
               原生电子书架（{books.length} 本）
             </span>
           </div>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void onImportBook()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/30 disabled:opacity-40"
-          >
-            {loading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <BookPlus className="h-3.5 w-3.5" />
-            )}
-            <span>导入 EPUB / AZW3</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isEink && <EinkNavModeToggle compact />}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void onImportBook()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/30 disabled:opacity-40"
+            >
+              {loading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <BookPlus className="h-3.5 w-3.5" />
+              )}
+              <span>导入 EPUB / AZW3</span>
+            </button>
+          </div>
         </div>
 
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           onWheel={(e) => {
-            if (!isEink || shelfTotalPages <= 1) return;
+            if (!einkPaginated || shelfTotalPages <= 1) return;
             if (Math.abs(e.deltaY) < 12) return;
             const now = Date.now();
             if (now - wheelCooldownRef.current < 160) return;
@@ -1627,7 +1635,7 @@ export default function EbookReaderView({
             );
           }}
           className={`flex-1 ${
-            isEink
+            einkPaginated
               ? `overflow-hidden py-3.5 ${shelfTotalPages > 1 ? "px-10" : "px-3.5"}`
               : "overflow-y-auto p-3.5"
           }`}
@@ -1754,7 +1762,7 @@ export default function EbookReaderView({
             </div>
           )}
         </div>
-        {isEink && shelfTotalPages > 1 && (
+        {einkPaginated && shelfTotalPages > 1 && (
           <EinkSidePageButtons
             canPrev={shelfPage > 0}
             canNext={shelfPage < shelfTotalPages - 1}
@@ -1765,7 +1773,7 @@ export default function EbookReaderView({
           />
         )}
         </div>
-        {isEink && books.length > einkShelfPageSize && (
+        {einkPaginated && books.length > einkShelfPageSize && (
           <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
             <button
               type="button"
@@ -1921,13 +1929,7 @@ export default function EbookReaderView({
             </div>
           )}
           {isEink ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-200"
-              title="水墨屏模式已锁定瞬时翻页（禁用滚动与动画）"
-            >
-              <Columns2 className="h-3 w-3" />
-              <span>水墨翻页</span>
-            </span>
+            <EinkNavModeToggle compact />
           ) : (
             <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
               <button
@@ -2046,12 +2048,11 @@ export default function EbookReaderView({
           style={{
             backgroundColor: pal.bg,
             WebkitOverflowScrolling: isEink ? "auto" : "touch",
-            touchAction:
-              isEink
-                ? "manipulation"
-                : readMode === "scroll"
-                  ? "pan-y"
-                  : "pan-x",
+            touchAction: einkPaginated
+              ? "manipulation"
+              : readMode === "scroll"
+                ? "pan-y"
+                : "pan-x",
           }}
           className={`min-h-0 flex-1 ${
             readMode === "scroll"
@@ -2139,8 +2140,8 @@ export default function EbookReaderView({
           )}
         </div>
 
-        {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink */}
-        {isEink && (
+        {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink Paginated Mode */}
+        {einkPaginated && (
           <EinkSidePageButtons
             canPrev={curIdx > 0 || pageInfo.page > 1}
             canNext={
