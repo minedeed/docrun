@@ -296,26 +296,30 @@ pub async fn check_github_update(edition: Option<String>) -> Result<AppUpdateInf
 }
 
 fn resolve_download_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let cache = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| format!("无法获取缓存目录: {e}"))?;
-        let dir = cache.join("updates");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录: {e}"))?;
-        Ok(dir)
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let base = app
-            .path()
-            .download_dir()
-            .or_else(|_| app.path().app_cache_dir())
-            .map_err(|e| format!("无法获取下载目录: {e}"))?;
-        let dir = base.join("DocRun-Updates");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
-        Ok(dir)
+    let base = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("docrun"));
+    let dir = base.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新缓存目录: {e}"))?;
+    Ok(dir)
+}
+
+fn cleanup_update_dir(dir: &Path, keep_file: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(keep) = keep_file {
+            if path == keep {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -327,6 +331,7 @@ pub async fn download_update_asset(
     validate_download_url(download_url)?;
     let safe_name = sanitize_filename(file_name);
     let dir = resolve_download_dir(app)?;
+    cleanup_update_dir(&dir, None);
     let dest_path = dir.join(&safe_name);
     let part_path = dir.join(format!("{safe_name}.part"));
 
@@ -467,6 +472,8 @@ pub fn open_downloaded_file(path: &str) -> Result<AppUpdateInstallResult, String
                 let _ = std::fs::remove_file(&staged_path);
 
                 if output.status.success() {
+                    // Installation succeeded: clean up the cached .deb automatically
+                    let _ = std::fs::remove_file(&abs);
                     return Ok(AppUpdateInstallResult {
                         installed: true,
                         needs_restart: true,
