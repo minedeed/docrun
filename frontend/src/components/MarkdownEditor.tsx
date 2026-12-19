@@ -15,6 +15,8 @@ import {
   ArrowDownAZ,
   Bold,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Clipboard,
   Code,
   Code2,
@@ -49,10 +51,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  onAndroidHardwarePageTurn,
   openExternalUrl,
   saveVaultImage,
   type BacklinkItem,
 } from "../lib/ipc";
+import { isEinkEdition } from "../lib/themes";
 import {
   convertCase,
   decodeBase64Utf8,
@@ -74,6 +78,7 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
+import EinkSidePageButtons from "./EinkSidePageButtons";
 import {
   createLongPressHandlers,
   type ContextPointEvent,
@@ -863,6 +868,91 @@ const MarkdownEditor = memo(function MarkdownEditor({
     }
   }, [editor, markdown, mode, noteKey]);
 
+  const appTheme = useDocRunStore((s) => s.appTheme);
+  const isEink = appTheme === "eink" || isEinkEdition();
+  const mdScrollRef = useRef<HTMLDivElement | null>(null);
+  const mdWheelCooldownRef = useRef<number>(0);
+  const mdTouchRef = useRef<{ x: number; y: number } | null>(null);
+  const [mdPageInfo, setMdPageInfo] = useState<{ page: number; total: number }>({
+    page: 1,
+    total: 1,
+  });
+
+  const syncMdPageInfo = useCallback(() => {
+    const el = mdScrollRef.current;
+    if (!el) return;
+    const step = Math.max(160, Math.round(el.clientHeight * 0.9));
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll <= 12) {
+      setMdPageInfo((prev) =>
+        prev.page === 1 && prev.total === 1 ? prev : { page: 1, total: 1 }
+      );
+      return;
+    }
+    const total = Math.max(1, Math.ceil(maxScroll / step) + 1);
+    const page =
+      el.scrollTop >= maxScroll - 8
+        ? total
+        : Math.min(total, Math.max(1, Math.round(el.scrollTop / step) + 1));
+    setMdPageInfo((prev) =>
+      prev.page === page && prev.total === total ? prev : { page, total }
+    );
+  }, []);
+
+  const turnMdPage = useCallback(
+    (delta: number) => {
+      const el = mdScrollRef.current;
+      if (!el) return;
+      const step = Math.max(160, Math.round(el.clientHeight * 0.9));
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxScroll <= 0) return;
+      const nextTop = Math.max(
+        0,
+        Math.min(maxScroll, Math.round(el.scrollTop + delta * step))
+      );
+      el.scrollTop = nextTop;
+      syncMdPageInfo();
+    },
+    [syncMdPageInfo]
+  );
+
+  // Track Markdown page count & position in E-Ink mode (instant zero-animation paging)
+  useEffect(() => {
+    if (!isEink) return;
+    const el = mdScrollRef.current;
+    if (!el) return;
+    const raf = window.requestAnimationFrame(syncMdPageInfo);
+    const ro = new ResizeObserver(syncMdPageInfo);
+    ro.observe(el);
+    if (el.firstElementChild) {
+      ro.observe(el.firstElementChild);
+    }
+    const mo = new MutationObserver(syncMdPageInfo);
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, [isEink, mode, noteKey, syncMdPageInfo]);
+
+  // Reset to page 1 instantaneously when switching notes in E-Ink mode
+  useEffect(() => {
+    if (!isEink) return;
+    if (mdScrollRef.current) {
+      mdScrollRef.current.scrollTop = 0;
+    }
+    window.requestAnimationFrame(syncMdPageInfo);
+  }, [isEink, noteKey, mode, syncMdPageInfo]);
+
+  // Hardware volume keys turn Markdown pages instantaneously in E-Ink mode
+  useEffect(() => {
+    if (!isEink) return;
+    return onAndroidHardwarePageTurn((delta) => {
+      turnMdPage(delta);
+    });
+  }, [isEink, turnMdPage]);
+
   // Scroll to heading when clicked in Outline sidebar
   useEffect(() => {
     if (
@@ -878,9 +968,15 @@ const MarkdownEditor = memo(function MarkdownEditor({
     );
     const target = headings[scrollToHeadingIndex];
     if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({
+        behavior: isEink ? "auto" : "smooth",
+        block: "start",
+      });
+      if (isEink) {
+        window.requestAnimationFrame(syncMdPageInfo);
+      }
     }
-  }, [scrollToHeadingIndex, mode]);
+  }, [scrollToHeadingIndex, mode, isEink, syncMdPageInfo]);
 
   const applySlashItem = (item: SlashCommandItem) => {
     if (!editor || !slash) return;
@@ -1908,7 +2004,44 @@ const MarkdownEditor = memo(function MarkdownEditor({
           <span>纯源码编辑模式</span>
           <span>{markdown.length} 字符</span>
         </div>
-        <div className="flex-1 overflow-y-auto p-3">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={mdScrollRef}
+          onScroll={isEink ? syncMdPageInfo : undefined}
+          onWheel={(e) => {
+            if (!isEink) return;
+            if (Math.abs(e.deltaY) < 10) return;
+            const now = Date.now();
+            if (now - mdWheelCooldownRef.current < 150) return;
+            mdWheelCooldownRef.current = now;
+            turnMdPage(e.deltaY > 0 ? 1 : -1);
+          }}
+          onTouchStart={(e) => {
+            if (!isEink || e.touches.length !== 1) return;
+            mdTouchRef.current = {
+              x: e.touches[0].clientX,
+              y: e.touches[0].clientY,
+            };
+          }}
+          onTouchEnd={(e) => {
+            if (!isEink || !mdTouchRef.current || e.changedTouches.length !== 1) {
+              mdTouchRef.current = null;
+              return;
+            }
+            const dx = e.changedTouches[0].clientX - mdTouchRef.current.x;
+            const dy = e.changedTouches[0].clientY - mdTouchRef.current.y;
+            mdTouchRef.current = null;
+            if (Math.abs(dx) > 48 && Math.abs(dy) < 55) {
+              turnMdPage(dx < 0 ? 1 : -1);
+            }
+          }}
+          style={isEink ? { touchAction: "manipulation" } : undefined}
+          className={`flex-1 ${
+            isEink
+              ? `overflow-hidden py-3 ${mdPageInfo.total > 1 ? "px-11" : "px-3"}`
+              : "overflow-y-auto p-3"
+          }`}
+        >
           <div className="docrun-code-surface mx-auto max-w-4xl overflow-hidden rounded-xl border border-slate-800/80 py-2">
             <CodeMirrorBox
               ref={sourceCmRef}
@@ -1922,6 +2055,48 @@ const MarkdownEditor = memo(function MarkdownEditor({
             />
           </div>
         </div>
+        {isEink && mdPageInfo.total > 1 && (
+          <EinkSidePageButtons
+            canPrev={mdPageInfo.page > 1}
+            canNext={mdPageInfo.page < mdPageInfo.total}
+            onPrev={() => turnMdPage(-1)}
+            onNext={() => turnMdPage(1)}
+          />
+        )}
+        </div>
+        {isEink && mdPageInfo.total > 1 && (
+          <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
+            <button
+              type="button"
+              disabled={mdPageInfo.page <= 1}
+              onClick={() => turnMdPage(-1)}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2.5 py-1 font-medium disabled:opacity-35"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (mdScrollRef.current) mdScrollRef.current.scrollTop = 0;
+                syncMdPageInfo();
+              }}
+              className="font-mono text-[11px]"
+              title="点击回到第 1 页"
+            >
+              第 {mdPageInfo.page} / {mdPageInfo.total} 页
+            </button>
+            <button
+              type="button"
+              disabled={mdPageInfo.page >= mdPageInfo.total}
+              onClick={() => turnMdPage(1)}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2.5 py-1 font-medium disabled:opacity-35"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
       </div>
     );
@@ -1996,8 +2171,44 @@ const MarkdownEditor = memo(function MarkdownEditor({
       )}
 
       {/* TipTap WYSIWYG Canvas + Backlinks Footer */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
-        className="docrun-scroll-canvas flex-1 overflow-y-auto px-5 py-6 lg:px-10"
+        ref={mdScrollRef}
+        onScroll={isEink ? syncMdPageInfo : undefined}
+        onWheel={(e) => {
+          if (!isEink) return;
+          if (Math.abs(e.deltaY) < 10) return;
+          const now = Date.now();
+          if (now - mdWheelCooldownRef.current < 150) return;
+          mdWheelCooldownRef.current = now;
+          turnMdPage(e.deltaY > 0 ? 1 : -1);
+        }}
+        onTouchStart={(e) => {
+          if (!isEink || e.touches.length !== 1) return;
+          mdTouchRef.current = {
+            x: e.touches[0].clientX,
+            y: e.touches[0].clientY,
+          };
+        }}
+        onTouchEnd={(e) => {
+          if (!isEink || !mdTouchRef.current || e.changedTouches.length !== 1) {
+            mdTouchRef.current = null;
+            return;
+          }
+          const dx = e.changedTouches[0].clientX - mdTouchRef.current.x;
+          const dy = e.changedTouches[0].clientY - mdTouchRef.current.y;
+          mdTouchRef.current = null;
+          const sel = window.getSelection()?.toString().trim();
+          if (!sel && Math.abs(dx) > 48 && Math.abs(dy) < 55) {
+            turnMdPage(dx < 0 ? 1 : -1);
+          }
+        }}
+        style={isEink ? { touchAction: "manipulation" } : undefined}
+        className={`docrun-scroll-canvas flex-1 py-6 ${
+          isEink
+            ? `overflow-hidden ${mdPageInfo.total > 1 ? "px-11 lg:px-14" : "px-5 lg:px-10"}`
+            : "overflow-y-auto px-5 lg:px-10"
+        }`}
         onContextMenu={openWysiwygContextMenu}
         {...createLongPressHandlers((x, y) =>
           openWysiwygContextMenu({ clientX: x, clientY: y })
@@ -2049,6 +2260,48 @@ const MarkdownEditor = memo(function MarkdownEditor({
           </div>
         </div>
       </div>
+      {isEink && mdPageInfo.total > 1 && (
+        <EinkSidePageButtons
+          canPrev={mdPageInfo.page > 1}
+          canNext={mdPageInfo.page < mdPageInfo.total}
+          onPrev={() => turnMdPage(-1)}
+          onNext={() => turnMdPage(1)}
+        />
+      )}
+      </div>
+      {isEink && mdPageInfo.total > 1 && (
+        <div className="docrun-no-print flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
+          <button
+            type="button"
+            disabled={mdPageInfo.page <= 1}
+            onClick={() => turnMdPage(-1)}
+            className="inline-flex items-center gap-1 rounded border border-slate-700 px-2.5 py-1 font-medium disabled:opacity-35"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+            <span>上一页</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (mdScrollRef.current) mdScrollRef.current.scrollTop = 0;
+              syncMdPageInfo();
+            }}
+            className="font-mono text-[11px]"
+            title="点击回到第 1 页"
+          >
+            第 {mdPageInfo.page} / {mdPageInfo.total} 页
+          </button>
+          <button
+            type="button"
+            disabled={mdPageInfo.page >= mdPageInfo.total}
+            onClick={() => turnMdPage(1)}
+            className="inline-flex items-center gap-1 rounded border border-slate-700 px-2.5 py-1 font-medium disabled:opacity-35"
+          >
+            <span>下一页</span>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Floating Slash `/` Command Menu */}
       {slash?.open && filteredSlashItems.length > 0 && (

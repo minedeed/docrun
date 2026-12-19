@@ -27,12 +27,15 @@ import {
   crosshairCursor,
   Decoration,
   type DecorationSet,
+  drawSelection,
   EditorView,
   gutter,
   GutterMarker,
   keymap,
   rectangularSelection,
 } from "@codemirror/view";
+import { isEinkEdition } from "../lib/themes";
+import { useDocRunStore } from "../store/docrunStore";
 
 const setErrorLinesEffect = StateEffect.define<number[]>();
 
@@ -376,6 +379,9 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const langCompartment = useRef(new Compartment());
+  const cursorCompartment = useRef(new Compartment());
+  const appTheme = useDocRunStore((s) => s.appTheme);
+  const isEink = appTheme === "eink" || isEinkEdition();
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRunShortcut);
 
@@ -466,6 +472,9 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
         ".cm-content": { minHeight },
       }),
       langCompartment.current.of(languageExtension(language)),
+      cursorCompartment.current.of(
+        isEink ? drawSelection({ cursorBlinkRate: 0 }) : []
+      ),
       runKeymap,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
@@ -503,6 +512,17 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
       effects: langCompartment.current.reconfigure(languageExtension(language)),
     });
   }, [language]);
+
+  // Disable cursor blink animation in E-Ink mode so the screen does not flicker twice per second.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: cursorCompartment.current.reconfigure(
+        isEink ? drawSelection({ cursorBlinkRate: 0 }) : []
+      ),
+    });
+  }, [isEink]);
 
   // Sync external document value changes (e.g. switching notes or switching from WYSIWYG/Source).
   useEffect(() => {
