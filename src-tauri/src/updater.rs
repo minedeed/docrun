@@ -433,10 +433,39 @@ pub fn open_downloaded_file(path: &str) -> Result<AppUpdateInstallResult, String
             // Prefer PolicyKit graphical elevation (`pkexec apt-get install -y`) so Ubuntu/Debian
             // upgrades in-place with a native password dialog instead of opening Archive Manager.
             if Path::new("/usr/bin/pkexec").exists() && Path::new("/usr/bin/apt-get").exists() {
+                // Stage a world-readable copy in /tmp so `_apt` never hits home-dir permission issues.
+                let staged_name = format!(
+                    "docrun-install-{}-{}",
+                    std::process::id(),
+                    sanitize_filename(&abs_str)
+                );
+                let staged_path = std::env::temp_dir().join(staged_name);
+                let install_target = if std::fs::copy(&abs, &staged_path).is_ok() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &staged_path,
+                        std::fs::Permissions::from_mode(0o644),
+                    );
+                    staged_path.to_string_lossy().to_string()
+                } else {
+                    abs_str.clone()
+                };
+
                 let output = std::process::Command::new("/usr/bin/pkexec")
-                    .args(["/usr/bin/apt-get", "install", "-y", "--allow-downgrades", &abs_str])
+                    .args([
+                        "/usr/bin/env",
+                        "DEBIAN_FRONTEND=noninteractive",
+                        "/usr/bin/apt-get",
+                        "install",
+                        "-y",
+                        "--allow-downgrades",
+                        &install_target,
+                    ])
                     .output()
                     .map_err(|e| format!("无法启动系统安装权限弹窗: {e}"))?;
+
+                let _ = std::fs::remove_file(&staged_path);
+
                 if output.status.success() {
                     return Ok(AppUpdateInstallResult {
                         installed: true,
