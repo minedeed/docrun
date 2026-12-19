@@ -15,7 +15,7 @@ use companion::{
 };
 use updater::{
     check_github_update, download_update_asset, open_downloaded_file, AppUpdateDownloadResult,
-    AppUpdateInfo,
+    AppUpdateInfo, AppUpdateInstallResult,
 };
 
 use docrun_reader::{
@@ -2190,8 +2190,23 @@ async fn app_download_update(
 }
 
 #[tauri::command]
-fn app_open_downloaded_update(path: String) -> Result<(), String> {
-    open_downloaded_file(&path)
+async fn app_open_downloaded_update(path: String) -> Result<AppUpdateInstallResult, String> {
+    tokio::task::spawn_blocking(move || open_downloaded_file(&path))
+        .await
+        .map_err(|e| format!("安装任务异常中断: {e}"))?
+}
+
+#[tauri::command]
+fn app_relaunch(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        app.restart();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err("当前平台请手动重新打开应用".to_string())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2299,7 +2314,8 @@ pub fn run() {
             get_launch_open_files,
             app_check_update,
             app_download_update,
-            app_open_downloaded_update
+            app_open_downloaded_update,
+            app_relaunch
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

@@ -2557,16 +2557,42 @@ export async function appDownloadUpdate(
   });
 }
 
+export interface AppUpdateInstallResult {
+  installed: boolean;
+  needs_restart: boolean;
+  message: string;
+}
+
 export async function appInstallDownloadedUpdate(
   savedPath: string
-): Promise<boolean> {
+): Promise<AppUpdateInstallResult> {
   const bridge = getAndroidNativeBridge();
   if (bridge?.installApk) {
-    return bridge.installApk(savedPath);
+    const ok = await bridge.installApk(savedPath);
+    return {
+      installed: ok,
+      needs_restart: false,
+      message: ok ? "已拉起安卓系统安装界面。" : "无法拉起系统安装器。",
+    };
   }
-  if (!isTauriRuntime()) return false;
-  await invoke("app_open_downloaded_update", { path: savedPath });
-  return true;
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      needs_restart: false,
+      message: "请在下载目录手动运行安装包。",
+    };
+  }
+  return invoke<AppUpdateInstallResult>("app_open_downloaded_update", {
+    path: savedPath,
+  });
+}
+
+export async function appRelaunch(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.location.reload();
+    return;
+  }
+  await invoke("app_relaunch");
 }
 
 export async function onAppUpdateProgress(

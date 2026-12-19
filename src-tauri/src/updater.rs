@@ -36,6 +36,13 @@ pub struct AppUpdateDownloadResult {
     pub byte_size: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInstallResult {
+    pub installed: bool,
+    pub needs_restart: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct GithubReleaseAsset {
     name: String,
@@ -412,7 +419,7 @@ pub async fn download_update_asset(
     })
 }
 
-pub fn open_downloaded_file(path: &str) -> Result<(), String> {
+pub fn open_downloaded_file(path: &str) -> Result<AppUpdateInstallResult, String> {
     let p = PathBuf::from(path);
     if !p.is_file() {
         return Err("找不到已下载的更新安装包".to_string());
@@ -420,8 +427,46 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let lower = path.to_ascii_lowercase();
-        // Make AppImage executable automatically and reveal its folder;
-        // for .deb packages, open directly with system installer via xdg-open.
+        if lower.ends_with(".deb") {
+            let abs = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let abs_str = abs.to_string_lossy().to_string();
+            // Prefer PolicyKit graphical elevation (`pkexec apt-get install -y`) so Ubuntu/Debian
+            // upgrades in-place with a native password dialog instead of opening Archive Manager.
+            if Path::new("/usr/bin/pkexec").exists() && Path::new("/usr/bin/apt-get").exists() {
+                let output = std::process::Command::new("/usr/bin/pkexec")
+                    .args(["/usr/bin/apt-get", "install", "-y", "--allow-downgrades", &abs_str])
+                    .output()
+                    .map_err(|e| format!("无法启动系统安装权限弹窗: {e}"))?;
+                if output.status.success() {
+                    return Ok(AppUpdateInstallResult {
+                        installed: true,
+                        needs_restart: true,
+                        message: "新版本已安装完成，点击「立即重启 DocRun」即可生效。".to_string(),
+                    });
+                }
+                if matches!(output.status.code(), Some(126) | Some(127)) {
+                    return Err(
+                        "已取消系统密码授权，可再次点击「立即安装」或复制下方命令在终端安装。"
+                            .to_string(),
+                    );
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("apt-get 返回非零状态");
+                return Err(format!("自动安装 .deb 失败：{detail}"));
+            }
+            let target = p.parent().unwrap_or(&p);
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+            return Ok(AppUpdateInstallResult {
+                installed: false,
+                needs_restart: false,
+                message: "已打开更新包所在目录，请在终端执行 sudo apt install 升级。".to_string(),
+            });
+        }
+        // Make AppImage executable automatically and reveal its folder
         if lower.ends_with(".appimage") {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = std::fs::metadata(&p) {
@@ -429,23 +474,17 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
                 perms.set_mode(perms.mode() | 0o755);
                 let _ = std::fs::set_permissions(&p, perms);
             }
-            let target = p.parent().unwrap_or(&p);
-            std::process::Command::new("xdg-open")
-                .arg(target)
-                .spawn()
-                .map_err(|e| format!("无法打开下载目录: {e}"))?;
-            return Ok(());
         }
-        let target: &Path = if lower.ends_with(".deb") {
-            &p
-        } else {
-            p.parent().unwrap_or(&p)
-        };
+        let target = p.parent().unwrap_or(&p);
         std::process::Command::new("xdg-open")
             .arg(target)
             .spawn()
-            .map_err(|e| format!("无法打开更新安装包: {e}"))?;
-        Ok(())
+            .map_err(|e| format!("无法打开下载目录: {e}"))?;
+        Ok(AppUpdateInstallResult {
+            installed: false,
+            needs_restart: false,
+            message: "已打开更新包所在目录。".to_string(),
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -453,7 +492,11 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
             .arg(&p)
             .spawn()
             .map_err(|e| format!("无法打开安装包: {e}"))?;
-        Ok(())
+        Ok(AppUpdateInstallResult {
+            installed: false,
+            needs_restart: false,
+            message: "已打开 DMG 安装包，请将 DocRun 拖入「应用程序」替换旧版。".to_string(),
+        })
     }
     #[cfg(target_os = "windows")]
     {
@@ -461,7 +504,11 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
             .args(["/C", "start", "", path])
             .spawn()
             .map_err(|e| format!("无法启动安装程序: {e}"))?;
-        Ok(())
+        Ok(AppUpdateInstallResult {
+            installed: false,
+            needs_restart: false,
+            message: "已启动 Windows 安装向导。".to_string(),
+        })
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {

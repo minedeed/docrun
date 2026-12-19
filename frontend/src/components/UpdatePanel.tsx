@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   FolderOpen,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   X,
 } from "lucide-react";
@@ -12,11 +14,13 @@ import {
   appCheckUpdate,
   appDownloadUpdate,
   appInstallDownloadedUpdate,
+  appRelaunch,
   isMobilePlatform,
   onAppUpdateProgress,
   openExternalUrl,
   type AppUpdateDownloadResult,
   type AppUpdateInfo,
+  type AppUpdateInstallResult,
   type AppUpdateProgress,
 } from "../lib/ipc";
 import { isEinkEdition } from "../lib/themes";
@@ -55,6 +59,9 @@ export function UpdateCheckCard({
   const [info, setInfo] = useState<AppUpdateInfo | null>(initialInfo);
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [installResult, setInstallResult] =
+    useState<AppUpdateInstallResult | null>(null);
   const [progress, setProgress] = useState<AppUpdateProgress | null>(null);
   const [downloaded, setDownloaded] = useState<AppUpdateDownloadResult | null>(
     null
@@ -82,6 +89,7 @@ export function UpdateCheckCard({
     setChecking(true);
     setError(null);
     setDownloaded(null);
+    setInstallResult(null);
     try {
       const res = await appCheckUpdate(isInk ? "eink" : "standard");
       setInfo(res);
@@ -99,6 +107,25 @@ export function UpdateCheckCard({
     }
   }, [isEn, isInk, onShowToast]);
 
+  const runInstall = useCallback(
+    async (savedPath: string) => {
+      setInstalling(true);
+      setError(null);
+      try {
+        const res = await appInstallDownloadedUpdate(savedPath);
+        setInstallResult(res);
+        if (res.message) {
+          onShowToast?.(res.message);
+        }
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setInstalling(false);
+      }
+    },
+    [onShowToast]
+  );
+
   const handleDownloadAndInstall = useCallback(async () => {
     if (!info?.asset_url || !info.asset_name) {
       if (info?.release_url) {
@@ -108,25 +135,26 @@ export function UpdateCheckCard({
     }
     setDownloading(true);
     setError(null);
+    setInstallResult(null);
     setProgress({ downloaded: 0, total: info.asset_size, percent: 0 });
     try {
       const result = await appDownloadUpdate(info.asset_url, info.asset_name);
       setDownloaded(result);
+      setDownloading(false);
       if (result.saved_path) {
         onShowToast?.(
           isEn
             ? `Downloaded ${result.file_name}`
             : `更新包下载完成：${result.file_name}`
         );
-        // Automatically launch installer on Android or open installer/folder on Desktop
-        await appInstallDownloadedUpdate(result.saved_path);
+        // Automatically launch installer (pkexec apt-get on Ubuntu/Debian .deb, native installer on Android/Windows/macOS)
+        await runInstall(result.saved_path);
       }
     } catch (err) {
       setError(String(err));
-    } finally {
       setDownloading(false);
     }
-  }, [info, isEn, onShowToast]);
+  }, [info, isEn, onShowToast, runInstall]);
 
   return (
     <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-3.5 text-xs">
@@ -240,23 +268,74 @@ export function UpdateCheckCard({
           )}
 
           {downloaded && downloaded.saved_path && (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200">
-              <span className="flex min-w-0 items-center gap-1.5 truncate">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
-                  {isEn ? "Ready:" : "已下载："} {downloaded.file_name}
+            <div className="space-y-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5 truncate font-medium">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span className="truncate">
+                    {installResult?.needs_restart
+                      ? isEn
+                        ? "Update installed! Restart to apply."
+                        : "更新已安装完成，请重启生效"
+                      : installing
+                        ? isEn
+                          ? "Installing update (enter system password if prompted)..."
+                          : "正在安装更新（请在系统弹窗输入密码）..."
+                        : `${isEn ? "Ready:" : "已下载："} ${downloaded.file_name}`}
+                  </span>
                 </span>
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  void appInstallDownloadedUpdate(downloaded.saved_path)
-                }
-                className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/25 px-2 py-0.5 font-medium text-emerald-100 hover:bg-emerald-500/35"
-              >
-                <FolderOpen className="h-3 w-3" />
-                <span>{isMobile ? "立即安装 APK" : "打开安装包"}</span>
-              </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {installResult?.needs_restart ? (
+                    <button
+                      type="button"
+                      onClick={() => void appRelaunch()}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 font-medium text-white shadow-sm hover:bg-emerald-500"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>{isEn ? "Restart Now" : "立即重启 DocRun"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={installing}
+                      onClick={() => void runInstall(downloaded.saved_path)}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 font-medium text-white shadow-sm hover:bg-emerald-500 disabled:opacity-60"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      <span>
+                        {installing
+                          ? isEn
+                            ? "Installing..."
+                            : "安装中..."
+                          : isMobile
+                            ? "立即安装 APK"
+                            : downloaded.file_name.toLowerCase().endsWith(".deb")
+                              ? "一键安装更新"
+                              : "打开安装包"}
+                      </span>
+                    </button>
+                  )}
+                  {downloaded.file_name.toLowerCase().endsWith(".deb") &&
+                    !installResult?.needs_restart && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cmd = `sudo apt install -y "${downloaded.saved_path}"`;
+                          void navigator.clipboard.writeText(cmd);
+                          onShowToast?.("已复制终端安装命令");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 font-medium text-emerald-200 hover:bg-emerald-500/25"
+                        title="复制终端升级命令"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>复制命令</span>
+                      </button>
+                    )}
+                </div>
+              </div>
+              {installResult?.message && !installResult.needs_restart && (
+                <p className="text-[10px] opacity-85">{installResult.message}</p>
+              )}
             </div>
           )}
 
@@ -264,9 +343,13 @@ export function UpdateCheckCard({
             {info.asset_url && info.asset_name ? (
               <button
                 type="button"
-                disabled={downloading}
+                disabled={downloading || installing}
                 onClick={() => void handleDownloadAndInstall()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/25 px-3 py-1.5 text-xs font-medium text-sky-100 ring-1 ring-sky-500/45 hover:bg-sky-500/35 disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                  downloaded
+                    ? "border border-slate-700 bg-slate-950/70 text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                    : "bg-sky-600 text-white shadow-sm hover:bg-sky-500"
+                }`}
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>
@@ -274,13 +357,17 @@ export function UpdateCheckCard({
                     ? isEn
                       ? "Downloading..."
                       : "下载中..."
-                    : isMobile
+                    : downloaded
                       ? isEn
-                        ? "Download & Install APK"
-                        : "自动下载并安装 APK"
-                      : isEn
-                        ? "Download Update"
-                        : "自动下载更新包"}
+                        ? "Re-download"
+                        : "重新下载"
+                      : isMobile
+                        ? isEn
+                          ? "Download & Install APK"
+                          : "自动下载并安装 APK"
+                        : isEn
+                          ? "Download & Install"
+                          : "自动下载并安装"}
                 </span>
               </button>
             ) : null}
