@@ -77,7 +77,13 @@ import {
 } from "./lib/encodeDecodeActions";
 import { useT } from "./lib/i18n";
 import { loadSavedMacros, runJsMacro } from "./lib/macros";
-import { matchesShortcut } from "./lib/settings";
+import {
+  matchesShortcut,
+  stepUiZoom,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+} from "./lib/settings";
 import {
   APP_THEMES,
   isEinkEdition,
@@ -1558,13 +1564,13 @@ export default function App() {
       ) {
         e.preventDefault();
         const cur = useDocRunStore.getState().settings.uiZoom;
-        const next = Math.min(150, cur + 5);
+        const next = stepUiZoom(cur, 5);
         useDocRunStore.getState().updateSettings({ uiZoom: next });
         showToast(`界面缩放：${next}%`);
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "-") {
         e.preventDefault();
         const cur = useDocRunStore.getState().settings.uiZoom;
-        const next = Math.max(75, cur - 5);
+        const next = stepUiZoom(cur, -5);
         useDocRunStore.getState().updateSettings({ uiZoom: next });
         showToast(`界面缩放：${next}%`);
       } else if (
@@ -1574,7 +1580,7 @@ export default function App() {
         e.key === "0"
       ) {
         e.preventDefault();
-        useDocRunStore.getState().updateSettings({ uiZoom: 100 });
+        useDocRunStore.getState().updateSettings({ uiZoom: UI_ZOOM_DEFAULT });
         showToast("界面缩放：100%（已还原默认）");
       } else if (matchesShortcut(e, kb.toggleSidebar)) {
         e.preventDefault();
@@ -2029,6 +2035,38 @@ export default function App() {
         run: () => setSettingsOpen(true),
       },
       {
+        id: "ui-zoom-in",
+        label: `整体放大界面（当前 ${settings.uiZoom}% → ${stepUiZoom(settings.uiZoom, 10)}%）`,
+        hint: "Ctrl+=",
+        icon: "focus",
+        run: () => {
+          const next = stepUiZoom(useDocRunStore.getState().settings.uiZoom, 10);
+          useDocRunStore.getState().updateSettings({ uiZoom: next });
+          showToast(`界面缩放：${next}%`);
+        },
+      },
+      {
+        id: "ui-zoom-out",
+        label: `整体缩小界面（当前 ${settings.uiZoom}% → ${stepUiZoom(settings.uiZoom, -10)}%）`,
+        hint: "Ctrl+-",
+        icon: "focus",
+        run: () => {
+          const next = stepUiZoom(useDocRunStore.getState().settings.uiZoom, -10);
+          useDocRunStore.getState().updateSettings({ uiZoom: next });
+          showToast(`界面缩放：${next}%`);
+        },
+      },
+      {
+        id: "ui-zoom-reset",
+        label: "还原默认界面缩放（100%）",
+        hint: "Ctrl+0",
+        icon: "focus",
+        run: () => {
+          useDocRunStore.getState().updateSettings({ uiZoom: UI_ZOOM_DEFAULT });
+          showToast("界面缩放：100%（已还原默认）");
+        },
+      },
+      {
         id: "open-local-md",
         label: "打开本地任意 Markdown 文档（原地编辑）",
         hint: "Ctrl+O",
@@ -2189,6 +2227,7 @@ export default function App() {
       macroListVersion,
       setAppTheme,
       settings.keybindings,
+      settings.uiZoom,
       showReader,
       showToast,
       splitMode,
@@ -3911,6 +3950,46 @@ export default function App() {
               {t("status.notebook")}：
               {notebookContextMode ? t("status.on") : t("status.off")}
             </span>
+            <div className="inline-flex items-center gap-0.5 rounded px-1">
+              <button
+                type="button"
+                disabled={settings.uiZoom <= UI_ZOOM_MIN}
+                onClick={() => {
+                  const next = stepUiZoom(settings.uiZoom, -10);
+                  useDocRunStore.getState().updateSettings({ uiZoom: next });
+                }}
+                className="rounded px-1 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-35"
+                title="整体缩小 (-10%)"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  useDocRunStore
+                    .getState()
+                    .updateSettings({ uiZoom: UI_ZOOM_DEFAULT })
+                }
+                className={`rounded px-1 font-mono hover:bg-slate-800 hover:text-slate-100 ${
+                  settings.uiZoom !== UI_ZOOM_DEFAULT ? "text-sky-300" : ""
+                }`}
+                title="点击还原默认缩放 (100%)"
+              >
+                {t("status.zoom")} {settings.uiZoom}%
+              </button>
+              <button
+                type="button"
+                disabled={settings.uiZoom >= UI_ZOOM_MAX}
+                onClick={() => {
+                  const next = stepUiZoom(settings.uiZoom, 10);
+                  useDocRunStore.getState().updateSettings({ uiZoom: next });
+                }}
+                className="rounded px-1 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-35"
+                title="整体放大 (+10%)"
+              >
+                +
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => {

@@ -36,9 +36,14 @@ import {
   CODE_FONT_OPTIONS,
   DEFAULT_KEYBINDINGS,
   UI_FONT_OPTIONS,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_PRESETS,
   formatShortcutFromEvent,
   resolveCodeFontStack,
   resolveUiFontStack,
+  stepUiZoom,
   type CodeFontPreset,
   type ContentWidthMode,
   type ProseFontFamily,
@@ -633,33 +638,59 @@ export default function SettingsModal({
                   title={
                     isEn
                       ? `Interface Zoom (${settings.uiZoom}%)`
-                      : `界面缩放（${settings.uiZoom}%）`
+                      : `界面整体放大 / 缩放（${settings.uiZoom}%）`
                   }
                   desc={
                     isEn
-                      ? "Scale the entire app UI (75% - 150%). Shortcuts: Ctrl+= / Ctrl+- / Ctrl+0."
-                      : "整体缩放应用界面比例（75% - 150%），支持快捷键 Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 还原。"
+                      ? "Scale the entire app UI (75% - 200%) for phones, tablets, and desktops. Also accessible from the top bar zoom button or Ctrl+= / Ctrl+- / Ctrl+0."
+                      : "整体缩放应用界面与正文比例（75% - 200%），适配手机、平板触控与桌面端。也可随时点击顶部栏缩放按钮或按 Ctrl+= / Ctrl+- / Ctrl+0 调节。"
                   }
                 >
-                  <div className="flex flex-col items-end gap-1.5">
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-col items-end gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={settings.uiZoom <= UI_ZOOM_MIN}
+                        onClick={() =>
+                          updateSettings({
+                            uiZoom: stepUiZoom(settings.uiZoom, -10),
+                          })
+                        }
+                        className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-sky-500/40 hover:text-sky-200 disabled:opacity-40"
+                        title={isEn ? "Zoom out (-10%)" : "缩小 10%"}
+                      >
+                        −
+                      </button>
                       <input
                         type="range"
-                        min={75}
-                        max={150}
+                        min={UI_ZOOM_MIN}
+                        max={UI_ZOOM_MAX}
                         step={5}
                         value={settings.uiZoom}
                         onChange={(e) =>
                           updateSettings({ uiZoom: Number(e.target.value) })
                         }
-                        className="w-36 accent-sky-500"
+                        className="w-32 accent-sky-500 sm:w-36"
                       />
+                      <button
+                        type="button"
+                        disabled={settings.uiZoom >= UI_ZOOM_MAX}
+                        onClick={() =>
+                          updateSettings({
+                            uiZoom: stepUiZoom(settings.uiZoom, 10),
+                          })
+                        }
+                        className="rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                        title={isEn ? "Zoom in (+10%)" : "放大 10%"}
+                      >
+                        +
+                      </button>
                       <span className="w-11 text-right font-mono text-xs text-sky-300">
                         {settings.uiZoom}%
                       </span>
                     </div>
-                    <div className="flex items-center gap-1">
-                      {[85, 90, 100, 110, 125].map((pct) => (
+                    <div className="flex flex-wrap items-center justify-end gap-1">
+                      {UI_ZOOM_PRESETS.map((pct) => (
                         <button
                           key={pct}
                           type="button"
@@ -673,6 +704,17 @@ export default function SettingsModal({
                           {pct}%
                         </button>
                       ))}
+                      {settings.uiZoom !== UI_ZOOM_DEFAULT && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSettings({ uiZoom: UI_ZOOM_DEFAULT })
+                          }
+                          className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/40 hover:text-sky-200"
+                        >
+                          {isEn ? "Reset" : "还原"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </SettingRow>

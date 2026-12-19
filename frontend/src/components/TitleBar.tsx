@@ -19,6 +19,8 @@ import {
   Network,
   Palette,
   PanelLeft,
+  Plus,
+  RotateCcw,
   Save,
   Search,
   Settings,
@@ -28,10 +30,19 @@ import {
   Sun,
   Wifi,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type { EditorMode } from "./MarkdownEditor";
 import { useT } from "../lib/i18n";
 import { isMobilePlatform, isTauriRuntime, type AppStatus } from "../lib/ipc";
+import {
+  stepUiZoom,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_PRESETS,
+} from "../lib/settings";
 import {
   APP_THEMES,
   isNoMotionMode,
@@ -154,8 +165,11 @@ export default function TitleBar({
   onOpenShortcuts,
   onOpenAbout,
 }: TitleBarProps) {
-  const { t } = useT();
+  const { t, lang } = useT();
+  const isEn = lang === "en";
   const keybindings = useDocRunStore((s) => s.settings.keybindings);
+  const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
+  const updateSettings = useDocRunStore((s) => s.updateSettings);
   const isDesktopTauri =
     isTauriRuntime() && !isMobilePlatform(status?.sandbox?.platform);
   const [maximized, setMaximized] = useState(false);
@@ -163,11 +177,20 @@ export default function TitleBar({
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [zoomPickerOpen, setZoomPickerOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
   const themePickerRef = useRef<HTMLDivElement | null>(null);
+  const zoomPickerRef = useRef<HTMLDivElement | null>(null);
   const activeThemeMeta = THEME_BY_ID[appTheme];
   const lightThemes = APP_THEMES.filter((t) => t.group === "light");
   const darkThemes = APP_THEMES.filter((t) => t.group === "dark");
+
+  const setZoomPct = (next: number) => {
+    updateSettings({ uiZoom: stepUiZoom(next, 0) });
+  };
+  const adjustZoom = (delta: number) => {
+    updateSettings({ uiZoom: stepUiZoom(uiZoom, delta) });
+  };
 
   useEffect(() => {
     if (!isDesktopTauri) return;
@@ -189,10 +212,12 @@ export default function TitleBar({
     };
   }, [isDesktopTauri]);
 
-  // Close menus on outside click or Escape
+  // Close menus on outside click/tap or Escape
   useEffect(() => {
-    if (!openMenu && !mobileMenuOpen && !themePickerOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    if (!openMenu && !mobileMenuOpen && !themePickerOpen && !zoomPickerOpen) {
+      return;
+    }
+    const onPointerDown = (e: Event) => {
       const target = e.target as Node;
       if (menuBarRef.current && !menuBarRef.current.contains(target)) {
         setOpenMenu(null);
@@ -204,6 +229,12 @@ export default function TitleBar({
       ) {
         setThemePickerOpen(false);
       }
+      if (
+        zoomPickerRef.current &&
+        !zoomPickerRef.current.contains(target)
+      ) {
+        setZoomPickerOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -211,15 +242,16 @@ export default function TitleBar({
         setOpenSubmenu(null);
         setMobileMenuOpen(false);
         setThemePickerOpen(false);
+        setZoomPickerOpen(false);
       }
     };
-    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openMenu, mobileMenuOpen, themePickerOpen]);
+  }, [openMenu, mobileMenuOpen, themePickerOpen, zoomPickerOpen]);
 
   // Mobile left-edge swipe right to open drawer
   useEffect(() => {
@@ -429,6 +461,23 @@ export default function TitleBar({
           dividerAfter: true,
         },
         {
+          label: `${t("menu.zoomIn")} (+10%)`,
+          shortcut: "Ctrl+=",
+          onClick: () => adjustZoom(10),
+        },
+        {
+          label: `${t("menu.zoomOut")} (-10%)`,
+          shortcut: "Ctrl+-",
+          onClick: () => adjustZoom(-10),
+        },
+        {
+          label: `${t("menu.zoomReset")} · ${uiZoom}%`,
+          shortcut: "Ctrl+0",
+          checked: uiZoom === UI_ZOOM_DEFAULT,
+          onClick: () => setZoomPct(UI_ZOOM_DEFAULT),
+          dividerAfter: true,
+        },
+        {
           label: t("menu.theme"),
           shortcut: activeThemeMeta.shortName,
           swatchBg: activeThemeMeta.swatchBg,
@@ -538,7 +587,7 @@ export default function TitleBar({
         className="flex min-w-0 shrink items-center gap-0.5 overflow-visible"
       >
         <div
-          className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400"
+          className="mr-1 hidden h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400 sm:flex"
           title="DocRun (docrun.ink)"
         >
           <Sparkles className="h-3.5 w-3.5" />
@@ -819,6 +868,75 @@ export default function TitleBar({
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  {/* Quick Global Zoom Strip (Phone & Tablet Touch Controls) */}
+                  <div className="mb-3 rounded-xl border border-slate-800/90 bg-slate-950/50 p-2.5">
+                    <div className="mb-2 flex items-center justify-between px-0.5 text-[11px] font-medium text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <ZoomIn className="h-3.5 w-3.5 text-sky-400" />
+                        <span>{isEn ? "Global Zoom" : "整体放大 / 缩放"}</span>
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] font-semibold text-sky-300">
+                          {uiZoom}%
+                        </span>
+                        {uiZoom !== UI_ZOOM_DEFAULT && (
+                          <button
+                            type="button"
+                            onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
+                            className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 active:bg-slate-800"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            <span>{isEn ? "Reset" : "还原"}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mb-2 grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={uiZoom <= UI_ZOOM_MIN}
+                        onClick={() => adjustZoom(-10)}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-slate-800 bg-slate-900/80 py-2 text-xs font-medium text-slate-200 active:bg-sky-500/20 disabled:opacity-40"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                        <span>{isEn ? "Smaller" : "缩小"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
+                        className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-2 font-mono text-xs font-semibold text-sky-300 active:bg-slate-800"
+                        title={isEn ? "Reset to 100%" : "点此还原 100%"}
+                      >
+                        {uiZoom}%
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uiZoom >= UI_ZOOM_MAX}
+                        onClick={() => adjustZoom(10)}
+                        className="flex items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-2 text-xs font-medium text-sky-200 active:bg-sky-500/30 disabled:opacity-40"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>{isEn ? "Larger" : "放大"}</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[90, 100, 115, 125, 140, 160, 180, 200].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => setZoomPct(pct)}
+                          className={`rounded-md border py-1 font-mono text-[10px] transition ${
+                            uiZoom === pct
+                              ? "border-sky-500/60 bg-sky-500/20 font-semibold text-sky-200"
+                              : "border-slate-800/80 bg-slate-900/50 text-slate-400 active:bg-slate-800"
+                          }`}
+                        >
+                          {pct}%
+                        </button>
+                      ))}
                     </div>
                   </div>
 
@@ -1119,6 +1237,145 @@ export default function TitleBar({
           <Columns2 className="h-3 w-3 shrink-0" />
           <span>{t("bar.split")}</span>
         </button>
+
+        {/* Global Zoom Quick Control (All Platforms: Phone, Tablet, E-Ink & Desktop) */}
+        <div ref={zoomPickerRef} data-menu-root className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setThemePickerOpen(false);
+              setZoomPickerOpen((v) => !v);
+            }}
+            className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[11px] transition sm:px-2 ${
+              zoomPickerOpen || uiZoom !== UI_ZOOM_DEFAULT
+                ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-sky-500/40 hover:text-slate-100"
+            }`}
+            title={
+              isEn
+                ? `Global Interface Zoom (${uiZoom}%)`
+                : `整体放大 / 界面缩放（当前 ${uiZoom}%）`
+            }
+          >
+            {uiZoom < UI_ZOOM_DEFAULT ? (
+              <ZoomOut className="h-3 w-3 shrink-0" />
+            ) : (
+              <ZoomIn className="h-3 w-3 shrink-0" />
+            )}
+            <span
+              className={`font-mono text-[10px] sm:text-[11px] ${
+                uiZoom === UI_ZOOM_DEFAULT ? "hidden sm:inline" : "inline"
+              }`}
+            >
+              {uiZoom}%
+            </span>
+          </button>
+
+          {zoomPickerOpen && (
+            <div className="docrun-popover docrun-menu-pop fixed right-2 top-[calc(2.5rem+0.35rem)] z-50 w-[min(17.5rem,calc(100vw-1rem))] max-h-[calc(100dvh-4rem)] overflow-y-auto rounded-xl border border-slate-700/80 p-3 backdrop-blur">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                  <ZoomIn className="h-3.5 w-3.5 text-sky-400" />
+                  <span>{isEn ? "Global Zoom" : "整体放大 / 缩放"}</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
+                    {uiZoom}%
+                  </span>
+                  {uiZoom !== UI_ZOOM_DEFAULT && (
+                    <button
+                      type="button"
+                      onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300"
+                      title={isEn ? "Reset to 100%" : "还原默认 100%"}
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      <span>{isEn ? "Reset" : "还原"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Large Touch-Friendly Stepper Row */}
+              <div className="mb-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={uiZoom <= UI_ZOOM_MIN}
+                  onClick={() => adjustZoom(-10)}
+                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 active:bg-sky-500/20 disabled:opacity-40"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                  <span>{isEn ? "Zoom Out" : "缩小"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
+                  className="rounded-lg border border-slate-800 bg-slate-950/90 px-2.5 py-2 font-mono text-xs font-semibold text-slate-200 hover:border-sky-500/40 hover:text-sky-300"
+                  title={isEn ? "Tap to reset to 100%" : "点击还原 100%"}
+                >
+                  100%
+                </button>
+                <button
+                  type="button"
+                  disabled={uiZoom >= UI_ZOOM_MAX}
+                  onClick={() => adjustZoom(10)}
+                  className="flex items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 active:bg-sky-500/35 disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{isEn ? "Zoom In" : "放大"}</span>
+                </button>
+              </div>
+
+              {/* Fine-Grained Range Slider */}
+              <div className="mb-2.5 flex items-center gap-2 px-0.5">
+                <span className="font-mono text-[10px] text-slate-500">
+                  {UI_ZOOM_MIN}%
+                </span>
+                <input
+                  type="range"
+                  min={UI_ZOOM_MIN}
+                  max={UI_ZOOM_MAX}
+                  step={5}
+                  value={uiZoom}
+                  onChange={(e) => setZoomPct(Number(e.target.value))}
+                  className="h-2 flex-1 cursor-pointer accent-sky-500"
+                  aria-label={isEn ? "Interface zoom percentage" : "界面缩放比例"}
+                />
+                <span className="font-mono text-[10px] text-slate-500">
+                  {UI_ZOOM_MAX}%
+                </span>
+              </div>
+
+              {/* Quick Preset Pills */}
+              <div className="grid grid-cols-4 gap-1">
+                {UI_ZOOM_PRESETS.map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    onClick={() => setZoomPct(pct)}
+                    className={`rounded-md border py-1 font-mono text-[10px] transition ${
+                      uiZoom === pct
+                        ? "border-sky-500/60 bg-sky-500/20 font-semibold text-sky-200"
+                        : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    }`}
+                  >
+                    {pct}%
+                  </button>
+                ))}
+              </div>
+
+              <div className="mt-2.5 border-t border-slate-800/80 pt-2 text-[10px] text-slate-500">
+                {isDesktopTauri
+                  ? isEn
+                    ? "Shortcuts: Ctrl+= / Ctrl+- / Ctrl+0 · Saved automatically"
+                    : "快捷键 Ctrl+= 放大 · Ctrl+- 缩小 · Ctrl+0 还原"
+                  : isEn
+                    ? "Scales entire UI, notes & reader · Saved automatically"
+                    : "同步放大菜单、笔记与阅读界面，自动保存生效"}
+              </div>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"

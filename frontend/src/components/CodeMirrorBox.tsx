@@ -274,7 +274,7 @@ const docrunTheme = EditorView.theme({
   "&": {
     backgroundColor: "transparent",
     color: "var(--color-slate-200)",
-    fontSize: "13.5px",
+    fontSize: "0.84375rem",
   },
   ".cm-content": {
     caretColor: "var(--color-sky-400)",
@@ -333,7 +333,7 @@ const docrunTheme = EditorView.theme({
   },
   ".cm-docrun-bookmark-dot": {
     color: "var(--color-sky-400)",
-    fontSize: "10px",
+    fontSize: "0.625rem",
     lineHeight: "1",
     display: "inline-flex",
     alignItems: "center",

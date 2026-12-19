@@ -55,6 +55,29 @@ body,
   color: var(--color-slate-100);
 }
 
+/* Mobile / tablet / web global CSS zoom: scale arbitrary pixel text utilities cleanly with root rem */
+html[data-css-zoom="true"] .text-\[9px\] {
+  font-size: 0.5625rem;
+}
+html[data-css-zoom="true"] .text-\[10px\] {
+  font-size: 0.625rem;
+}
+html[data-css-zoom="true"] .text-\[11px\] {
+  font-size: 0.6875rem;
+}
+html[data-css-zoom="true"] .text-\[11\.5px\] {
+  font-size: 0.71875rem;
+}
+html[data-css-zoom="true"] .text-\[12px\] {
+  font-size: 0.75rem;
+}
+html[data-css-zoom="true"] .text-\[12\.5px\] {
+  font-size: 0.78125rem;
+}
+html[data-css-zoom="true"] .text-\[13px\] {
+  font-size: 0.8125rem;
+}
+
 code,
 pre,
 kbd,

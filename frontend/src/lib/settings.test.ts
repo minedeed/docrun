@@ -1,0 +1,65 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  applyTypographyToDocument,
+  clampUiZoom,
+  DEFAULT_APP_SETTINGS,
+  loadInitialSettings,
+  persistSettings,
+  stepUiZoom,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+} from "./settings";
+
+describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    document.documentElement.removeAttribute("style");
+    document.documentElement.removeAttribute("data-css-zoom");
+  });
+
+  it("clamps and steps zoom within 75% - 200%", () => {
+    expect(clampUiZoom(50)).toBe(UI_ZOOM_MIN);
+    expect(clampUiZoom(125)).toBe(125);
+    expect(clampUiZoom(250)).toBe(UI_ZOOM_MAX);
+    expect(clampUiZoom(Number.NaN)).toBe(UI_ZOOM_DEFAULT);
+
+    expect(stepUiZoom(100, 10)).toBe(110);
+    expect(stepUiZoom(195, 10)).toBe(UI_ZOOM_MAX);
+    expect(stepUiZoom(80, -10)).toBe(UI_ZOOM_MIN);
+  });
+
+  it("persists and loads zoomed settings up to 200%", () => {
+    persistSettings({ ...DEFAULT_APP_SETTINGS, uiZoom: 180 });
+    expect(loadInitialSettings().uiZoom).toBe(180);
+
+    localStorage.setItem("docrun_app_settings_v1", JSON.stringify({ uiZoom: 300 }));
+    expect(loadInitialSettings().uiZoom).toBe(200);
+  });
+
+  it("applies root rem zoom, data-css-zoom, and rem prose size for mobile/web environments", () => {
+    applyTypographyToDocument({
+      ...DEFAULT_APP_SETTINGS,
+      uiZoom: 150,
+      fontSize: 16,
+    });
+    const root = document.documentElement;
+    expect(root.style.fontSize).toBe("24px");
+    expect(root.getAttribute("data-css-zoom")).toBe("true");
+    expect(root.style.getPropertyValue("--docrun-ui-zoom")).toBe("1.5");
+    expect(root.style.getPropertyValue("--docrun-css-zoom")).toBe("1.5");
+    expect(root.style.getPropertyValue("--docrun-font-size")).toBe("1rem");
+
+    applyTypographyToDocument({
+      ...DEFAULT_APP_SETTINGS,
+      uiZoom: 100,
+      fontSize: 15,
+    });
+    expect(root.style.fontSize).toBe("");
+    expect(root.hasAttribute("data-css-zoom")).toBe(false);
+    expect(root.style.getPropertyValue("--docrun-ui-zoom")).toBe("1");
+    expect(root.style.getPropertyValue("--docrun-css-zoom")).toBe("1");
+    expect(root.style.getPropertyValue("--docrun-font-size")).toBe("0.9375rem");
+  });
+});

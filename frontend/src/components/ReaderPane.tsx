@@ -252,6 +252,7 @@ const ReaderPane = memo(function ReaderPane({
     };
   }, [themeMenuOpen]);
   const [fontSize, setFontSize] = useState(15);
+  const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
   const isEinkTheme = theme === "eink" || isEinkEdition();
   const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
   const isEink = isEinkTheme && einkNavMode === "paginated";
@@ -495,6 +496,7 @@ const ReaderPane = memo(function ReaderPane({
     article?.meta.id,
     fontSize,
     lineHeight,
+    uiZoom,
     einkViewportSize.w,
     einkViewportSize.h,
     recomputeEinkArticlePages,
@@ -3394,7 +3396,7 @@ const ReaderSegmentsBody = memo(function ReaderSegmentsBody({
   onAppendToNote: (markdownSnippet: string) => void;
 }) {
   return (
-    <div style={{ fontSize: `${fontSize}px` }}>
+    <div style={{ fontSize: `${fontSize / 16}rem` }}>
       {segments.map((seg) =>
         seg.type === "html" ? (
           <div

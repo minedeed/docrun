@@ -210,7 +210,7 @@ function buildShadowBookStyles(params: {
   will-change: ${noMotion ? "auto" : "transform"};
   background-color: transparent !important;
   color: ${pal.fg} !important;
-  font-size: ${fontSize}px !important;
+  font-size: ${fontSize / 16}rem !important;
   line-height: ${lineHeight} !important;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Serif CJK SC", "Microsoft YaHei", serif;
   -webkit-font-smoothing: antialiased;
@@ -244,7 +244,7 @@ function buildShadowBookStyles(params: {
   box-sizing: border-box !important;
   background-color: transparent !important;
   color: ${pal.fg} !important;
-  font-size: ${fontSize}px !important;
+  font-size: ${fontSize / 16}rem !important;
   line-height: ${lineHeight} !important;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Serif CJK SC", "Microsoft YaHei", serif;
   -webkit-font-smoothing: antialiased;
@@ -550,6 +550,7 @@ export default function EbookReaderView({
   const [chromeHidden, setChromeHidden] = useState(false);
   const isEink = theme === "eink" || isEinkEdition();
   const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
+  const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
   const einkPaginated = isEink && einkNavMode === "paginated";
   const [shelfPage, setShelfPage] = useState(0);
   const wheelCooldownRef = useRef<number>(0);
@@ -1290,6 +1291,7 @@ export default function EbookReaderView({
     theme,
     fontSize,
     lineHeight,
+    uiZoom,
     viewportSize.w,
     viewportSize.h,
     handleInternalHref,

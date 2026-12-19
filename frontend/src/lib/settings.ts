@@ -1,4 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isMobilePlatform } from "./ipc";
+
+export const UI_ZOOM_MIN = 75;
+export const UI_ZOOM_MAX = 200;
+export const UI_ZOOM_DEFAULT = 100;
+export const UI_ZOOM_PRESETS = [85, 100, 115, 125, 140, 160, 180, 200] as const;
+
+export function clampUiZoom(pct: number): number {
+  if (!Number.isFinite(pct)) return UI_ZOOM_DEFAULT;
+  return Math.round(Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, pct)));
+}
+
+export function stepUiZoom(current: number, delta: number): number {
+  return clampUiZoom(current + delta);
+}
 
 export type AppLanguage = "zh-CN" | "en";
 export type EinkNavMode = "paginated" | "scroll";
@@ -251,7 +266,7 @@ export function loadInitialSettings(): AppSettings {
     return {
       ...DEFAULT_APP_SETTINGS,
       ...parsed,
-      uiZoom: clampNumber(parsed.uiZoom ?? DEFAULT_APP_SETTINGS.uiZoom, 75, 150),
+      uiZoom: clampUiZoom(parsed.uiZoom ?? DEFAULT_APP_SETTINGS.uiZoom),
       fontSize: clampNumber(parsed.fontSize ?? DEFAULT_APP_SETTINGS.fontSize, 13, 22),
       lineHeight: clampNumber(
         parsed.lineHeight ?? DEFAULT_APP_SETTINGS.lineHeight,
@@ -364,7 +379,18 @@ function isTauriDesktopEnv(): boolean {
   );
 }
 
-/** Apply typography, fonts, and UI zoom directly to `<html>` (and native WebView zoom in Tauri). */
+function applyCssRootZoom(root: HTMLElement, zoomPct: number, factor: number): void {
+  root.style.setProperty("--docrun-css-zoom", String(factor));
+  if (zoomPct === UI_ZOOM_DEFAULT) {
+    root.style.fontSize = "";
+    root.removeAttribute("data-css-zoom");
+  } else {
+    root.style.fontSize = `${factor * 16}px`;
+    root.setAttribute("data-css-zoom", "true");
+  }
+}
+
+/** Apply typography, fonts, and UI zoom directly to `<html>` (and native WebView zoom on desktop Tauri). */
 export function applyTypographyToDocument(settings: AppSettings): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -375,29 +401,33 @@ export function applyTypographyToDocument(settings: AppSettings): void {
   root.style.setProperty("--docrun-ui-font", uiStack);
   root.style.setProperty("--docrun-code-font", codeStack);
   root.style.setProperty("--docrun-prose-font", proseStack);
-  root.style.setProperty("--docrun-font-size", `${settings.fontSize}px`);
+  // Express prose base font-size in rem so mobile/tablet CSS root zoom scales prose seamlessly
+  // while remaining exact `settings.fontSize` px at 100% or under native desktop WebView zoom.
+  root.style.setProperty("--docrun-font-size", `${settings.fontSize / 16}rem`);
   root.style.setProperty("--docrun-line-height", String(settings.lineHeight));
   root.style.setProperty(
     "--docrun-prose-max-width",
     WIDTH_MAP[settings.contentWidth] ?? "768px"
   );
 
-  const zoomPct = clampNumber(settings.uiZoom ?? 100, 75, 150);
+  const zoomPct = clampUiZoom(settings.uiZoom ?? UI_ZOOM_DEFAULT);
   const factor = zoomPct / 100;
   root.style.setProperty("--docrun-ui-zoom", String(factor));
 
-  if (isTauriDesktopEnv()) {
+  if (isTauriDesktopEnv() && !isMobilePlatform()) {
     void invoke<number>("set_ui_zoom", { factor })
       .then(() => {
         // Native WebView zoom handles full-window scaling crisply; keep root rem at 16px.
         root.style.fontSize = "";
+        root.style.setProperty("--docrun-css-zoom", "1");
+        root.removeAttribute("data-css-zoom");
       })
       .catch(() => {
-        // Fallback when running against an older backend binary before restart
-        root.style.fontSize = zoomPct === 100 ? "" : `${factor * 16}px`;
+        // Fallback when running on mobile or against an older backend binary
+        applyCssRootZoom(root, zoomPct, factor);
       });
   } else {
-    root.style.fontSize = zoomPct === 100 ? "" : `${factor * 16}px`;
+    applyCssRootZoom(root, zoomPct, factor);
   }
 }
 

@@ -2036,7 +2036,7 @@ async fn list_system_fonts() -> Result<Vec<SystemFontInfo>, String> {
 
 #[tauri::command]
 fn set_ui_zoom(window: WebviewWindow, factor: f64) -> Result<f64, String> {
-    let _clamped = factor.clamp(0.75, 1.5);
+    let _clamped = factor.clamp(0.75, 2.0);
     #[cfg(not(mobile))]
     {
         window
