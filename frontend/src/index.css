@@ -1428,6 +1428,42 @@ html[data-theme="eink"] .docrun-popover {
   background-color: #ffffff !important;
 }
 
+/* E-Ink maps slate-800/700/600 to near-black so they read as crisp BORDERS, but the same
+   tokens are also used as BACKGROUNDS for buttons, kbd badges, tags, and hover/tap states
+   whose text (slate-200/300/400) is also black -> black-on-black. Remap those background
+   utilities to light grays (touch devices keep :hover after a tap, so cover hover too). */
+html[data-theme="eink"] .bg-slate-800,
+html[data-theme="eink"] .bg-slate-800\/70,
+html[data-theme="eink"] .bg-slate-800\/80,
+html[data-theme="eink"] .bg-slate-800\/90,
+html[data-theme="eink"] .hover\:bg-slate-800:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/70:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/60:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/50:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/40:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/35:hover,
+html[data-theme="eink"] .hover\:bg-slate-800\/30:hover,
+html[data-theme="eink"] .active\:bg-slate-800:active,
+html[data-theme="eink"] .focus\:bg-slate-800:focus {
+  background-color: #e6e6e6;
+}
+
+html[data-theme="eink"] .bg-slate-700,
+html[data-theme="eink"] .hover\:bg-slate-700:hover {
+  background-color: #d4d4d4;
+}
+
+html[data-theme="eink"] .bg-slate-600,
+html[data-theme="eink"] .bg-slate-600\/80 {
+  background-color: #bdbdbd;
+}
+
+/* Keep 1px divider rules dark so they stay visible on E-Ink */
+html[data-theme="eink"] .w-px.bg-slate-800,
+html[data-theme="eink"] .h-px.bg-slate-800 {
+  background-color: #222222;
+}
+
 html[data-theme="eink"] .docrun-prose,
 html[data-theme="eink"] .docrun-reader-prose {
   color: #000000 !important;
