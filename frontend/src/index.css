@@ -1327,6 +1327,7 @@ html[data-theme="eink"] {
 html[data-eink="true"],
 html[data-theme="eink"] {
   scroll-behavior: auto !important;
+  overscroll-behavior: none !important;
 }
 
 html[data-eink="true"] *,
@@ -1348,7 +1349,32 @@ html[data-theme="eink"] *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   scroll-behavior: auto !important;
+  overscroll-behavior: none !important;
   will-change: auto !important;
+}
+
+.docrun-eink-paginated-article h1,
+.docrun-eink-paginated-article h2,
+.docrun-eink-paginated-article h3,
+.docrun-eink-paginated-article h4 {
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.docrun-eink-paginated-article pre,
+.docrun-eink-paginated-article blockquote,
+.docrun-eink-paginated-article figure,
+.docrun-eink-paginated-article table,
+.docrun-eink-paginated-article img {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.docrun-eink-paginated-article img {
+  max-width: 100% !important;
+  max-height: var(--docrun-eink-img-max-h, 360px) !important;
+  height: auto !important;
+  object-fit: contain;
 }
 
 html[data-eink="true"] button:not(:disabled):active,

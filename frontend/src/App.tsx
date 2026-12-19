@@ -8,6 +8,7 @@ import {
   Calendar,
   Check,
   CheckCheck,
+  ChevronLeft,
   ChevronRight,
   Code2,
   Columns2,
@@ -488,6 +489,35 @@ export default function App() {
       return true;
     });
   }, [sidebarRss.items, sidebarRssFeedId, sidebarRssUnreadOnly]);
+
+  const isEinkUi = appTheme === "eink" || isEinkEdition();
+  const [sidebarRssPage, setSidebarRssPage] = useState(0);
+  const [sidebarBooksPage, setSidebarBooksPage] = useState(0);
+  const sidebarWheelCooldownRef = useRef<number>(0);
+  const sidebarRssPageSize = 6;
+  const sidebarRssTotalPages = Math.max(
+    1,
+    Math.ceil(visibleSidebarRssItems.length / sidebarRssPageSize)
+  );
+  const sidebarBooksPageSize = 6;
+  const sidebarBooksTotalPages = Math.max(
+    1,
+    Math.ceil(sidebarBooks.length / sidebarBooksPageSize)
+  );
+
+  useEffect(() => {
+    setSidebarRssPage(0);
+  }, [sidebarRssFeedId, sidebarRssUnreadOnly]);
+
+  useEffect(() => {
+    setSidebarRssPage((p) => Math.min(p, Math.max(0, sidebarRssTotalPages - 1)));
+  }, [sidebarRssTotalPages]);
+
+  useEffect(() => {
+    setSidebarBooksPage((p) =>
+      Math.min(p, Math.max(0, sidebarBooksTotalPages - 1))
+    );
+  }, [sidebarBooksTotalPages]);
 
   const refreshSidebarBooks = useCallback(async () => {
     try {
@@ -3036,7 +3066,27 @@ export default function App() {
               )}
 
               {/* RSS Articles List */}
-              <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+              <div
+                onWheel={(e) => {
+                  if (!isEinkUi || sidebarRssTotalPages <= 1 || Math.abs(e.deltaY) < 12)
+                    return;
+                  const now = Date.now();
+                  if (now - sidebarWheelCooldownRef.current < 150) return;
+                  sidebarWheelCooldownRef.current = now;
+                  setSidebarRssPage((p) =>
+                    Math.max(
+                      0,
+                      Math.min(
+                        sidebarRssTotalPages - 1,
+                        p + (e.deltaY > 0 ? 1 : -1)
+                      )
+                    )
+                  );
+                }}
+                className={`min-h-0 flex-1 px-2 py-2 ${
+                  isEinkUi ? "overflow-hidden" : "overflow-y-auto"
+                }`}
+              >
                 {sidebarRss.feeds.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
                     <Rss className="mb-2 h-7 w-7 text-amber-400/50" />
@@ -3061,7 +3111,13 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {visibleSidebarRssItems.slice(0, 150).map((item) => {
+                    {(isEinkUi
+                      ? visibleSidebarRssItems.slice(
+                          sidebarRssPage * sidebarRssPageSize,
+                          (sidebarRssPage + 1) * sidebarRssPageSize
+                        )
+                      : visibleSidebarRssItems.slice(0, 150)
+                    ).map((item) => {
                       const isActive = item.id === activeRssItemId && showReader;
                       return (
                         <button
@@ -3105,6 +3161,35 @@ export default function App() {
                   </div>
                 )}
               </div>
+              {isEinkUi && visibleSidebarRssItems.length > sidebarRssPageSize && (
+                <div className="flex shrink-0 items-center justify-between border-t border-slate-800 px-2 py-1.5 text-[11px] text-slate-200">
+                  <button
+                    type="button"
+                    disabled={sidebarRssPage <= 0}
+                    onClick={() => setSidebarRssPage((p) => Math.max(0, p - 1))}
+                    className="inline-flex items-center gap-0.5 rounded border border-slate-700 px-2 py-0.5 disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                    <span>上页</span>
+                  </button>
+                  <span className="font-mono text-[10px]">
+                    {sidebarRssPage + 1}/{sidebarRssTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={sidebarRssPage >= sidebarRssTotalPages - 1}
+                    onClick={() =>
+                      setSidebarRssPage((p) =>
+                        Math.min(sidebarRssTotalPages - 1, p + 1)
+                      )
+                    }
+                    className="inline-flex items-center gap-0.5 rounded border border-slate-700 px-2 py-0.5 disabled:opacity-35"
+                  >
+                    <span>下页</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
             </div>
           ) : sidebarTab === "books" ? (
             <div className="flex min-h-0 flex-1 flex-col">
@@ -3128,7 +3213,27 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+              <div
+                onWheel={(e) => {
+                  if (!isEinkUi || sidebarBooksTotalPages <= 1 || Math.abs(e.deltaY) < 12)
+                    return;
+                  const now = Date.now();
+                  if (now - sidebarWheelCooldownRef.current < 150) return;
+                  sidebarWheelCooldownRef.current = now;
+                  setSidebarBooksPage((p) =>
+                    Math.max(
+                      0,
+                      Math.min(
+                        sidebarBooksTotalPages - 1,
+                        p + (e.deltaY > 0 ? 1 : -1)
+                      )
+                    )
+                  );
+                }}
+                className={`min-h-0 flex-1 px-2 py-2 ${
+                  isEinkUi ? "overflow-hidden" : "overflow-y-auto"
+                }`}
+              >
                 {sidebarBooks.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
                     <BookOpen className="mb-2 h-7 w-7 text-emerald-400/50" />
@@ -3139,7 +3244,13 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {sidebarBooks.map((book) => {
+                    {(isEinkUi
+                      ? sidebarBooks.slice(
+                          sidebarBooksPage * sidebarBooksPageSize,
+                          (sidebarBooksPage + 1) * sidebarBooksPageSize
+                        )
+                      : sidebarBooks
+                    ).map((book) => {
                       const isActive = book.id === activeBookId && showReader;
                       const overallPct =
                         book.chapter_count > 0
@@ -3217,6 +3328,35 @@ export default function App() {
                   </div>
                 )}
               </div>
+              {isEinkUi && sidebarBooks.length > sidebarBooksPageSize && (
+                <div className="flex shrink-0 items-center justify-between border-t border-slate-800 px-2 py-1.5 text-[11px] text-slate-200">
+                  <button
+                    type="button"
+                    disabled={sidebarBooksPage <= 0}
+                    onClick={() => setSidebarBooksPage((p) => Math.max(0, p - 1))}
+                    className="inline-flex items-center gap-0.5 rounded border border-slate-700 px-2 py-0.5 disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                    <span>上页</span>
+                  </button>
+                  <span className="font-mono text-[10px]">
+                    {sidebarBooksPage + 1}/{sidebarBooksTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={sidebarBooksPage >= sidebarBooksTotalPages - 1}
+                    onClick={() =>
+                      setSidebarBooksPage((p) =>
+                        Math.min(sidebarBooksTotalPages - 1, p + 1)
+                      )
+                    }
+                    className="inline-flex items-center gap-0.5 rounded border border-slate-700 px-2 py-0.5 disabled:opacity-35"
+                  >
+                    <span>下页</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <>

@@ -540,14 +540,16 @@ export default function EbookReaderView({
   const [chapterError, setChapterError] = useState<string | null>(null);
   const [tocOpen, setTocOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
+  const isEink = theme === "eink" || isEinkEdition();
+  const [shelfPage, setShelfPage] = useState(0);
+  const wheelCooldownRef = useRef<number>(0);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
-    if (typeof localStorage === "undefined") {
-      return isEinkEdition() ? "paginated" : "scroll";
-    }
+    if (theme === "eink" || isEinkEdition()) return "paginated";
+    if (typeof localStorage === "undefined") return "scroll";
     const saved = localStorage.getItem("docrun_ebook_mode_v1");
     if (saved === "paginated") return "paginated";
     if (saved === "scroll") return "scroll";
-    return isEinkEdition() ? "paginated" : "scroll";
+    return "scroll";
   });
   const [autoScrollOn, setAutoScrollOn] = useState(false);
   const [autoScrollSpeed, setAutoScrollSpeed] = useState<number>(() => {
@@ -672,14 +674,31 @@ export default function EbookReaderView({
     [putChapterCache]
   );
 
+  // E-Ink skin / DocRun Ink strictly uses instant page-turning (no scrolling or scroll animations)
   useEffect(() => {
-    if (typeof localStorage !== "undefined") {
+    if (isEink) {
+      setReadMode("paginated");
+      setAutoScrollOn(false);
+    }
+  }, [isEink]);
+
+  useEffect(() => {
+    if (!isEink && typeof localStorage !== "undefined") {
       localStorage.setItem("docrun_ebook_mode_v1", readMode);
     }
     if (readMode !== "scroll") {
       setAutoScrollOn(false);
     }
-  }, [readMode]);
+  }, [readMode, isEink]);
+
+  const einkShelfPageSize = 6;
+  const shelfTotalPages = Math.max(
+    1,
+    Math.ceil(books.length / einkShelfPageSize)
+  );
+  useEffect(() => {
+    setShelfPage((p) => Math.min(p, Math.max(0, shelfTotalPages - 1)));
+  }, [shelfTotalPages]);
 
   useEffect(() => {
     if (typeof localStorage !== "undefined") {
@@ -1444,10 +1463,13 @@ export default function EbookReaderView({
           icon: <ChevronRight className="h-3.5 w-3.5" />,
           disabled:
             readModeRef.current === "scroll" && cur >= book.chapter_count - 1,
-          dividerAfter: true,
+          dividerAfter: !isEink,
           onClick: () => handleTurnPage(1),
-        },
-        {
+        }
+      );
+
+      if (!isEink) {
+        items.push({
           id: "ebook-mode",
           label:
             readModeRef.current === "scroll"
@@ -1461,8 +1483,8 @@ export default function EbookReaderView({
             ),
           onClick: () =>
             setReadMode((m) => (m === "scroll" ? "paginated" : "scroll")),
-        }
-      );
+        });
+      }
 
       if (readModeRef.current === "scroll") {
         items.push({
@@ -1555,6 +1577,12 @@ export default function EbookReaderView({
 
   // --- VIEW 1: BOOKSHELF ---
   if (!activeBook) {
+    const displayedBooks = isEink
+      ? books.slice(
+          shelfPage * einkShelfPageSize,
+          (shelfPage + 1) * einkShelfPageSize
+        )
+      : books;
     return (
       <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
         <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/60 px-3.5 py-2.5">
@@ -1579,7 +1607,21 @@ export default function EbookReaderView({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-3.5">
+        <div
+          onWheel={(e) => {
+            if (!isEink || shelfTotalPages <= 1) return;
+            if (Math.abs(e.deltaY) < 12) return;
+            const now = Date.now();
+            if (now - wheelCooldownRef.current < 160) return;
+            wheelCooldownRef.current = now;
+            setShelfPage((p) =>
+              Math.max(0, Math.min(shelfTotalPages - 1, p + (e.deltaY > 0 ? 1 : -1)))
+            );
+          }}
+          className={`flex-1 p-3.5 ${
+            isEink ? "overflow-hidden" : "overflow-y-auto"
+          }`}
+        >
           {books.length === 0 ? (
             <div className="mx-auto flex max-w-sm flex-col items-center justify-center py-12 text-center">
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
@@ -1589,7 +1631,9 @@ export default function EbookReaderView({
                 原版电子书直读
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                直接保留 EPUB / AZW3 / MOBI 原文件与原书 CSS 排版，按章瞬间加载，支持跨章节无缝连续滚动、自动滚屏、左右翻页、进度续读和划词摘录到笔记。
+                {isEink
+                  ? "水墨翻页模式：保留 EPUB / AZW3 / MOBI 原版排版，无动画、无滚动残影，支持点击边缘、音量键与方向键瞬时翻页。"
+                  : "直接保留 EPUB / AZW3 / MOBI 原文件与原书 CSS 排版，按章瞬间加载，支持跨章节无缝连续滚动、自动滚屏、左右翻页、进度续读和划词摘录到笔记。"}
               </p>
               <button
                 type="button"
@@ -1603,7 +1647,7 @@ export default function EbookReaderView({
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-2 xl:grid-cols-3">
-              {books.map((book) => {
+              {displayedBooks.map((book) => {
                 const overallPct =
                   book.chapter_count > 0
                     ? Math.min(
@@ -1700,6 +1744,33 @@ export default function EbookReaderView({
             </div>
           )}
         </div>
+        {isEink && books.length > einkShelfPageSize && (
+          <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
+            <button
+              type="button"
+              disabled={shelfPage <= 0}
+              onClick={() => setShelfPage((p) => Math.max(0, p - 1))}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </button>
+            <span className="font-mono text-[11px]">
+              第 {shelfPage + 1} / {shelfTotalPages} 页
+            </span>
+            <button
+              type="button"
+              disabled={shelfPage >= shelfTotalPages - 1}
+              onClick={() =>
+                setShelfPage((p) => Math.min(shelfTotalPages - 1, p + 1))
+              }
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1828,34 +1899,44 @@ export default function EbookReaderView({
               </button>
             </div>
           )}
-          <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
-            <button
-              type="button"
-              onClick={() => setReadMode("scroll")}
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
-                readMode === "scroll"
-                  ? "bg-sky-500/20 text-sky-300"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-              title="跨章节上下无缝连续滚动阅读"
-            >
-              <ScrollText className="h-3 w-3" />
-              <span>滚动</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setReadMode("paginated")}
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
-                readMode === "paginated"
-                  ? "bg-sky-500/20 text-sky-300"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-              title="左右分栏翻页阅读（支持点击边缘、滑动或方向键）"
+          {isEink ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-200"
+              title="水墨屏模式已锁定瞬时翻页（禁用滚动与动画）"
             >
               <Columns2 className="h-3 w-3" />
-              <span>翻页</span>
-            </button>
-          </div>
+              <span>水墨翻页</span>
+            </span>
+          ) : (
+            <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
+              <button
+                type="button"
+                onClick={() => setReadMode("scroll")}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                  readMode === "scroll"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+                title="跨章节上下无缝连续滚动阅读"
+              >
+                <ScrollText className="h-3 w-3" />
+                <span>滚动</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setReadMode("paginated")}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                  readMode === "paginated"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+                title="左右分栏翻页阅读（支持点击边缘、滑动或方向键）"
+              >
+                <Columns2 className="h-3 w-3" />
+                <span>翻页</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1882,7 +1963,16 @@ export default function EbookReaderView({
             );
           }}
           onWheel={(e) => {
-            if (readMode !== "scroll") return;
+            if (readMode === "paginated") {
+              if (Math.abs(e.deltaY) < 10 && Math.abs(e.deltaX) < 10) return;
+              const now = Date.now();
+              if (now - wheelCooldownRef.current < 150) return;
+              wheelCooldownRef.current = now;
+              const delta =
+                Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+              handleTurnPage(delta > 0 ? 1 : -1);
+              return;
+            }
             // Scrolling up right at top seamlessly pulls in the previous chapter
             if (e.deltaY < 0 && e.currentTarget.scrollTop <= 24) {
               void prependPrevChapter();
@@ -1934,8 +2024,13 @@ export default function EbookReaderView({
           }}
           style={{
             backgroundColor: pal.bg,
-            WebkitOverflowScrolling: "touch",
-            touchAction: readMode === "scroll" ? "pan-y" : "pan-x",
+            WebkitOverflowScrolling: isEink ? "auto" : "touch",
+            touchAction:
+              isEink
+                ? "manipulation"
+                : readMode === "scroll"
+                  ? "pan-y"
+                  : "pan-x",
           }}
           className={`min-h-0 flex-1 ${
             readMode === "scroll"

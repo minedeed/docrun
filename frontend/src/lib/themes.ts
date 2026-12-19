@@ -415,6 +415,21 @@ export function installEinkNoMotionRuntime(): void {
         return origElScroll.apply(this, args);
       } as typeof Element.prototype.scroll;
     }
+
+    const origElScrollBy = Element.prototype.scrollBy as (
+      ...a: unknown[]
+    ) => void;
+    if (typeof origElScrollBy === "function") {
+      Element.prototype.scrollBy = function (
+        this: Element,
+        ...args: unknown[]
+      ) {
+        if (args.length === 1 && typeof args[0] === "object") {
+          return origElScrollBy.call(this, normalizeOpts(args[0]));
+        }
+        return origElScrollBy.apply(this, args);
+      } as typeof Element.prototype.scrollBy;
+    }
   }
 
   const origWinScrollTo = window.scrollTo as (...a: unknown[]) => void;
@@ -425,6 +440,16 @@ export function installEinkNoMotionRuntime(): void {
       }
       return origWinScrollTo.apply(window, args);
     } as typeof window.scrollTo;
+  }
+
+  const origWinScrollBy = window.scrollBy as (...a: unknown[]) => void;
+  if (typeof origWinScrollBy === "function") {
+    window.scrollBy = function (...args: unknown[]) {
+      if (args.length === 1 && typeof args[0] === "object") {
+        return origWinScrollBy.call(window, normalizeOpts(args[0]));
+      }
+      return origWinScrollBy.apply(window, args);
+    } as typeof window.scrollBy;
   }
 }
 

@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   AppWindow,
   ArrowLeft,
@@ -9,6 +17,8 @@ import {
   BookPlus,
   Check,
   CheckCheck,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -87,7 +97,12 @@ import {
   segmentArticleHtml,
 } from "../lib/reader";
 import { useDocRunStore } from "../store/docrunStore";
-import { APP_THEMES, THEME_BY_ID, type AppTheme } from "../lib/themes";
+import {
+  APP_THEMES,
+  isEinkEdition,
+  THEME_BY_ID,
+  type AppTheme,
+} from "../lib/themes";
 import { CURATED_RSS_PRESETS, RSS_PRESET_TAGS } from "../lib/rssPresets";
 import ReaderCodeCard from "./ReaderCodeCard";
 
@@ -236,6 +251,23 @@ const ReaderPane = memo(function ReaderPane({
     };
   }, [themeMenuOpen]);
   const [fontSize, setFontSize] = useState(15);
+  const isEink = theme === "eink" || isEinkEdition();
+  const [einkViewportSize, setEinkViewportSize] = useState<{
+    w: number;
+    h: number;
+  }>({ w: 600, h: 640 });
+  const [einkPage, setEinkPage] = useState(0);
+  const [einkTotalPages, setEinkTotalPages] = useState(1);
+  const [einkRssPage, setEinkRssPage] = useState(0);
+  const [einkPresetPage, setEinkPresetPage] = useState(0);
+  const [einkLibraryPage, setEinkLibraryPage] = useState(0);
+  const einkPageRef = useRef(0);
+  einkPageRef.current = einkPage;
+  const einkTotalPagesRef = useRef(1);
+  einkTotalPagesRef.current = einkTotalPages;
+  const einkTouchRef = useRef<{ x: number; y: number } | null>(null);
+  const einkWheelCooldownRef = useRef<number>(0);
+  const einkPendingRestoreRef = useRef<number | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const progressLabelRef = useRef<HTMLSpanElement | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
@@ -351,22 +383,171 @@ const ReaderPane = memo(function ReaderPane({
     }
   };
 
+  const saveArticleProgressRatio = useCallback(
+    (articleId: string, ratio: number) => {
+      const clamped = Math.min(1, Math.max(0, ratio));
+      updateProgressDom(Math.round(clamped * 100));
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+      }
+      scrollSaveTimerRef.current = window.setTimeout(() => {
+        try {
+          localStorage.setItem(
+            `${PROGRESS_STORAGE_PREFIX}${articleId}`,
+            clamped.toFixed(4)
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }, 300);
+    },
+    []
+  );
+
+  const goToEinkArticlePage = useCallback(
+    (nextPageIdx: number) => {
+      const total = Math.max(1, einkTotalPagesRef.current);
+      const clamped = Math.max(0, Math.min(total - 1, nextPageIdx));
+      setEinkPage(clamped);
+      einkPageRef.current = clamped;
+      if (article) {
+        const ratio = total <= 1 ? 0 : clamped / (total - 1);
+        saveArticleProgressRatio(article.meta.id, ratio);
+      }
+    },
+    [article, saveArticleProgressRatio]
+  );
+
+  const turnEinkArticlePage = useCallback(
+    (delta: number) => {
+      goToEinkArticlePage(einkPageRef.current + delta);
+    },
+    [goToEinkArticlePage]
+  );
+
+  const recomputeEinkArticlePages = useCallback(() => {
+    if (!isEink || panelView !== "article") return;
+    const viewport = scrollContainerRef.current;
+    const body = articleBodyRef.current;
+    if (!viewport || !body) return;
+    const stride = Math.max(220, viewport.clientWidth);
+    const total = Math.max(
+      1,
+      Math.ceil((body.scrollWidth - 8) / Math.max(1, stride))
+    );
+    einkTotalPagesRef.current = total;
+    setEinkTotalPages(total);
+    if (einkPendingRestoreRef.current !== null) {
+      const ratio = einkPendingRestoreRef.current;
+      einkPendingRestoreRef.current = null;
+      const targetPage =
+        total <= 1 ? 0 : Math.min(total - 1, Math.max(0, Math.round(ratio * (total - 1))));
+      setEinkPage(targetPage);
+      einkPageRef.current = targetPage;
+      updateProgressDom(total <= 1 ? 0 : Math.round((targetPage / (total - 1)) * 100));
+    } else if (einkPageRef.current >= total) {
+      const clamped = Math.max(0, total - 1);
+      setEinkPage(clamped);
+      einkPageRef.current = clamped;
+      updateProgressDom(total <= 1 ? 0 : Math.round((clamped / (total - 1)) * 100));
+    }
+  }, [isEink, panelView]);
+
+  // Measure E-Ink paginated article viewport size cleanly on resize
+  useEffect(() => {
+    if (!isEink || panelView !== "article" || !article) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        setEinkViewportSize((prev) =>
+          prev.w === el.clientWidth && prev.h === el.clientHeight
+            ? prev
+            : { w: el.clientWidth, h: el.clientHeight }
+        );
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isEink, panelView, article?.meta.id]);
+
+  // Recalculate total E-Ink pages whenever article content, typography, or viewport changes
+  useEffect(() => {
+    if (!isEink || panelView !== "article" || !article) return;
+    const raf1 = window.requestAnimationFrame(() => {
+      recomputeEinkArticlePages();
+    });
+    const t1 = window.setTimeout(recomputeEinkArticlePages, 120);
+    const t2 = window.setTimeout(recomputeEinkArticlePages, 420);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [
+    isEink,
+    panelView,
+    article?.meta.id,
+    fontSize,
+    lineHeight,
+    einkViewportSize.w,
+    einkViewportSize.h,
+    recomputeEinkArticlePages,
+  ]);
+
+  // Keyboard page-turning in E-Ink RSS / Web Article view (zero animation)
+  useEffect(() => {
+    if (!isEink || panelView !== "article" || !article) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        (e.target as HTMLElement | null)?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+        e.preventDefault();
+        turnEinkArticlePage(1);
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        e.preventDefault();
+        turnEinkArticlePage(-1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isEink, panelView, article, turnEinkArticlePage]);
+
   // Hardware volume-key page jump in SimpRead article view (zero-ghosting E-Ink reading)
   useEffect(() => {
     if (panelView !== "article" || !article) return;
     return onAndroidHardwarePageTurn((delta) => {
+      if (isEink) {
+        turnEinkArticlePage(delta);
+        return;
+      }
       const el = scrollContainerRef.current;
       if (!el) return;
       const step = Math.max(120, Math.round(el.clientHeight * 0.85));
       el.scrollTop += delta * step;
     });
-  }, [panelView, article]);
+  }, [panelView, article, isEink, turnEinkArticlePage]);
 
-  // Restore saved reading scroll position when switching articles
+  // Restore saved reading position (scroll or E-Ink page) when switching articles
   useEffect(() => {
     if (!article || panelView !== "article") return;
     const key = `${PROGRESS_STORAGE_PREFIX}${article.meta.id}`;
     const savedRatio = Number(localStorage.getItem(key) || "0");
+    if (isEink) {
+      setEinkPage(0);
+      einkPageRef.current = 0;
+      einkPendingRestoreRef.current =
+        savedRatio > 0 && savedRatio <= 1 ? savedRatio : 0;
+      return;
+    }
     window.setTimeout(() => {
       const el = scrollContainerRef.current;
       if (!el) return;
@@ -378,9 +559,10 @@ const ReaderPane = memo(function ReaderPane({
         updateProgressDom(0);
       }
     }, 80);
-  }, [article?.meta.id, panelView]);
+  }, [article?.meta.id, panelView, isEink]);
 
   const handleArticleScroll = () => {
+    if (isEink) return;
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -391,22 +573,7 @@ const ReaderPane = memo(function ReaderPane({
         maxScroll > 0
           ? Math.min(1, Math.max(0, el.scrollTop / maxScroll))
           : 0;
-      updateProgressDom(Math.round(ratio * 100));
-
-      const articleId = article.meta.id;
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current);
-      }
-      scrollSaveTimerRef.current = window.setTimeout(() => {
-        try {
-          localStorage.setItem(
-            `${PROGRESS_STORAGE_PREFIX}${articleId}`,
-            ratio.toFixed(4)
-          );
-        } catch {
-          // ignore storage errors
-        }
-      }, 400);
+      saveArticleProgressRatio(article.meta.id, ratio);
     });
   };
 
@@ -520,10 +687,16 @@ const ReaderPane = memo(function ReaderPane({
         if (blobUrl) {
           imageCacheRef.current.set(src, blobUrl);
           img.src = blobUrl;
+          if (isEink) {
+            img.addEventListener("load", () => recomputeEinkArticlePages(), {
+              once: true,
+            });
+            window.setTimeout(recomputeEinkArticlePages, 80);
+          }
         }
       });
     });
-  }, [article, panelView, segments]);
+  }, [article, panelView, segments, isEink, recomputeEinkArticlePages]);
 
   const pushNavHistory = useCallback(
     (url: string) => {
@@ -1113,6 +1286,46 @@ const ReaderPane = memo(function ReaderPane({
       return true;
     });
   }, [rssPresetTag, rssPresetQuery]);
+
+  const einkRssPageSize = 6;
+  const einkRssTotalPages = Math.max(
+    1,
+    Math.ceil(visibleRssItems.length / einkRssPageSize)
+  );
+  const einkPresetPageSize = 6;
+  const einkPresetTotalPages = Math.max(
+    1,
+    Math.ceil(filteredRssPresets.length / einkPresetPageSize)
+  );
+  const einkLibraryPageSize = 7;
+  const einkLibraryTotalPages = Math.max(
+    1,
+    Math.ceil(savedList.length / einkLibraryPageSize)
+  );
+
+  useEffect(() => {
+    setEinkRssPage(0);
+  }, [selectedFeedId, rssUnreadOnly]);
+
+  useEffect(() => {
+    setEinkRssPage((p) => Math.min(p, Math.max(0, einkRssTotalPages - 1)));
+  }, [einkRssTotalPages]);
+
+  useEffect(() => {
+    setEinkPresetPage(0);
+  }, [rssPresetTag, rssPresetQuery]);
+
+  useEffect(() => {
+    setEinkPresetPage((p) =>
+      Math.min(p, Math.max(0, einkPresetTotalPages - 1))
+    );
+  }, [einkPresetTotalPages]);
+
+  useEffect(() => {
+    setEinkLibraryPage((p) =>
+      Math.min(p, Math.max(0, einkLibraryTotalPages - 1))
+    );
+  }, [einkLibraryTotalPages]);
 
   const handleRssSubscribe = async (rawUrl?: string) => {
     const target = (rawUrl ?? rssUrlInput).trim();
@@ -1898,7 +2111,27 @@ const ReaderPane = memo(function ReaderPane({
           </div>
 
           {/* RSS Items / Curated Top-RSS-List Catalog */}
-          <div className="flex-1 overflow-y-auto p-3">
+          <div
+            onWheel={(e) => {
+              if (!isEink || Math.abs(e.deltaY) < 12) return;
+              const now = Date.now();
+              if (now - einkWheelCooldownRef.current < 150) return;
+              einkWheelCooldownRef.current = now;
+              const step = e.deltaY > 0 ? 1 : -1;
+              if (rssState.feeds.length === 0 || rssShowPresets) {
+                setEinkPresetPage((p) =>
+                  Math.max(0, Math.min(einkPresetTotalPages - 1, p + step))
+                );
+              } else {
+                setEinkRssPage((p) =>
+                  Math.max(0, Math.min(einkRssTotalPages - 1, p + step))
+                );
+              }
+            }}
+            className={`flex-1 p-3 ${
+              isEink ? "overflow-hidden" : "overflow-y-auto"
+            }`}
+          >
             {rssState.feeds.length === 0 || rssShowPresets ? (
               <div className="mx-auto max-w-xl space-y-3 py-2">
                 <div className="flex items-start justify-between gap-2">
@@ -1958,7 +2191,13 @@ const ReaderPane = memo(function ReaderPane({
                 </div>
 
                 <div className="space-y-1.5">
-                  {filteredRssPresets.slice(0, rssPresetLimit).map((preset) => {
+                  {(isEink
+                    ? filteredRssPresets.slice(
+                        einkPresetPage * einkPresetPageSize,
+                        (einkPresetPage + 1) * einkPresetPageSize
+                      )
+                    : filteredRssPresets.slice(0, rssPresetLimit)
+                  ).map((preset) => {
                     const isSubscribed = subscribedRssUrlSet.has(
                       normalizeRssUrlKey(preset.url)
                     );
@@ -2009,7 +2248,7 @@ const ReaderPane = memo(function ReaderPane({
                     </div>
                   )}
 
-                  {filteredRssPresets.length > rssPresetLimit && (
+                  {!isEink && filteredRssPresets.length > rssPresetLimit && (
                     <div className="flex justify-center pt-2">
                       <button
                         type="button"
@@ -2028,7 +2267,13 @@ const ReaderPane = memo(function ReaderPane({
               </div>
             ) : (
               <div className="space-y-2">
-                {visibleRssItems.map((item) => (
+                {(isEink
+                  ? visibleRssItems.slice(
+                      einkRssPage * einkRssPageSize,
+                      (einkRssPage + 1) * einkRssPageSize
+                    )
+                  : visibleRssItems
+                ).map((item) => (
                   <div
                     key={item.id}
                     className={`group rounded-xl border p-3 transition ${
@@ -2103,6 +2348,74 @@ const ReaderPane = memo(function ReaderPane({
               </div>
             )}
           </div>
+          {isEink &&
+            (rssState.feeds.length === 0 || rssShowPresets
+              ? filteredRssPresets.length > einkPresetPageSize
+              : visibleRssItems.length > einkRssPageSize) && (
+              <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+                {rssState.feeds.length === 0 || rssShowPresets ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={einkPresetPage <= 0}
+                      onClick={() =>
+                        setEinkPresetPage((p) => Math.max(0, p - 1))
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      <span>上一页</span>
+                    </button>
+                    <span className="font-mono text-[11px]">
+                      第 {einkPresetPage + 1} / {einkPresetTotalPages} 页 · 共{" "}
+                      {filteredRssPresets.length} 个
+                    </span>
+                    <button
+                      type="button"
+                      disabled={einkPresetPage >= einkPresetTotalPages - 1}
+                      onClick={() =>
+                        setEinkPresetPage((p) =>
+                          Math.min(einkPresetTotalPages - 1, p + 1)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+                    >
+                      <span>下一页</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={einkRssPage <= 0}
+                      onClick={() => setEinkRssPage((p) => Math.max(0, p - 1))}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      <span>上一页</span>
+                    </button>
+                    <span className="font-mono text-[11px]">
+                      第 {einkRssPage + 1} / {einkRssTotalPages} 页 · 共{" "}
+                      {visibleRssItems.length} 篇
+                    </span>
+                    <button
+                      type="button"
+                      disabled={einkRssPage >= einkRssTotalPages - 1}
+                      onClick={() =>
+                        setEinkRssPage((p) =>
+                          Math.min(einkRssTotalPages - 1, p + 1)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+                    >
+                      <span>下一页</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
         </div>
       ) : panelView === "webpage" && webpageState ? (
         <div className="flex min-h-0 flex-1 flex-col bg-slate-950">
@@ -2259,53 +2572,107 @@ const ReaderPane = memo(function ReaderPane({
           )}
         </div>
       ) : panelView === "library" ? (
-        <div className="flex-1 overflow-y-auto p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              离线稍后读文章（保存于 .docrun/reader）
-            </h3>
-            <button
-              type="button"
-              onClick={() => void handleLoadDemoTutorial()}
-              className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/25"
-            >
-              + 载入示例教程
-            </button>
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div
+            onWheel={(e) => {
+              if (!isEink || einkLibraryTotalPages <= 1 || Math.abs(e.deltaY) < 12)
+                return;
+              const now = Date.now();
+              if (now - einkWheelCooldownRef.current < 150) return;
+              einkWheelCooldownRef.current = now;
+              setEinkLibraryPage((p) =>
+                Math.max(
+                  0,
+                  Math.min(einkLibraryTotalPages - 1, p + (e.deltaY > 0 ? 1 : -1))
+                )
+              );
+            }}
+            className={`flex-1 p-4 ${
+              isEink ? "overflow-hidden" : "overflow-y-auto"
+            }`}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                离线稍后读文章（保存于 .docrun/reader）
+              </h3>
+              <button
+                type="button"
+                onClick={() => void handleLoadDemoTutorial()}
+                className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/25"
+              >
+                + 载入示例教程
+              </button>
+            </div>
+            {savedList.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-500">
+                暂无离线文章，粘贴网页 URL 或载入示例教程开始体验。
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {(isEink
+                  ? savedList.slice(
+                      einkLibraryPage * einkLibraryPageSize,
+                      (einkLibraryPage + 1) * einkLibraryPageSize
+                    )
+                  : savedList
+                ).map((item) => (
+                  <li
+                    key={item.id}
+                    className="group flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 transition hover:border-slate-700"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenSaved(item.id)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate text-xs font-medium text-slate-100">
+                        {item.title}
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[11px] text-slate-500">
+                        {item.source_url}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSaved(item.id)}
+                      className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                      title="删除离线文章"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
-          {savedList.length === 0 ? (
-            <p className="py-8 text-center text-xs text-slate-500">
-              暂无离线文章，粘贴网页 URL 或载入示例教程开始体验。
-            </p>
-          ) : (
-            <ul className="space-y-2">
-              {savedList.map((item) => (
-                <li
-                  key={item.id}
-                  className="group flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 transition hover:border-slate-700"
-                >
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenSaved(item.id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="truncate text-xs font-medium text-slate-100">
-                      {item.title}
-                    </div>
-                    <div className="mt-1 truncate font-mono text-[11px] text-slate-500">
-                      {item.source_url}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteSaved(item.id)}
-                    className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                    title="删除离线文章"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </li>
-              ))}
-            </ul>
+          {isEink && savedList.length > einkLibraryPageSize && (
+            <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+              <button
+                type="button"
+                disabled={einkLibraryPage <= 0}
+                onClick={() => setEinkLibraryPage((p) => Math.max(0, p - 1))}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span>上一页</span>
+              </button>
+              <span className="font-mono text-[11px]">
+                第 {einkLibraryPage + 1} / {einkLibraryTotalPages} 页
+              </span>
+              <button
+                type="button"
+                disabled={einkLibraryPage >= einkLibraryTotalPages - 1}
+                onClick={() =>
+                  setEinkLibraryPage((p) =>
+                    Math.min(einkLibraryTotalPages - 1, p + 1)
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+              >
+                <span>下一页</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           )}
         </div>
       ) : panelView === "toc" && article ? (
@@ -2435,11 +2802,65 @@ const ReaderPane = memo(function ReaderPane({
           )}
         </div>
       ) : article ? (
+        <div className={`flex min-h-0 flex-1 flex-col ${t.bg} ${t.text}`}>
         <div
           ref={scrollContainerRef}
           data-reader-theme={theme}
           onScroll={handleArticleScroll}
-          className={`docrun-scroll-canvas flex-1 overflow-y-auto px-5 py-6 transition-colors ${t.bg} ${t.text}`}
+          onWheel={(e) => {
+            if (!isEink) return;
+            if (Math.abs(e.deltaY) < 10 && Math.abs(e.deltaX) < 10) return;
+            const now = Date.now();
+            if (now - einkWheelCooldownRef.current < 150) return;
+            einkWheelCooldownRef.current = now;
+            const delta =
+              Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+            turnEinkArticlePage(delta > 0 ? 1 : -1);
+          }}
+          onTouchStart={(e) => {
+            if (!isEink || e.touches.length !== 1) return;
+            einkTouchRef.current = {
+              x: e.touches[0].clientX,
+              y: e.touches[0].clientY,
+            };
+          }}
+          onTouchEnd={(e) => {
+            if (!isEink || !einkTouchRef.current || e.changedTouches.length !== 1) {
+              einkTouchRef.current = null;
+              return;
+            }
+            const dx = e.changedTouches[0].clientX - einkTouchRef.current.x;
+            const dy = e.changedTouches[0].clientY - einkTouchRef.current.y;
+            einkTouchRef.current = null;
+            if (Math.abs(dx) > 40 && Math.abs(dy) < 60) {
+              turnEinkArticlePage(dx < 0 ? 1 : -1);
+            }
+          }}
+          onClick={(e) => {
+            if (!isEink) return;
+            const sel = window.getSelection()?.toString().trim();
+            if (sel) return;
+            if ((e.target as HTMLElement)?.closest?.("button, a, pre, code")) {
+              return;
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+            if (relX < 0.3) {
+              turnEinkArticlePage(-1);
+            } else if (relX > 0.7) {
+              turnEinkArticlePage(1);
+            }
+          }}
+          style={
+            isEink
+              ? { touchAction: "manipulation" }
+              : undefined
+          }
+          className={`docrun-scroll-canvas min-h-0 flex-1 ${
+            isEink
+              ? "overflow-hidden p-0"
+              : "overflow-y-auto px-5 py-6 transition-colors"
+          } ${t.bg} ${t.text}`}
           onMouseUp={handleProseMouseUp}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -2642,23 +3063,53 @@ const ReaderPane = memo(function ReaderPane({
 
             items.push({
               id: "scroll-top",
-              label: "返回文章顶部",
+              label: isEink ? "回到第一页" : "返回文章顶部",
               icon: <ArrowUp className="h-3.5 w-3.5" />,
               onClick: () => {
-                scrollContainerRef.current?.scrollTo({
-                  top: 0,
-                  behavior: "smooth",
-                });
+                if (isEink) {
+                  goToEinkArticlePage(0);
+                } else {
+                  scrollContainerRef.current?.scrollTo({
+                    top: 0,
+                    behavior: "smooth",
+                  });
+                }
               },
             });
 
             setReaderCtxMenu({ x: e.clientX, y: e.clientY, items });
           }}
         >
+          {(() => {
+            const padX = einkViewportSize.w < 480 ? 18 : 32;
+            const padY = 18;
+            const colW = Math.max(220, einkViewportSize.w - padX * 2);
+            const colH = Math.max(220, einkViewportSize.h - padY * 2);
+            const colGap = padX * 2;
+            const stride = colW + colGap;
+            const einkStyle = isEink
+              ? ({
+                  height: `${colH}px`,
+                  margin: `${padY}px 0`,
+                  padding: `0 ${padX}px`,
+                  boxSizing: "border-box",
+                  columnWidth: `${colW}px`,
+                  columnGap: `${colGap}px`,
+                  columnFill: "auto",
+                  transform: `translate3d(${-einkPage * stride}px, 0, 0)`,
+                  "--docrun-eink-img-max-h": `${Math.max(180, colH - 48)}px`,
+                } as CSSProperties)
+              : undefined;
+            return (
           <article
             ref={articleBodyRef}
             onClick={handleArticleClick}
-            className="mx-auto max-w-prose"
+            style={einkStyle}
+            className={
+              isEink
+                ? "docrun-eink-paginated-article max-w-none"
+                : "mx-auto max-w-prose"
+            }
           >
             {/* Article Header */}
             <header className={`mb-5 border-b pb-4 ${t.border}`}>
@@ -2694,6 +3145,43 @@ const ReaderPane = memo(function ReaderPane({
               onAppendToNote={onAppendToNote}
             />
           </article>
+            );
+          })()}
+        </div>
+        {isEink && (
+          <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+            <button
+              type="button"
+              disabled={einkPage <= 0}
+              onClick={() => turnEinkArticlePage(-1)}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => goToEinkArticlePage(0)}
+              className="font-mono text-[11px] text-slate-300"
+              title="点击回到第 1 页（支持左右点击、方向键、滚轮与音量键翻页）"
+            >
+              第 {einkPage + 1} / {einkTotalPages} 页 ·{" "}
+              {einkTotalPages <= 1
+                ? 100
+                : Math.round((einkPage / (einkTotalPages - 1)) * 100)}
+              %
+            </button>
+            <button
+              type="button"
+              disabled={einkPage >= einkTotalPages - 1}
+              onClick={() => turnEinkArticlePage(1)}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         </div>
       ) : (
         <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
