@@ -545,7 +545,11 @@ export default function App() {
       await refreshSidebarBooks();
       setBooksRefreshNonce((n) => n + 1);
       handleOpenBookFromSidebar(book);
-      showToast(`已加入书架：《${book.title}》`);
+      showToast(
+        book.already_existed
+          ? `《${book.title}》已在书架中，已直接续读`
+          : `已加入书架：《${book.title}》`
+      );
     } catch (err) {
       showToast(`导入电子书失败：${String(err)}`);
     } finally {
@@ -1318,7 +1322,9 @@ export default function App() {
             nonce: Date.now(),
           });
           showToast(
-            `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
+            book.already_existed
+              ? `《${book.title}》已在书架中，已直接续读`
+              : `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
           );
           return;
         }
@@ -2692,7 +2698,9 @@ export default function App() {
                 nonce: Date.now(),
               });
               showToast(
-                `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
+                book.already_existed
+                  ? `《${book.title}》已在书架中，已直接续读`
+                  : `已加入书架并打开《${book.title}》（${book.format} · ${book.chapter_count} 章）`
               );
             } catch (err) {
               setErrorBanner(`导入电子书失败: ${String(err)}`);

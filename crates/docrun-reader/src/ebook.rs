@@ -1608,6 +1608,77 @@ pub struct EbookBookMeta {
     pub current_progress: f64,
     pub added_at_unix: i64,
     pub last_read_unix: i64,
+    /// Content fingerprint (`len:hash1hash2`) used to deduplicate identical book imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// True only on import return value when an identical book was already on the shelf.
+    #[serde(default)]
+    pub already_existed: bool,
+}
+
+fn compute_book_fingerprint(bytes: &[u8]) -> String {
+    // Dual independent 64-bit FNV-1a streams (forward + reverse-indexed) + exact byte length
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add((idx as u64).rotate_left(7));
+        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    format!("{}:{h1:016x}{h2:016x}", bytes.len())
+}
+
+fn find_existing_source_binary(book_dir: &Path) -> Option<PathBuf> {
+    for name in [
+        "source.epub",
+        "source.azw3",
+        "source.mobi",
+        "source.kf8",
+        "source.azw",
+        "source.prc",
+    ] {
+        let candidate = book_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_duplicate_book_on_shelf(
+    vault_root: &Path,
+    bytes: &[u8],
+    content_hash: &str,
+) -> Option<(PathBuf, EbookBookMeta)> {
+    let root = books_root_dir(vault_root);
+    let entries = fs::read_dir(&root).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || !dir.join("manifest.json").is_file() {
+            continue;
+        }
+        let Ok(mut meta) = load_book_manifest(&dir) else {
+            continue;
+        };
+        if meta.content_hash.as_deref() == Some(content_hash) {
+            return Some((dir, meta));
+        }
+        // Backward compatibility: books imported before `content_hash` was added
+        if meta.content_hash.is_none() && meta.file_size == bytes.len() as u64 {
+            if let Some(src_path) = find_existing_source_binary(&dir) {
+                if let Ok(existing_bytes) = fs::read(&src_path) {
+                    if existing_bytes == bytes {
+                        meta.content_hash = Some(content_hash.to_string());
+                        meta.already_existed = false;
+                        let _ = save_book_manifest(&dir, &meta);
+                        return Some((dir, meta));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2001,6 +2072,8 @@ fn index_epub_metadata_only(
         current_progress: 0.0,
         added_at_unix: now,
         last_read_unix: now,
+        content_hash: Some(compute_book_fingerprint(bytes)),
+        already_existed: false,
     })
 }
 
@@ -2178,6 +2251,26 @@ pub fn import_book_to_shelf(
         )));
     }
 
+    // Deduplicate identical e-book files by content fingerprint (preserving existing progress)
+    let content_hash = compute_book_fingerprint(bytes);
+    if let Some((existing_dir, mut existing)) =
+        find_duplicate_book_on_shelf(vault_root, bytes, &content_hash)
+    {
+        let now = now_unix();
+        existing.last_read_unix = now;
+        let _ = save_book_progress(
+            &existing_dir,
+            &EbookProgressState {
+                book_id: existing.id.clone(),
+                current_chapter: existing.current_chapter,
+                current_progress: existing.current_progress,
+                last_read_unix: now,
+            },
+        );
+        existing.already_existed = true;
+        return Ok(existing);
+    }
+
     let book_id = format!("book-{}", Uuid::new_v4().simple());
     let book_dir = books_root_dir(vault_root).join(&book_id);
     fs::create_dir_all(&book_dir)?;
@@ -2246,6 +2339,8 @@ pub fn import_book_to_shelf(
         current_progress: 0.0,
         added_at_unix: now,
         last_read_unix: now,
+        content_hash: Some(content_hash),
+        already_existed: false,
     };
     save_book_manifest(&book_dir, &meta)?;
     Ok(meta)
@@ -2553,5 +2648,38 @@ mod tests {
 
         delete_book_from_shelf(tmp.path(), &meta.id).unwrap();
         assert!(list_books_on_shelf(tmp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_duplicate_epub_import_deduplicates_and_preserves_progress() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let epub = build_test_epub();
+
+        let first = import_book_to_shelf(tmp.path(), &epub, "rust-async.epub").unwrap();
+        assert!(!first.already_existed);
+        assert!(first.content_hash.is_some());
+
+        // Advance progress on the first import
+        update_book_progress(tmp.path(), &first.id, 1, 0.65).unwrap();
+
+        // Re-importing the exact same EPUB (even with a different file name) should deduplicate
+        let second = import_book_to_shelf(tmp.path(), &epub, "copy-of-rust.epub").unwrap();
+        assert!(second.already_existed);
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.current_chapter, 1);
+        assert!((second.current_progress - 0.65).abs() < 0.01);
+        assert_eq!(list_books_on_shelf(tmp.path()).unwrap().len(), 1);
+
+        // Simulate legacy manifest.json without content_hash and verify backward-compatible dedup
+        let book_dir = tmp.path().join(".docrun/books").join(&first.id);
+        let mut legacy = load_book_manifest(&book_dir).unwrap();
+        legacy.content_hash = None;
+        save_book_manifest(&book_dir, &legacy).unwrap();
+
+        let third = import_book_to_shelf(tmp.path(), &epub, "legacy-reimport.epub").unwrap();
+        assert!(third.already_existed);
+        assert_eq!(third.id, first.id);
+        assert_eq!(list_books_on_shelf(tmp.path()).unwrap().len(), 1);
+        assert!(load_book_manifest(&book_dir).unwrap().content_hash.is_some());
     }
 }

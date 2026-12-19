@@ -1375,6 +1375,8 @@ export interface EbookBookMeta {
   current_progress: number;
   added_at_unix: number;
   last_read_unix: number;
+  content_hash?: string | null;
+  already_existed?: boolean;
 }
 
 export interface EbookChapterPayload {
