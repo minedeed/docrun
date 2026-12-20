@@ -17,6 +17,7 @@ import {
   type SearchHit,
   type TagSummary,
 } from "../lib/ipc";
+import { useT } from "../lib/i18n";
 import type { VaultNoteOption } from "./MarkdownEditor";
 
 export interface PaletteAction {
@@ -52,6 +53,7 @@ export default function CommandPalette({
   onSelectNote,
   onSelectTag,
 }: CommandPaletteProps) {
+  const { t } = useT();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
@@ -214,18 +216,18 @@ export default function CommandPalette({
               setQuery(e.target.value);
               setActiveIdx(0);
             }}
-            placeholder="全文搜索笔记内容，或输入 > 执行命令、# 筛选标签..."
+            placeholder={t("palette.placeholder")}
             className="min-w-0 flex-1 bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
           />
           {searching && (
-            <span className="text-[11px] text-sky-400">检索中...</span>
+            <span className="text-[11px] text-sky-400">{t("common.loading")}</span>
           )}
           <button
             type="button"
             onClick={onClose}
             className="rounded-md bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700 sm:hidden"
           >
-            关闭
+            {t("common.close")}
           </button>
           <kbd className="hidden rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
             ESC
@@ -236,9 +238,7 @@ export default function CommandPalette({
         <div className="min-h-0 flex-1 overflow-y-auto p-2 sm:max-h-[55vh] sm:flex-none">
           {entries.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-500">
-              {query.trim()
-                ? "未找到匹配的笔记、标签或命令"
-                : "暂无笔记，按快捷键 Ctrl+N 新建第一篇笔记"}
+              {t("palette.empty")}
             </div>
           ) : (
             <ul className="space-y-0.5">
@@ -328,8 +328,8 @@ export default function CommandPalette({
 
         {/* Footer hints */}
         <div className="flex items-center justify-between border-t border-slate-800 bg-slate-950/50 px-4 py-2 text-[11px] text-slate-500">
-          <span>SQLite FTS5 本地全文索引 · 毫秒级响应</span>
-          <span>↑↓ 选择 · Enter 打开 · &gt; 命令 · # 标签</span>
+          <span>SQLite FTS5</span>
+          <span>{t("palette.hint")}</span>
         </div>
       </div>
     </div>

@@ -21,11 +21,12 @@ pub use large_file::{
     LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult,
 };
 pub use tools::{
-    create_vault_backup, delete_vault_backup, empty_trash, git_vault_init, git_vault_set_remote,
-    git_vault_status, git_vault_sync, list_note_history, list_trash_items, list_vault_backups,
-    move_to_trash, purge_trash_item, read_note_revision, record_note_revision, restore_trash_item,
-    restore_vault_backup, vault_find_replace, BackupSnapshot, FileReplaceMatch, GitSyncResult,
-    GitVaultStatus, NoteRevision, TrashItem, VaultReplaceReport,
+    clean_orphan_assets, create_vault_backup, delete_vault_backup, empty_trash,
+    find_orphan_assets, git_vault_init, git_vault_set_remote, git_vault_status, git_vault_sync,
+    list_note_history, list_trash_items, list_vault_backups, move_to_trash, purge_trash_item,
+    read_note_revision, record_note_revision, restore_trash_item, restore_vault_backup,
+    vault_find_replace, BackupSnapshot, FileReplaceMatch, GitSyncResult, GitVaultStatus,
+    NoteRevision, OrphanAssetInfo, OrphanCleanResult, TrashItem, VaultReplaceReport,
 };
 
 /// Hidden metadata directory stored inside a DocRun vault.

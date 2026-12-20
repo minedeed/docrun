@@ -36,6 +36,7 @@ import {
   MessageSquarePlus,
   Minimize2,
   Minus,
+  Pencil,
   Plus,
   Quote,
   RefreshCw,
@@ -77,6 +78,7 @@ import {
   rssSetStarred,
   rssSubscribe,
   rssUnsubscribe,
+  rssUpdateFeed,
   type EbookBookMeta,
   type LoadedArticle,
   type RssItem,
@@ -269,6 +271,10 @@ const ReaderPane = memo(function ReaderPane({
   }, [themeMenuOpen]);
   const [fontSize, setFontSize] = useState(15);
   const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
+  const rssAutoRefreshMins = useDocRunStore((s) => s.settings.rssAutoRefreshMins);
+  const [editingFeedId, setEditingFeedId] = useState<string | null>(null);
+  const [editFeedTitle, setEditFeedTitle] = useState("");
+  const [editFeedCategory, setEditFeedCategory] = useState("");
   const isEinkTheme = theme === "eink" || isEinkEdition();
   const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
   const isEink = isEinkTheme && einkNavMode === "paginated";
@@ -359,6 +365,21 @@ const ReaderPane = memo(function ReaderPane({
     if (!vaultRoot || rssRefreshNonce <= 0) return;
     void refreshRssList();
   }, [vaultRoot, rssRefreshNonce, refreshRssList]);
+
+  // Background RSS auto-refresh interval driven by Settings -> rssAutoRefreshMins
+  useEffect(() => {
+    if (!vaultRoot || rssAutoRefreshMins <= 0 || rssState.feeds.length === 0) {
+      return;
+    }
+    const intervalMs = Math.max(5, rssAutoRefreshMins) * 60 * 1000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void rssRefreshAll()
+        .then((next) => setRssState(next))
+        .catch(() => {});
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [vaultRoot, rssAutoRefreshMins, rssState.feeds.length]);
 
   const onBooksChangeRef = useRef(onBooksChange);
   onBooksChangeRef.current = onBooksChange;
@@ -1972,6 +1993,7 @@ const ReaderPane = memo(function ReaderPane({
                       current_chapter: prog.current_chapter,
                       current_progress: prog.current_progress,
                       last_read_unix: prog.last_read_unix,
+                      reading_secs: prog.reading_secs ?? b.reading_secs,
                     }
                   : b
               )
@@ -1983,6 +2005,7 @@ const ReaderPane = memo(function ReaderPane({
                     current_chapter: prog.current_chapter,
                     current_progress: prog.current_progress,
                     last_read_unix: prog.last_read_unix,
+                    reading_secs: prog.reading_secs ?? prev.reading_secs,
                   }
                 : prev
             );
@@ -2289,6 +2312,18 @@ const ReaderPane = memo(function ReaderPane({
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setEditingFeedId(feed.id);
+                        setEditFeedTitle(feed.title);
+                        setEditFeedCategory(feed.category ?? "");
+                      }}
+                      className="rounded-full p-0.5 text-slate-500 hover:bg-sky-500/20 hover:text-sky-300"
+                      title="编辑订阅名称与分组"
+                    >
+                      <Pencil className="h-2.5 w-2.5" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handleRssUnsubscribe(feed.id)}
                       className="rounded-full p-0.5 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
                       title="取消订阅"
@@ -2298,6 +2333,56 @@ const ReaderPane = memo(function ReaderPane({
                   </div>
                 ))}
               </div>
+            )}
+
+            {/* Inline RSS Feed Rename & Category Editor */}
+            {editingFeedId && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void rssUpdateFeed({
+                    feedId: editingFeedId,
+                    title: editFeedTitle.trim() || undefined,
+                    category: editFeedCategory.trim() || null,
+                    updateCategory: true,
+                  })
+                    .then((next) => {
+                      setRssState(next);
+                      setEditingFeedId(null);
+                      onNotify?.("已更新订阅源信息");
+                    })
+                    .catch((err) => setError(`更新订阅失败: ${String(err)}`));
+                }}
+                className="flex flex-wrap items-center gap-1.5 rounded-lg border border-sky-500/35 bg-slate-950/90 p-2 text-xs"
+              >
+                <input
+                  type="text"
+                  value={editFeedTitle}
+                  onChange={(e) => setEditFeedTitle(e.target.value)}
+                  placeholder="订阅源名称"
+                  className="min-w-[120px] flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={editFeedCategory}
+                  onChange={(e) => setEditFeedCategory(e.target.value)}
+                  placeholder="分组（如：科技 / 博客，留空则无分组）"
+                  className="min-w-[120px] flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingFeedId(null)}
+                  className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                >
+                  取消
+                </button>
+              </form>
             )}
           </div>
 

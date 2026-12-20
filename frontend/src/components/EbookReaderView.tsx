@@ -41,6 +41,7 @@ import {
   ebookDeleteBookmark,
   ebookGetChapter,
   ebookListAnnotations,
+  ebookReadPdfBlobUrl,
   ebookSearchText,
   ebookUpdateAnnotationNote,
   ebookUpdateProgress,
@@ -277,6 +278,16 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatReadingTime(secs?: number): string {
+  const s = Math.max(0, Math.floor(secs ?? 0));
+  if (s < 60) return s > 0 ? "<1分钟" : "";
+  const mins = Math.floor(s / 60);
+  if (mins < 60) return `已读 ${mins} 分钟`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `已读 ${hrs}h ${remMins}m` : `已读 ${hrs} 小时`;
+}
+
 /**
  * Scope original EPUB CSS cleanly inside Shadow DOM:
  * - Maps `html` / `body` selectors to `.ebook-body` so original indents/typography apply cleanly.
@@ -300,6 +311,7 @@ function buildShadowBookStyles(params: {
   fontFamily: string;
   marginPreset: EbookMarginPreset;
   readMode: EbookReadMode;
+  spreadMode?: boolean;
   viewportWidth: number;
   viewportHeight: number;
 }): string {
@@ -311,12 +323,13 @@ function buildShadowBookStyles(params: {
     fontFamily,
     marginPreset,
     readMode,
+    spreadMode = false,
     viewportWidth,
     viewportHeight,
   } = params;
   const pal = THEME_BOOK_COLORS[theme] ?? THEME_BOOK_COLORS.light;
   const isDark = THEME_BY_ID[theme]?.group === "dark";
-  const noMotion = theme === "eink" || isEinkEdition();
+  const noMotion = theme === "eink";
   const origCss = chapter.styles.map(scopeBookCssForShadow).join("\n");
 
   const isNarrowPhone = viewportWidth < 640;
@@ -334,7 +347,10 @@ function buildShadowBookStyles(params: {
           : 34;
   // Only reserve extra gutter for E-Ink side buttons on tablet/desktop (>= 640px)
   const padX = noMotion && !isNarrowPhone ? Math.max(basePad, 44) : basePad;
-  const colW = Math.max(220, viewportWidth - padX * 2);
+  const twoCol = readMode === "paginated" && spreadMode && viewportWidth >= 900;
+  const colW = twoCol
+    ? Math.max(240, Math.floor(viewportWidth / 2 - padX * 2))
+    : Math.max(220, viewportWidth - padX * 2);
   const colH = Math.max(220, viewportHeight - 36);
 
   const highlightCss = `
@@ -784,6 +800,14 @@ export default function EbookReaderView({
   const [bookSearchHits, setBookSearchHits] = useState<EbookSearchHit[]>([]);
   const [bookSearchBusy, setBookSearchBusy] = useState(false);
   const [activeSearchHighlight, setActiveSearchHighlight] = useState("");
+  const [spreadMode, setSpreadMode] = useState<boolean>(() => {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem("docrun_ebook_spread_v1") === "true";
+  });
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [sessionReadingSecs, setSessionReadingSecs] = useState(0);
 
   const resolvedBookFontFamily = useMemo(
     () => resolveEbookFontFamily(bookFontOverride, resolveUiFontStack(appSettings)),
@@ -951,8 +975,87 @@ export default function EbookReaderView({
       localStorage.setItem("docrun_ebook_font_v1", bookFontOverride);
       localStorage.setItem("docrun_ebook_margin_v1", bookMargin);
       localStorage.setItem("docrun_ebook_lh_v1", String(bookLineHeight));
+      localStorage.setItem("docrun_ebook_spread_v1", spreadMode ? "true" : "false");
     }
-  }, [bookFontOverride, bookMargin, bookLineHeight]);
+  }, [bookFontOverride, bookMargin, bookLineHeight, spreadMode]);
+
+  // Load PDF Blob URL when opening a PDF document on the bookshelf
+  const isPdfBook = activeBook?.format?.toUpperCase() === "PDF";
+  useEffect(() => {
+    if (!activeBookId || !isPdfBook) {
+      setPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setPdfError(null);
+      setPdfLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    setPdfLoading(true);
+    setPdfError(null);
+    void ebookReadPdfBlobUrl(activeBookId)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setPdfBlobUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) setPdfError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setPdfLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [activeBookId, isPdfBook]);
+
+  // Active reading time tracker: increments while book is open & tab visible, flushes every 30s
+  useEffect(() => {
+    if (!activeBookId) {
+      setSessionReadingSecs(0);
+      return;
+    }
+    setSessionReadingSecs(activeBook?.reading_secs ?? 0);
+    let pendingSecs = 0;
+    const flush = () => {
+      if (pendingSecs <= 0) return;
+      const delta = pendingSecs;
+      pendingSecs = 0;
+      const book = activeBookRef.current;
+      if (!book) return;
+      void ebookUpdateProgress(
+        book.id,
+        activeChapterIdxRef.current,
+        book.current_progress ?? 0,
+        delta
+      )
+        .then((prog) => onBookProgressUpdatedRef.current(prog))
+        .catch(() => {});
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        pendingSecs += 1;
+        setSessionReadingSecs((prev) => prev + 1);
+        if (pendingSecs >= 30) {
+          flush();
+        }
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      flush();
+    };
+  }, [activeBookId]);
 
   // Load persisted bookmarks & annotations whenever a book opens
   useEffect(() => {
@@ -1389,6 +1492,11 @@ export default function EbookReaderView({
       setAutoScrollOn(false);
       return;
     }
+    if (book.format?.toUpperCase() === "PDF") {
+      setLoadedChapters([]);
+      setChapterLoading(false);
+      return;
+    }
     void loadChapter(
       book,
       book.current_chapter || 0,
@@ -1527,6 +1635,7 @@ export default function EbookReaderView({
       fontFamily: resolvedBookFontFamily,
       marginPreset: bookMargin,
       readMode: "paginated",
+      spreadMode,
       viewportWidth: viewportSize.w,
       viewportHeight: viewportSize.h,
     });
@@ -1621,6 +1730,7 @@ export default function EbookReaderView({
     bookLineHeight,
     resolvedBookFontFamily,
     bookMargin,
+    spreadMode,
     annotationsState.annotations,
     activeSearchHighlight,
     uiZoom,
@@ -2025,8 +2135,8 @@ export default function EbookReaderView({
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
                 {isEink
-                  ? "水墨翻页模式：保留 EPUB / AZW3 / MOBI 原版排版，无动画、无滚动残影，支持点击边缘、音量键与方向键瞬时翻页。"
-                  : "直接保留 EPUB / AZW3 / MOBI 原文件与原书 CSS 排版，按章瞬间加载，支持跨章节无缝连续滚动、书签批注、书内全文搜索和划词摘录到笔记。"}
+                  ? "水墨翻页模式：支持 EPUB / AZW3 / MOBI / TXT / CBZ 漫画与 PDF 原版排版，无动画、无滚动残影，支持点击边缘、音量键与方向键瞬时翻页。"
+                  : "直接支持 EPUB / AZW3 / MOBI / TXT 自动分章 / CBZ 漫画与 PDF 文档，按章瞬间加载，支持跨章节无缝滚动、宽屏双栏对开、书签批注、书内全文搜索与阅读时长统计。"}
               </p>
               <button
                 type="button"
@@ -2108,9 +2218,13 @@ export default function EbookReaderView({
                         <div className="mt-2">
                           <div className="flex items-center justify-between text-[10px] text-slate-500">
                             <span>
-                              第 {book.current_chapter + 1}/{book.chapter_count} 章
+                              {book.format === "PDF"
+                                ? formatFileSize(book.file_size)
+                                : `第 ${book.current_chapter + 1}/${book.chapter_count} 章`}
                             </span>
-                            <span>{overallPct}%</span>
+                            <span>
+                              {formatReadingTime(book.reading_secs) || `${overallPct}%`}
+                            </span>
                           </div>
                           <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
                             <div
@@ -2584,7 +2698,43 @@ export default function EbookReaderView({
               : "overflow-hidden"
           }`}
         >
-          {readMode === "scroll" ? (
+          {isPdfBook ? (
+            <div className="flex h-full w-full flex-col bg-slate-950">
+              {pdfLoading ? (
+                <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                  <span>正在载入 PDF 文档...</span>
+                </div>
+              ) : pdfError ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-rose-300">
+                  <span>无法加载 PDF：{pdfError}</span>
+                </div>
+              ) : pdfBlobUrl ? (
+                <>
+                  <iframe
+                    src={pdfBlobUrl}
+                    title={activeBook.title}
+                    className="min-h-0 w-full flex-1 border-0 bg-white"
+                  />
+                  <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
+                    <span className="truncate">
+                      PDF 原版预览 · {formatFileSize(activeBook.file_size)}
+                      {formatReadingTime(sessionReadingSecs)
+                        ? ` · ${formatReadingTime(sessionReadingSecs)}`
+                        : ""}
+                    </span>
+                    <a
+                      href={pdfBlobUrl}
+                      download={activeBook.file_name || `${activeBook.title}.pdf`}
+                      className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:border-sky-500/50 hover:text-sky-300"
+                    >
+                      下载 / 外部打开 PDF
+                    </a>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          ) : readMode === "scroll" ? (
             <>
               {firstLoadedIdx > 0 && (
                 <div className="mx-auto flex max-w-[780px] justify-center pt-3">
@@ -2903,7 +3053,7 @@ export default function EbookReaderView({
                   </div>
                 </div>
 
-                {/* Reading Mode + Auto-scroll */}
+                {/* Reading Mode + Dual-Column Spread + Auto-scroll */}
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-slate-400">翻页方式</span>
                   {isEink ? (
@@ -2937,6 +3087,36 @@ export default function EbookReaderView({
                     </div>
                   )}
                 </div>
+
+                {readMode === "paginated" && viewportSize.w >= 900 && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-400">宽屏栏数</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSpreadMode(false)}
+                        className={`rounded-lg border px-2.5 py-1 transition ${
+                          !spreadMode
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        单栏
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSpreadMode(true)}
+                        className={`rounded-lg border px-2.5 py-1 transition ${
+                          spreadMode
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        双栏对开
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {readMode === "scroll" && !isNoMotionMode() && (
                   <div className="flex items-center justify-between gap-3">
@@ -3028,15 +3208,17 @@ export default function EbookReaderView({
         {tocOpen && (
           <div
             className={`absolute inset-0 z-30 flex ${
-              isEink ? "bg-transparent" : "bg-black/45 backdrop-blur-[1px]"
+              theme === "eink"
+                ? "bg-transparent"
+                : "docrun-modal-backdrop bg-black/45 backdrop-blur-[1px]"
             }`}
             onClick={() => setTocOpen(false)}
           >
             <div
               className={`docrun-popover flex h-full w-80 max-w-[88%] flex-col ${
-                isEink
+                theme === "eink"
                   ? "border-r-2 border-slate-700 bg-slate-950"
-                  : "border-r border-slate-700/80 shadow-2xl"
+                  : "docrun-drawer-slide-in border-r border-slate-700/80 shadow-2xl"
               }`}
               onClick={(e) => e.stopPropagation()}
             >
@@ -3435,6 +3617,9 @@ export default function EbookReaderView({
               : readMode === "scroll"
                 ? ` · ${scrollPct}%`
                 : ""}
+            {formatReadingTime(sessionReadingSecs)
+              ? ` · ${formatReadingTime(sessionReadingSecs)}`
+              : ""}
           </span>
         </button>
 

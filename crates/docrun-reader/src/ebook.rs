@@ -1608,6 +1608,9 @@ pub struct EbookBookMeta {
     pub current_progress: f64,
     pub added_at_unix: i64,
     pub last_read_unix: i64,
+    /// Cumulative reading time in seconds persisted alongside reading progress.
+    #[serde(default)]
+    pub reading_secs: u64,
     /// Content fingerprint (`len:hash1hash2`) used to deduplicate identical book imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
@@ -1637,6 +1640,9 @@ fn find_existing_source_binary(book_dir: &Path) -> Option<PathBuf> {
         "source.kf8",
         "source.azw",
         "source.prc",
+        "source.txt",
+        "source.cbz",
+        "source.pdf",
     ] {
         let candidate = book_dir.join(name);
         if candidate.is_file() {
@@ -1794,6 +1800,7 @@ fn resume_existing_book(existing_dir: &Path, mut existing: EbookBookMeta) -> Ebo
             current_chapter: existing.current_chapter,
             current_progress: existing.current_progress,
             last_read_unix: now,
+            reading_secs: existing.reading_secs,
         },
     );
     existing.already_existed = true;
@@ -1819,6 +1826,8 @@ pub struct EbookProgressState {
     pub current_chapter: usize,
     pub current_progress: f64,
     pub last_read_unix: i64,
+    #[serde(default)]
+    pub reading_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1907,6 +1916,9 @@ fn load_book_manifest(book_dir: &Path) -> Result<EbookBookMeta, ReaderError> {
         meta.current_progress = prog.current_progress.clamp(0.0, 1.0);
         if prog.last_read_unix > meta.last_read_unix {
             meta.last_read_unix = prog.last_read_unix;
+        }
+        if prog.reading_secs > meta.reading_secs {
+            meta.reading_secs = prog.reading_secs;
         }
     }
     Ok(meta)
@@ -2209,9 +2221,354 @@ fn index_epub_metadata_only(
         current_progress: 0.0,
         added_at_unix: now,
         last_read_unix: now,
+        reading_secs: 0,
         content_hash: Some(compute_book_fingerprint(bytes)),
         already_existed: false,
     })
+}
+
+fn natural_sort_key(s: &str) -> Vec<(u8, String)> {
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut is_digit = false;
+    for ch in s.to_lowercase().chars() {
+        let d = ch.is_ascii_digit();
+        if !buf.is_empty() && d != is_digit {
+            let token = if is_digit {
+                format!("{:0>16}", buf)
+            } else {
+                buf.clone()
+            };
+            parts.push((if is_digit { 1 } else { 0 }, token));
+            buf.clear();
+        }
+        is_digit = d;
+        buf.push(ch);
+    }
+    if !buf.is_empty() {
+        let token = if is_digit {
+            format!("{:0>16}", buf)
+        } else {
+            buf
+        };
+        parts.push((if is_digit { 1 } else { 0 }, token));
+    }
+    parts
+}
+
+fn is_comic_image_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("__macosx/") || lower.contains("/.") || lower.ends_with('/') {
+        return false;
+    }
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".avif")
+}
+
+const CBZ_PAGES_PER_CHAPTER: usize = 12;
+
+fn index_cbz_metadata_only(
+    bytes: &[u8],
+    file_name: &str,
+    book_id: &str,
+) -> Result<EbookBookMeta, ReaderError> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ReaderError::InvalidEbook(format!("无法打开 CBZ 漫画包: {e}")))?;
+
+    let mut pages: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(file) = archive.by_index(i) {
+            let name = file.name().to_string();
+            if is_comic_image_entry(&name) {
+                pages.push(name);
+            }
+        }
+    }
+    pages.sort_by(|a, b| natural_sort_key(a).cmp(&natural_sort_key(b)));
+
+    if pages.is_empty() {
+        return Err(ReaderError::InvalidEbook(
+            "CBZ 压缩包中未发现可阅读的图片页面".to_string(),
+        ));
+    }
+
+    let cover_data_url = read_zip_entry(&mut archive, &pages[0]).and_then(|img| {
+        if img.len() <= MAX_SINGLE_IMAGE_BYTES {
+            let mime = guess_image_mime(&img, &pages[0]);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img);
+            Some(format!("data:{mime};base64,{b64}"))
+        } else {
+            None
+        }
+    });
+
+    let total_pages = pages.len();
+    let chapter_count = total_pages.div_ceil(CBZ_PAGES_PER_CHAPTER);
+    let mut toc = Vec::with_capacity(chapter_count);
+    for idx in 0..chapter_count {
+        let start = idx * CBZ_PAGES_PER_CHAPTER + 1;
+        let end = ((idx + 1) * CBZ_PAGES_PER_CHAPTER).min(total_pages);
+        toc.push(EbookTocEntry {
+            index: idx,
+            title: format!("第 {start}–{end} 页"),
+            href: format!("cbz-slice:{idx}"),
+        });
+    }
+
+    let title = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim()
+        .to_string();
+    let now = now_unix();
+    Ok(EbookBookMeta {
+        id: book_id.to_string(),
+        format: "CBZ".to_string(),
+        title,
+        author: None,
+        publisher: None,
+        language: None,
+        cover_data_url,
+        file_name: file_name.to_string(),
+        file_size: bytes.len() as u64,
+        chapter_count,
+        toc,
+        current_chapter: 0,
+        current_progress: 0.0,
+        added_at_unix: now,
+        last_read_unix: now,
+        reading_secs: 0,
+        content_hash: Some(compute_book_fingerprint(bytes)),
+        already_existed: false,
+    })
+}
+
+fn load_cbz_chapter_on_demand(
+    book_dir: &Path,
+    book_id: &str,
+    index: &CachedBookIndex,
+    chapter_index: usize,
+) -> Result<EbookChapterPayload, ReaderError> {
+    let cbz_bytes = fs::read(book_dir.join("source.cbz"))?;
+    let mut archive = ZipArchive::new(Cursor::new(cbz_bytes))
+        .map_err(|e| ReaderError::InvalidEbook(format!("无法读取 CBZ 漫画包: {e}")))?;
+
+    let mut pages: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(file) = archive.by_index(i) {
+            let name = file.name().to_string();
+            if is_comic_image_entry(&name) {
+                pages.push(name);
+            }
+        }
+    }
+    pages.sort_by(|a, b| natural_sort_key(a).cmp(&natural_sort_key(b)));
+
+    let start = chapter_index * CBZ_PAGES_PER_CHAPTER;
+    let end = (start + CBZ_PAGES_PER_CHAPTER).min(pages.len());
+    let mut html = String::from("<div class=\"cbz-chapter\">");
+    for page_name in &pages[start..end] {
+        if let Some(img) = read_zip_entry(&mut archive, page_name) {
+            if img.len() <= MAX_SINGLE_IMAGE_BYTES * 2 {
+                let mime = guess_image_mime(&img, page_name);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&img);
+                html.push_str(&format!(
+                    "<figure style=\"margin:0 0 12px;text-align:center;\"><img src=\"data:{mime};base64,{b64}\" alt=\"{}\" style=\"display:block;margin:0 auto;max-width:100%;height:auto;\"/></figure>",
+                    escape_html(page_name)
+                ));
+            }
+        }
+    }
+    html.push_str("</div>");
+
+    let entry = index
+        .toc
+        .get(chapter_index)
+        .ok_or_else(|| ReaderError::NotFound(format!("章节 {chapter_index} 不存在")))?;
+    Ok(EbookChapterPayload {
+        book_id: book_id.to_string(),
+        chapter_index,
+        total_chapters: index.chapter_count,
+        title: entry.title.clone(),
+        href: entry.href.clone(),
+        html,
+        styles: Vec::new(),
+    })
+}
+
+/// Auto-split a plain `.txt` book into chapters by Chinese/English chapter headings
+/// (or ~8000-character slices when no explicit chapter headings exist).
+fn parse_txt_into_chapters(bytes: &[u8], file_name: &str) -> (String, Vec<EbookChapter>) {
+    let text = decode_text_auto(bytes).replace("\r\n", "\n").replace('\r', "\n");
+    let title = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim()
+        .to_string();
+
+    static CHAP_HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    let heading_re = CHAP_HEADING_RE.get_or_init(|| {
+        Regex::new(r"^(?:第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷部篇节集][\s：:、.\-—]*.*|(?:Chapter|CHAPTER|Part|PART|Section)\s+[0-9IVXLC]+.*)$").unwrap()
+    });
+
+    let mut raw_chapters: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_title = String::from("正文");
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut detected_headings = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= 60 && heading_re.is_match(trimmed) {
+            if !cur_lines.is_empty() {
+                raw_chapters.push((cur_title.clone(), std::mem::take(&mut cur_lines)));
+            }
+            cur_title = trimmed.to_string();
+            detected_headings += 1;
+        } else {
+            cur_lines.push(line.to_string());
+        }
+    }
+    if !cur_lines.is_empty() {
+        raw_chapters.push((cur_title, cur_lines));
+    }
+
+    // Fallback to clean ~8000-char chunking if the TXT has no headings and is long
+    if detected_headings == 0 && text.chars().count() > 9000 {
+        raw_chapters.clear();
+        let mut chunk_lines = Vec::new();
+        let mut chunk_chars = 0usize;
+        let mut part_idx = 1usize;
+        for line in text.lines() {
+            chunk_chars += line.chars().count() + 1;
+            chunk_lines.push(line.to_string());
+            if chunk_chars >= 8000 && line.trim().is_empty() {
+                raw_chapters.push((
+                    format!("第 {part_idx} 部分"),
+                    std::mem::take(&mut chunk_lines),
+                ));
+                chunk_chars = 0;
+                part_idx += 1;
+            }
+        }
+        if !chunk_lines.is_empty() {
+            raw_chapters.push((format!("第 {part_idx} 部分"), chunk_lines));
+        }
+    }
+
+    if raw_chapters.is_empty() {
+        raw_chapters.push((title.clone(), vec![text]));
+    }
+
+    let chapters: Vec<EbookChapter> = raw_chapters
+        .into_iter()
+        .map(|(chap_title, lines)| {
+            let mut html = format!("<h2>{}</h2>\n", escape_html(&chap_title));
+            for line in lines {
+                let t = line.trim();
+                if !t.is_empty() {
+                    html.push_str("<p style=\"text-indent:2em;\">");
+                    html.push_str(&escape_html(t));
+                    html.push_str("</p>\n");
+                }
+            }
+            EbookChapter {
+                title: chap_title,
+                html,
+            }
+        })
+        .collect();
+
+    (title, chapters)
+}
+
+fn extract_pdf_meta_field(raw_latin1: &str, key: &str) -> Option<String> {
+    let needle = format!("/{key}");
+    let pos = raw_latin1.find(&needle)?;
+    let rest = raw_latin1[pos + needle.len()..].trim_start();
+    if let Some(after_open) = rest.strip_prefix('(') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in after_open.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == ')' {
+                break;
+            }
+            out.push(ch);
+            if out.len() >= 160 {
+                break;
+            }
+        }
+        let cleaned = out.trim().to_string();
+        if !cleaned.is_empty() && cleaned.is_ascii() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn index_pdf_metadata_only(
+    bytes: &[u8],
+    file_name: &str,
+    book_id: &str,
+) -> Result<EbookBookMeta, ReaderError> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(65536)]);
+    let fallback_title = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim()
+        .to_string();
+    let title = extract_pdf_meta_field(&head, "Title").unwrap_or(fallback_title);
+    let author = extract_pdf_meta_field(&head, "Author");
+    let now = now_unix();
+
+    Ok(EbookBookMeta {
+        id: book_id.to_string(),
+        format: "PDF".to_string(),
+        title,
+        author,
+        publisher: None,
+        language: None,
+        cover_data_url: None,
+        file_name: file_name.to_string(),
+        file_size: bytes.len() as u64,
+        chapter_count: 1,
+        toc: vec![EbookTocEntry {
+            index: 0,
+            title: "PDF 原文视图".to_string(),
+            href: "source.pdf".to_string(),
+        }],
+        current_chapter: 0,
+        current_progress: 0.0,
+        added_at_unix: now,
+        last_read_unix: now,
+        reading_secs: 0,
+        content_hash: Some(compute_book_fingerprint(bytes)),
+        already_existed: false,
+    })
+}
+
+pub fn read_book_pdf_bytes(vault_root: &Path, book_id: &str) -> Result<Vec<u8>, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    let pdf_path = book_dir.join("source.pdf");
+    if !pdf_path.is_file() {
+        return Err(ReaderError::NotFound("未找到该图书的 PDF 原文件".to_string()));
+    }
+    Ok(fs::read(pdf_path)?)
 }
 
 /// On-demand single-chapter loader for EPUB: seeks directly into `source.epub` via `BufReader<File>`
@@ -2376,15 +2733,18 @@ pub fn import_book_to_shelf(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let is_epub = bytes.starts_with(b"PK\x03\x04") || ext == "epub";
+    let is_cbz = ext == "cbz";
+    let is_pdf = bytes.starts_with(b"%PDF-") || ext == "pdf";
+    let is_txt = ext == "txt";
+    let is_epub = !is_cbz && (bytes.starts_with(b"PK\x03\x04") || ext == "epub");
     let is_palm = bytes.len() >= 78
         && (&bytes[60..68] == b"BOOKMOBI"
             || &bytes[60..68] == b"TEXtREAd"
             || matches!(ext.as_str(), "azw3" | "azw" | "kf8" | "mobi" | "prc"));
 
-    if !is_epub && !is_palm {
+    if !is_epub && !is_palm && !is_txt && !is_cbz && !is_pdf {
         return Err(ReaderError::InvalidEbook(format!(
-            "不支持的电子书格式（支持 EPUB / AZW3 / MOBI）：{file_name}"
+            "不支持的电子书格式（支持 EPUB / AZW3 / MOBI / TXT / CBZ / PDF）：{file_name}"
         )));
     }
 
@@ -2426,6 +2786,103 @@ pub fn import_book_to_shelf(
             let _ = fs::remove_dir_all(&book_dir);
             return Err(e);
         }
+        return Ok(meta);
+    }
+
+    if is_cbz {
+        let meta = index_cbz_metadata_only(bytes, file_name, &book_id)?;
+        if let Some((existing_dir, existing)) = find_metadata_duplicate_on_shelf(
+            vault_root,
+            &meta.title,
+            meta.author.as_deref(),
+            meta.chapter_count,
+            file_name,
+            meta.file_size,
+        ) {
+            return Ok(resume_existing_book(&existing_dir, existing));
+        }
+        fs::create_dir_all(&book_dir)?;
+        if let Err(e) = fs::write(book_dir.join("source.cbz"), bytes)
+            .map_err(ReaderError::from)
+            .and_then(|_| save_book_manifest(&book_dir, &meta))
+        {
+            let _ = fs::remove_dir_all(&book_dir);
+            return Err(e);
+        }
+        return Ok(meta);
+    }
+
+    if is_pdf {
+        let meta = index_pdf_metadata_only(bytes, file_name, &book_id)?;
+        if let Some((existing_dir, existing)) = find_metadata_duplicate_on_shelf(
+            vault_root,
+            &meta.title,
+            meta.author.as_deref(),
+            meta.chapter_count,
+            file_name,
+            meta.file_size,
+        ) {
+            return Ok(resume_existing_book(&existing_dir, existing));
+        }
+        fs::create_dir_all(&book_dir)?;
+        if let Err(e) = fs::write(book_dir.join("source.pdf"), bytes)
+            .map_err(ReaderError::from)
+            .and_then(|_| save_book_manifest(&book_dir, &meta))
+        {
+            let _ = fs::remove_dir_all(&book_dir);
+            return Err(e);
+        }
+        return Ok(meta);
+    }
+
+    if is_txt {
+        let (title, chapters) = parse_txt_into_chapters(bytes, file_name);
+        if let Some((existing_dir, existing)) = find_metadata_duplicate_on_shelf(
+            vault_root,
+            &title,
+            None,
+            chapters.len(),
+            file_name,
+            bytes.len() as u64,
+        ) {
+            return Ok(resume_existing_book(&existing_dir, existing));
+        }
+        fs::create_dir_all(&book_dir)?;
+        fs::write(book_dir.join("source.txt"), bytes)?;
+        let chapters_dir = book_dir.join("chapters");
+        fs::create_dir_all(&chapters_dir)?;
+        let mut toc = Vec::with_capacity(chapters.len());
+        for (idx, chap) in chapters.iter().enumerate() {
+            let href = format!("chapters/{idx:04}.html");
+            fs::write(book_dir.join(&href), &chap.html)?;
+            toc.push(EbookTocEntry {
+                index: idx,
+                title: chap.title.clone(),
+                href,
+            });
+        }
+        let now = now_unix();
+        let meta = EbookBookMeta {
+            id: book_id,
+            format: "TXT".to_string(),
+            title,
+            author: None,
+            publisher: None,
+            language: None,
+            cover_data_url: None,
+            file_name: file_name.to_string(),
+            file_size: bytes.len() as u64,
+            chapter_count: toc.len(),
+            toc,
+            current_chapter: 0,
+            current_progress: 0.0,
+            added_at_unix: now,
+            last_read_unix: now,
+            reading_secs: 0,
+            content_hash: Some(content_hash),
+            already_existed: false,
+        };
+        save_book_manifest(&book_dir, &meta)?;
         return Ok(meta);
     }
 
@@ -2485,6 +2942,7 @@ pub fn import_book_to_shelf(
         current_progress: 0.0,
         added_at_unix: now,
         last_read_unix: now,
+        reading_secs: 0,
         content_hash: Some(content_hash),
         already_existed: false,
     };
@@ -2602,6 +3060,20 @@ pub fn get_book_chapter(
     if index.format == "EPUB" && book_dir.join("source.epub").is_file() {
         return load_epub_chapter_on_demand(&book_dir, book_id, &index, safe_idx);
     }
+    if index.format == "CBZ" && book_dir.join("source.cbz").is_file() {
+        return load_cbz_chapter_on_demand(&book_dir, book_id, &index, safe_idx);
+    }
+    if index.format == "PDF" {
+        return Ok(EbookChapterPayload {
+            book_id: book_id.to_string(),
+            chapter_index: 0,
+            total_chapters: 1,
+            title: "PDF 原文视图".to_string(),
+            href: "source.pdf".to_string(),
+            html: "<p>PDF 原文将由内置阅读视图加载。</p>".to_string(),
+            styles: Vec::new(),
+        });
+    }
 
     let entry = index
         .toc
@@ -2625,13 +3097,27 @@ pub fn update_book_progress(
     chapter_index: usize,
     progress: f64,
 ) -> Result<EbookProgressState, ReaderError> {
+    update_book_progress_with_time(vault_root, book_id, chapter_index, progress, 0)
+}
+
+pub fn update_book_progress_with_time(
+    vault_root: &Path,
+    book_id: &str,
+    chapter_index: usize,
+    progress: f64,
+    add_reading_secs: u64,
+) -> Result<EbookProgressState, ReaderError> {
     let book_dir = book_dir_path(vault_root, book_id)?;
     let index = load_cached_book_index(&book_dir)?;
+    let prev_secs = load_book_progress(&book_dir)
+        .map(|p| p.reading_secs)
+        .unwrap_or(0);
     let state = EbookProgressState {
         book_id: book_id.to_string(),
         current_chapter: chapter_index.min(index.chapter_count.saturating_sub(1)),
         current_progress: progress.clamp(0.0, 1.0),
         last_read_unix: now_unix(),
+        reading_secs: prev_secs.saturating_add(add_reading_secs.min(3600)),
     };
     save_book_progress(&book_dir, &state)?;
     Ok(state)
@@ -2943,7 +3429,11 @@ pub fn search_book_text(
         return Ok(hits);
     }
 
-    // AZW3 / MOBI cached chapter HTML slices
+    if index.format == "CBZ" || index.format == "PDF" {
+        return Ok(Vec::new());
+    }
+
+    // AZW3 / MOBI / TXT cached chapter HTML slices
     for entry in &index.toc {
         if hits.len() >= limit {
             break;
@@ -3304,5 +3794,55 @@ mod tests {
         assert!(!clean.contains("javascript:"));
         assert!(!clean.contains("<embed"));
         assert!(!clean.contains("refresh"));
+    }
+
+    #[test]
+    fn test_txt_cbz_pdf_import_and_reading_time() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. TXT auto-chaptering + search + reading_secs accumulation
+        let txt_bytes = "第一章 启程\n这是第一章正文内容，包含 Rust 关键词。\n\n第二章 深入\n这是第二章正文内容。\n".as_bytes();
+        let txt_book = import_book_to_shelf(tmp.path(), txt_bytes, "三体测试.txt").unwrap();
+        assert_eq!(txt_book.format, "TXT");
+        assert_eq!(txt_book.chapter_count, 2);
+        let txt_ch0 = get_book_chapter(tmp.path(), &txt_book.id, 0).unwrap();
+        assert!(txt_ch0.html.contains("Rust 关键词"));
+        let txt_hits = search_book_text(tmp.path(), &txt_book.id, "Rust", 10).unwrap();
+        assert_eq!(txt_hits.len(), 1);
+
+        let p1 = update_book_progress_with_time(tmp.path(), &txt_book.id, 1, 0.5, 45).unwrap();
+        assert_eq!(p1.reading_secs, 45);
+        let p2 = update_book_progress_with_time(tmp.path(), &txt_book.id, 1, 0.8, 75).unwrap();
+        assert_eq!(p2.reading_secs, 120);
+
+        // 2. CBZ comic archive with natural filename ordering
+        let mut cbz_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cbz_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("page10.png", opts).unwrap();
+            zw.write_all(b"\x89PNG\r\n\x1a\nfake10").unwrap();
+            zw.start_file("page2.png", opts).unwrap();
+            zw.write_all(b"\x89PNG\r\n\x1a\nfake2").unwrap();
+            zw.finish().unwrap();
+        }
+        let cbz_book = import_book_to_shelf(tmp.path(), cbz_buf.get_ref(), "comic.cbz").unwrap();
+        assert_eq!(cbz_book.format, "CBZ");
+        assert_eq!(cbz_book.chapter_count, 1);
+        assert!(cbz_book.cover_data_url.is_some());
+        let cbz_ch0 = get_book_chapter(tmp.path(), &cbz_book.id, 0).unwrap();
+        // page2.png must appear before page10.png under natural sort
+        let pos2 = cbz_ch0.html.find("page2.png").unwrap();
+        let pos10 = cbz_ch0.html.find("page10.png").unwrap();
+        assert!(pos2 < pos10);
+
+        // 3. PDF metadata & raw bytes retrieval
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj << /Title (Rust Guide) /Author (DocRun) >> endobj\n%%EOF\n";
+        let pdf_book = import_book_to_shelf(tmp.path(), pdf_bytes, "guide.pdf").unwrap();
+        assert_eq!(pdf_book.format, "PDF");
+        assert_eq!(pdf_book.title, "Rust Guide");
+        assert_eq!(pdf_book.author.as_deref(), Some("DocRun"));
+        let read_back = read_book_pdf_bytes(tmp.path(), &pdf_book.id).unwrap();
+        assert_eq!(read_back, pdf_bytes);
     }
 }

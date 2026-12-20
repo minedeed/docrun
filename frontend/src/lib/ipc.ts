@@ -39,6 +39,47 @@ export interface RunOptions {
   stdin?: string;
   allow_network?: boolean;
   timeout_secs?: number;
+  interactive_stdin?: boolean;
+}
+
+export interface CustomRunnerFile {
+  id: string;
+  display_name: string;
+  toml_content: string;
+}
+
+export interface OrphanAssetInfo {
+  rel_path: string;
+  byte_size: number;
+  modified_unix: number;
+}
+
+export interface OrphanCleanResult {
+  deleted_count: number;
+  freed_bytes: number;
+}
+
+export interface WebDavConfig {
+  endpoint_url: string;
+  username: string;
+  password: string;
+  remote_root: string;
+}
+
+export interface WebDavTestResult {
+  ok: boolean;
+  status_code: number;
+  message: string;
+}
+
+export interface WebDavSyncReport {
+  ok: boolean;
+  uploaded: number;
+  downloaded: number;
+  conflicts: number;
+  skipped: number;
+  summary: string;
+  details: string[];
 }
 
 export type RunEvent =
@@ -1089,6 +1130,114 @@ export async function stopCodeRun(runId: string): Promise<boolean> {
   return invoke<boolean>("stop_run", { runId });
 }
 
+export async function sendCodeStdin(
+  runId: string,
+  input: string
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const companion = getCompanionClientConfig();
+    if (companion) {
+      try {
+        const res = await companionApiFetch<{ sent?: boolean }>("/api/run/stdin", {
+          run_id: runId,
+          input,
+          close: false,
+        });
+        return Boolean(res?.sent);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  return invoke<boolean>("send_run_stdin", { runId, input });
+}
+
+export async function closeCodeStdin(runId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const companion = getCompanionClientConfig();
+    if (companion) {
+      try {
+        const res = await companionApiFetch<{ closed?: boolean }>(
+          "/api/run/stdin",
+          { run_id: runId, input: "", close: true }
+        );
+        return Boolean(res?.closed);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  return invoke<boolean>("close_run_stdin", { runId });
+}
+
+export async function listCustomRunners(): Promise<CustomRunnerFile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CustomRunnerFile[]>("list_custom_runners");
+}
+
+export async function saveCustomRunner(
+  tomlContent: string
+): Promise<CustomRunnerFile> {
+  if (!isTauriRuntime()) {
+    throw new Error("自定义 Runner 配置管理仅在桌面端/原生端可用");
+  }
+  return invoke<CustomRunnerFile>("save_custom_runner", { tomlContent });
+}
+
+export async function deleteCustomRunner(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("delete_custom_runner", { id });
+}
+
+export async function vaultFindOrphanAssets(): Promise<OrphanAssetInfo[]> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<OrphanAssetInfo[]>(
+        "/api/vault/orphan-assets"
+      );
+      if (res) return res;
+    }
+    return [];
+  }
+  return invoke<OrphanAssetInfo[]>("vault_find_orphan_assets");
+}
+
+export async function vaultCleanOrphanAssets(
+  relPaths: string[]
+): Promise<OrphanCleanResult> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<OrphanCleanResult>(
+        "/api/vault/orphan-assets/clean",
+        { rel_paths: relPaths }
+      );
+      if (res) return res;
+    }
+    return { deleted_count: 0, freed_bytes: 0 };
+  }
+  return invoke<OrphanCleanResult>("vault_clean_orphan_assets", { relPaths });
+}
+
+export async function vaultWebdavTest(
+  config: WebDavConfig
+): Promise<WebDavTestResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("WebDAV 同步仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<WebDavTestResult>("vault_webdav_test", { config });
+}
+
+export async function vaultWebdavSync(
+  config: WebDavConfig
+): Promise<WebDavSyncReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("WebDAV 同步仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<WebDavSyncReport>("vault_webdav_sync", { config });
+}
+
 // --- Android Native In-App Reader WebView Bridge ---
 
 interface DocRunAndroidNativeBridge {
@@ -1435,6 +1584,7 @@ export interface EbookBookMeta {
   current_progress: number;
   added_at_unix: number;
   last_read_unix: number;
+  reading_secs?: number;
   content_hash?: string | null;
   already_existed?: boolean;
 }
@@ -1454,6 +1604,7 @@ export interface EbookProgressState {
   current_chapter: number;
   current_progress: number;
   last_read_unix: number;
+  reading_secs?: number;
 }
 
 export async function ebookListBooks(): Promise<EbookBookMeta[]> {
@@ -1517,7 +1668,8 @@ export async function ebookGetChapter(
 export async function ebookUpdateProgress(
   bookId: string,
   chapterIndex: number,
-  progress: number
+  progress: number,
+  addReadingSecs?: number
 ): Promise<EbookProgressState> {
   if (!isTauriRuntime()) {
     if (getCompanionClientConfig()) {
@@ -1527,6 +1679,7 @@ export async function ebookUpdateProgress(
           book_id: bookId,
           chapter_index: chapterIndex,
           progress,
+          add_reading_secs: addReadingSecs ?? 0,
         }
       );
       if (res) return res;
@@ -1537,7 +1690,35 @@ export async function ebookUpdateProgress(
     bookId,
     chapterIndex,
     progress,
+    addReadingSecs: addReadingSecs ?? 0,
   });
+}
+
+export async function ebookReadPdfBlobUrl(bookId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    const companion = getCompanionClientConfig();
+    if (!companion) {
+      throw new Error("无法加载 PDF 文件");
+    }
+    const resp = await fetch(
+      `${companion.url.replace(/\/+$/, "")}/api/ebook/pdf`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-DocRun-Token": companion.token,
+        },
+        body: JSON.stringify({ book_id: bookId }),
+      }
+    );
+    if (!resp.ok) {
+      throw new Error(`加载 PDF 失败 (HTTP ${resp.status})`);
+    }
+    const buf = await resp.arrayBuffer();
+    return URL.createObjectURL(new Blob([buf], { type: "application/pdf" }));
+  }
+  const raw = await invoke<ArrayBuffer>("ebook_read_pdf_bytes", { bookId });
+  return URL.createObjectURL(new Blob([raw], { type: "application/pdf" }));
 }
 
 export async function ebookDeleteBook(bookId: string): Promise<void> {
@@ -1758,11 +1939,11 @@ export async function pickAndImportBookToShelf(): Promise<EbookBookMeta | null> 
     const selected = await openDialog({
       multiple: false,
       directory: false,
-      title: "选择 EPUB / AZW3 / MOBI 电子书",
+      title: "选择电子书 / 漫画 / PDF 文档",
       filters: [
         {
-          name: "电子书 (EPUB / AZW3 / MOBI)",
-          extensions: ["epub", "azw3", "mobi", "kf8", "azw"],
+          name: "电子书与文档 (EPUB / AZW3 / MOBI / TXT / CBZ / PDF)",
+          extensions: ["epub", "azw3", "mobi", "kf8", "azw", "txt", "cbz", "pdf"],
         },
       ],
     });
@@ -1780,7 +1961,7 @@ export async function pickAndImportBookToShelf(): Promise<EbookBookMeta | null> 
     const input = document.createElement("input");
     input.type = "file";
     input.accept =
-      ".epub,.azw3,.mobi,.kf8,.azw,application/epub+zip,application/x-mobipocket-ebook,application/octet-stream";
+      ".epub,.azw3,.mobi,.kf8,.azw,.txt,.cbz,.pdf,application/epub+zip,application/x-mobipocket-ebook,application/pdf,text/plain,application/vnd.comicbook+zip,application/octet-stream";
     input.oncancel = () => finish(null);
     input.onchange = async () => {
       const file = input.files?.[0];
@@ -1943,6 +2124,32 @@ export async function rssSetStarred(
     return { feeds: [], items: [] };
   }
   return invoke<RssState>("rss_set_starred", { itemId, starred });
+}
+
+export async function rssUpdateFeed(params: {
+  feedId: string;
+  title?: string;
+  category?: string | null;
+  updateCategory?: boolean;
+}): Promise<RssState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<RssState>("/api/rss/update-feed", {
+        feed_id: params.feedId,
+        title: params.title ?? null,
+        category: params.category ?? null,
+        update_category: Boolean(params.updateCategory),
+      });
+      if (res) return res;
+    }
+    return { feeds: [], items: [] };
+  }
+  return invoke<RssState>("rss_update_feed", {
+    feedId: params.feedId,
+    title: params.title ?? null,
+    category: params.category ?? null,
+    updateCategory: Boolean(params.updateCategory),
+  });
 }
 
 export async function rssImportOpml(opmlXml: string): Promise<RssState> {
@@ -2895,6 +3102,7 @@ export interface AppUpdateInfo {
   asset_name: string | null;
   asset_url: string | null;
   asset_size: number;
+  expected_sha256?: string | null;
 }
 
 export interface AppUpdateProgress {
@@ -2907,10 +3115,13 @@ export interface AppUpdateDownloadResult {
   saved_path: string;
   file_name: string;
   byte_size: number;
+  sha256?: string;
+  verified?: boolean;
 }
 
 export async function appCheckUpdate(
-  edition: "standard" | "eink"
+  edition: "standard" | "eink",
+  mirrorUrl?: string
 ): Promise<AppUpdateInfo> {
   if (!isTauriRuntime()) {
     const resp = await fetch(
@@ -2939,14 +3150,20 @@ export async function appCheckUpdate(
       asset_name: null,
       asset_url: null,
       asset_size: 0,
+      expected_sha256: null,
     };
   }
-  return invoke<AppUpdateInfo>("app_check_update", { edition });
+  return invoke<AppUpdateInfo>("app_check_update", {
+    edition,
+    mirrorUrl: mirrorUrl?.trim() ? mirrorUrl.trim() : null,
+  });
 }
 
 export async function appDownloadUpdate(
   downloadUrl: string,
-  fileName: string
+  fileName: string,
+  expectedSha256?: string | null,
+  mirrorUrl?: string
 ): Promise<AppUpdateDownloadResult> {
   if (!isTauriRuntime()) {
     window.open(downloadUrl, "_blank", "noopener,noreferrer");
@@ -2955,6 +3172,8 @@ export async function appDownloadUpdate(
   return invoke<AppUpdateDownloadResult>("app_download_update", {
     downloadUrl,
     fileName,
+    expectedSha256: expectedSha256?.trim() ? expectedSha256.trim() : null,
+    mirrorUrl: mirrorUrl?.trim() ? mirrorUrl.trim() : null,
   });
 }
 

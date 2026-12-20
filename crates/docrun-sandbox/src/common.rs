@@ -108,10 +108,48 @@ where
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut mem_exceeded_mb: Option<u64> = None;
+
+    let mem_limit_kb = policy.memory_limit_mb.saturating_mul(1024);
+    let mem_poll = async {
+        #[cfg(target_os = "linux")]
+        {
+            if mem_limit_kb == 0 {
+                std::future::pending::<u64>().await
+            } else if let Some(pid) = child_pid {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let rss_kb = read_linux_process_tree_rss_kb(pid);
+                    if rss_kb > mem_limit_kb {
+                        break rss_kb / 1024;
+                    }
+                }
+            } else {
+                std::future::pending::<u64>().await
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mem_limit_kb;
+            std::future::pending::<u64>().await
+        }
+    };
 
     let status = tokio::select! {
         res = child.wait() => {
             res.context("failed waiting on sandboxed process")?
+        }
+        used_mb = mem_poll => {
+            mem_exceeded_mb = Some(used_mb);
+            let _ = event_tx.send(RunEvent::Stderr {
+                chunk: format!(
+                    "\n[sandbox] 内存超限已终止进程：实际占用 {used_mb} MiB > 上限 {} MiB\n",
+                    policy.memory_limit_mb
+                ),
+            }).await;
+            on_kill(&mut child, child_pid);
+            let _ = child.kill().await;
+            child.wait().await.context("failed reaping memory-limited process")?
         }
         _ = tokio::time::sleep(policy.timeout) => {
             timed_out = true;
@@ -138,7 +176,7 @@ where
     }
 
     Ok(ExecOutcome {
-        exit_code: if timed_out || cancelled {
+        exit_code: if timed_out || cancelled || mem_exceeded_mb.is_some() {
             None
         } else {
             status.code()
@@ -147,6 +185,40 @@ where
         timed_out,
         cancelled,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn read_single_pid_rss_kb(pid: u32) -> u64 {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb_str) = rest.split_whitespace().next() {
+                return kb_str.parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_process_tree_rss_kb(root_pid: u32) -> u64 {
+    let mut total = read_single_pid_rss_kb(root_pid);
+    // Include direct children (e.g. bwrap -> python/node/compiled binary)
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{root_pid}/task")) {
+        for entry in tasks.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(raw) = std::fs::read_to_string(children_path) {
+                for tok in raw.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>() {
+                        total = total.saturating_add(read_single_pid_rss_kb(cpid));
+                    }
+                }
+            }
+        }
+    }
+    total
 }
 
 fn escape_seatbelt_path(path: &Path) -> String {

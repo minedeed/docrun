@@ -42,9 +42,11 @@
                 <data android:mimeType="application/x-mobipocket-ebook" />
                 <data android:mimeType="application/vnd.amazon.ebook" />
                 <data android:mimeType="application/vnd.amazon.mobi8-ebook" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
 
-            <!-- 兼容部分文件管理器/微信以 octet-stream 传递 .md / .txt / .csv / .epub / .azw3 / .mobi 文件 -->
+            <!-- 兼容部分文件管理器/微信以 octet-stream 传递 .md / .txt / .csv / .epub / .azw3 / .mobi / .cbz / .pdf 文件 -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -69,6 +71,10 @@
                 <data android:pathPattern=".*\\.MOBI" />
                 <data android:pathPattern=".*\\.kf8" />
                 <data android:pathPattern=".*\\.azw" />
+                <data android:pathPattern=".*\\.cbz" />
+                <data android:pathPattern=".*\\.CBZ" />
+                <data android:pathPattern=".*\\.pdf" />
+                <data android:pathPattern=".*\\.PDF" />
             </intent-filter>
 
             <!-- 系统「分享到 DocRun」：支持微信/浏览器文章链接、纯文本、文档与电子书文件 -->
@@ -84,6 +90,8 @@
                 <data android:mimeType="application/x-mobipocket-ebook" />
                 <data android:mimeType="application/vnd.amazon.ebook" />
                 <data android:mimeType="application/vnd.amazon.mobi8-ebook" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
+                <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>

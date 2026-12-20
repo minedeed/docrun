@@ -2,15 +2,20 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   Check,
+  Cloud,
   Code2,
+  Download,
   GitBranch,
   Globe,
   HardDrive,
+  ImageOff,
   Keyboard,
   Loader2,
   Palette,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Settings,
   Sliders,
@@ -20,19 +25,31 @@ import {
   X,
 } from "lucide-react";
 import {
+  deleteCustomRunner,
+  fetchRunners,
+  listCustomRunners,
   listSystemFonts,
+  saveCustomRunner,
+  vaultCleanOrphanAssets,
   vaultCreateBackup,
   vaultDeleteBackup,
+  vaultFindOrphanAssets,
   vaultGitInit,
   vaultGitSetRemote,
   vaultGitStatus,
   vaultGitSync,
   vaultListBackups,
   vaultRestoreBackup,
+  vaultWebdavSync,
+  vaultWebdavTest,
   type BackupSnapshot,
+  type CustomRunnerFile,
   type GitVaultStatus,
+  type OrphanAssetInfo,
   type SystemFontInfo,
+  type WebDavConfig,
 } from "../lib/ipc";
+import { exportVaultBundleHtml } from "../lib/exporter";
 import {
   CODE_FONT_OPTIONS,
   DEFAULT_KEYBINDINGS,
@@ -101,6 +118,84 @@ function formatUnix(ts: number): string {
   }
 }
 
+const WEBDAV_STORAGE_KEY = "docrun_webdav_config_v1";
+
+const CUSTOM_RUNNER_TEMPLATES: { id: string; label: string; toml: string }[] = [
+  {
+    id: "lua",
+    label: "Lua",
+    toml: `id = "lua"
+display_name = "Lua"
+aliases = ["lua5"]
+file_ext = "lua"
+run = ["lua", "{file}"]
+timeout_secs = 15
+memory_mb = 256
+allow_network = false
+`,
+  },
+  {
+    id: "ruby",
+    label: "Ruby",
+    toml: `id = "ruby"
+display_name = "Ruby"
+aliases = ["rb"]
+file_ext = "rb"
+run = ["ruby", "{file}"]
+timeout_secs = 15
+memory_mb = 256
+allow_network = false
+`,
+  },
+  {
+    id: "php",
+    label: "PHP",
+    toml: `id = "php"
+display_name = "PHP"
+aliases = []
+file_ext = "php"
+run = ["php", "{file}"]
+timeout_secs = 15
+memory_mb = 256
+allow_network = false
+`,
+  },
+  {
+    id: "perl",
+    label: "Perl",
+    toml: `id = "perl"
+display_name = "Perl"
+aliases = ["pl"]
+file_ext = "pl"
+run = ["perl", "{file}"]
+timeout_secs = 15
+memory_mb = 256
+allow_network = false
+`,
+  },
+];
+
+function loadSavedWebDavConfig(): WebDavConfig {
+  if (typeof localStorage === "undefined") {
+    return { endpoint_url: "", username: "", password: "", remote_root: "DocRunVault" };
+  }
+  try {
+    const raw = localStorage.getItem(WEBDAV_STORAGE_KEY);
+    if (!raw) {
+      return { endpoint_url: "", username: "", password: "", remote_root: "DocRunVault" };
+    }
+    const parsed = JSON.parse(raw) as Partial<WebDavConfig>;
+    return {
+      endpoint_url: parsed.endpoint_url ?? "",
+      username: parsed.username ?? "",
+      password: parsed.password ?? "",
+      remote_root: parsed.remote_root ?? "DocRunVault",
+    };
+  } catch {
+    return { endpoint_url: "", username: "", password: "", remote_root: "DocRunVault" };
+  }
+}
+
 export default function SettingsModal({
   open,
   initialTab = "general",
@@ -118,6 +213,8 @@ export default function SettingsModal({
     notebookContextMode,
     setNotebookContextMode,
     runners,
+    setRunners,
+    vault,
   } = useDocRunStore();
 
   const isEn = settings.language === "en";
@@ -135,6 +232,22 @@ export default function SettingsModal({
   const [gitRemoteDraft, setGitRemoteDraft] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [gitLog, setGitLog] = useState<string | null>(null);
+
+  // WebDAV state
+  const [webdavConfig, setWebdavConfig] = useState<WebDavConfig>(loadSavedWebDavConfig);
+  const [webdavBusy, setWebdavBusy] = useState(false);
+  const [webdavLog, setWebdavLog] = useState<string | null>(null);
+
+  // Orphan assets cleanup & batch export state
+  const [orphanAssets, setOrphanAssets] = useState<OrphanAssetInfo[] | null>(null);
+  const [orphanBusy, setOrphanBusy] = useState(false);
+  const [bundleExportBusy, setBundleExportBusy] = useState(false);
+
+  // Custom Runner TOML manager state
+  const [customRunners, setCustomRunners] = useState<CustomRunnerFile[]>([]);
+  const [runnerTomlDraft, setRunnerTomlDraft] = useState(CUSTOM_RUNNER_TEMPLATES[0].toml);
+  const [runnerBusy, setRunnerBusy] = useState(false);
+  const [runnerMsg, setRunnerMsg] = useState<string | null>(null);
 
   // Scanned local system fonts
   const [systemFonts, setSystemFonts] = useState<SystemFontInfo[]>([]);
@@ -214,11 +327,163 @@ export default function SettingsModal({
     }
   }, []);
 
+  const refreshCustomRunners = useCallback(async () => {
+    try {
+      const list = await listCustomRunners();
+      setCustomRunners(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (open && tab === "sync") {
       void refreshSyncInfo();
     }
-  }, [open, tab, refreshSyncInfo]);
+    if (open && tab === "sandbox") {
+      void refreshCustomRunners();
+    }
+  }, [open, tab, refreshSyncInfo, refreshCustomRunners]);
+
+  const updateWebdavField = (patch: Partial<WebDavConfig>) => {
+    setWebdavConfig((prev) => {
+      const next = { ...prev, ...patch };
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.setItem(WEBDAV_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleWebdavTest = async () => {
+    setWebdavBusy(true);
+    setWebdavLog(null);
+    try {
+      const res = await vaultWebdavTest(webdavConfig);
+      setWebdavLog(res.message);
+      onShowToast(res.message);
+    } catch (err) {
+      setWebdavLog(String(err));
+    } finally {
+      setWebdavBusy(false);
+    }
+  };
+
+  const handleWebdavSync = async () => {
+    setWebdavBusy(true);
+    setWebdavLog(null);
+    try {
+      const report = await vaultWebdavSync(webdavConfig);
+      const logLines = [report.summary, ...report.details].join("\n");
+      setWebdavLog(logLines);
+      if (report.downloaded > 0 || report.conflicts > 0) {
+        await onVaultRestored();
+      }
+      onShowToast(report.summary);
+    } catch (err) {
+      setWebdavLog(String(err));
+    } finally {
+      setWebdavBusy(false);
+    }
+  };
+
+  const handleScanOrphans = async () => {
+    setOrphanBusy(true);
+    try {
+      const items = await vaultFindOrphanAssets();
+      setOrphanAssets(items);
+      onShowToast(
+        items.length === 0
+          ? "扫描完成，assets/ 目录非常干净，没有孤立附件"
+          : `发现 ${items.length} 个未被任何笔记引用的孤立附件`
+      );
+    } catch (err) {
+      onShowToast(`扫描失败：${String(err)}`);
+    } finally {
+      setOrphanBusy(false);
+    }
+  };
+
+  const handleCleanOrphans = async () => {
+    if (!orphanAssets || orphanAssets.length === 0) return;
+    if (
+      !window.confirm(
+        `确定永久删除这 ${orphanAssets.length} 个未被引用的附件文件吗？`
+      )
+    ) {
+      return;
+    }
+    setOrphanBusy(true);
+    try {
+      const res = await vaultCleanOrphanAssets(
+        orphanAssets.map((a) => a.rel_path)
+      );
+      setOrphanAssets([]);
+      onShowToast(
+        `已清理 ${res.deleted_count} 个孤立附件，释放 ${formatBytes(res.freed_bytes)}`
+      );
+    } catch (err) {
+      onShowToast(`清理失败：${String(err)}`);
+    } finally {
+      setOrphanBusy(false);
+    }
+  };
+
+  const handleBatchExportHtml = async () => {
+    if (!vault) return;
+    setBundleExportBusy(true);
+    try {
+      const res = await exportVaultBundleHtml({
+        vaultName: vault.name,
+        entries: vault.entries,
+      });
+      if (res) {
+        onShowToast(`已批量导出 ${res.noteCount} 篇笔记至离线 HTML 合集`);
+      }
+    } catch (err) {
+      onShowToast(`批量导出失败：${String(err)}`);
+    } finally {
+      setBundleExportBusy(false);
+    }
+  };
+
+  const handleSaveCustomRunner = async () => {
+    if (!runnerTomlDraft.trim()) return;
+    setRunnerBusy(true);
+    setRunnerMsg(null);
+    try {
+      const saved = await saveCustomRunner(runnerTomlDraft);
+      await refreshCustomRunners();
+      const updatedList = await fetchRunners();
+      setRunners(updatedList);
+      setRunnerMsg(`已保存自定义语言 Runner：${saved.display_name} (${saved.id})`);
+      onShowToast(`已启用自定义语言：${saved.display_name}`);
+    } catch (err) {
+      setRunnerMsg(`校验或保存失败：${String(err)}`);
+    } finally {
+      setRunnerBusy(false);
+    }
+  };
+
+  const handleDeleteCustomRunner = async (id: string) => {
+    setRunnerBusy(true);
+    setRunnerMsg(null);
+    try {
+      await deleteCustomRunner(id);
+      await refreshCustomRunners();
+      const updatedList = await fetchRunners();
+      setRunners(updatedList);
+      onShowToast(`已删除自定义 Runner：${id}`);
+    } catch (err) {
+      setRunnerMsg(String(err));
+    } finally {
+      setRunnerBusy(false);
+    }
+  };
 
   // Capture keybinding when recording
   useEffect(() => {
@@ -563,6 +828,25 @@ export default function SettingsModal({
                       })
                     }
                     className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "GitHub Update Mirror URL" : "GitHub 更新加速镜像（可选）"}
+                  desc={
+                    isEn
+                      ? "Optional HTTPS mirror prefix used for release checks and downloads."
+                      : "国内网络访问 GitHub 较慢时，可填入 HTTPS 加速前缀（留空直连官方）。"
+                  }
+                >
+                  <input
+                    type="url"
+                    value={settings.githubMirrorUrl}
+                    onChange={(e) =>
+                      updateSettings({ githubMirrorUrl: e.target.value })
+                    }
+                    placeholder="https://ghfast.top"
+                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56"
                   />
                 </SettingRow>
 
@@ -1543,6 +1827,178 @@ export default function SettingsModal({
                   )}
                 </section>
 
+                {/* WebDAV Bidirectional Cloud Sync */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-slate-100">
+                      <Cloud className="h-4 w-4 text-sky-400" />
+                      <span>
+                        {isEn
+                          ? "WebDAV Bidirectional Sync (Jianguoyun / Nextcloud / Alist)"
+                          : "WebDAV 双向云同步（坚果云 / Nextcloud / Alist）"}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {isEn
+                      ? "Syncs Markdown notes, assets, RSS feeds, and ebook progress/annotations with automatic conflict copies."
+                      : "自动双向同步 Markdown 笔记、图片附件、RSS 订阅与电子书阅读进度/批注；双端冲突自动保留副本不丢数据。"}
+                  </p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="url"
+                      value={webdavConfig.endpoint_url}
+                      onChange={(e) =>
+                        updateWebdavField({ endpoint_url: e.target.value })
+                      }
+                      placeholder="https://dav.jianguoyun.com/dav/"
+                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={webdavConfig.remote_root}
+                      onChange={(e) =>
+                        updateWebdavField({ remote_root: e.target.value })
+                      }
+                      placeholder="远程子目录（如 DocRunVault）"
+                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={webdavConfig.username}
+                      onChange={(e) =>
+                        updateWebdavField({ username: e.target.value })
+                      }
+                      placeholder={isEn ? "Username / Email" : "用户名 / 邮箱"}
+                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <input
+                      type="password"
+                      value={webdavConfig.password}
+                      onChange={(e) =>
+                        updateWebdavField({ password: e.target.value })
+                      }
+                      placeholder={isEn ? "App Password" : "应用专用密码"}
+                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                      onClick={() => void handleWebdavTest()}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      {isEn ? "Test Connection" : "测试连接"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                      onClick={() => void handleWebdavSync()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 disabled:opacity-40"
+                    >
+                      {webdavBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
+                    </button>
+                  </div>
+                  {webdavLog && (
+                    <pre className="max-h-28 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                      {webdavLog}
+                    </pre>
+                  )}
+                </section>
+
+                {/* Orphan Assets Cleanup & Whole-Vault Batch HTML Export */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-slate-100">
+                      <ImageOff className="h-4 w-4 text-amber-400" />
+                      <span>
+                        {isEn
+                          ? "Orphan Assets Cleanup & Batch Export"
+                          : "孤立附件清理与整库批量导出"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={orphanBusy}
+                        onClick={() => void handleScanOrphans()}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {orphanBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Search className="h-3.5 w-3.5" />
+                        )}
+                        <span>{isEn ? "Scan assets/" : "扫描孤立附件"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bundleExportBusy || !vault}
+                        onClick={() => void handleBatchExportHtml()}
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30 disabled:opacity-40"
+                      >
+                        {bundleExportBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isEn ? "Export All Notes (HTML)" : "整库导出离线 HTML"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                  {orphanAssets !== null && (
+                    <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-[11px]">
+                      {orphanAssets.length === 0 ? (
+                        <div className="text-emerald-300">
+                          ✓ 所有 assets/ 中的附件均已被笔记引用，无需清理。
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-amber-300">
+                              发现 {orphanAssets.length} 个未引用附件（共{" "}
+                              {formatBytes(
+                                orphanAssets.reduce((acc, a) => acc + a.byte_size, 0)
+                              )}
+                              ）
+                            </span>
+                            <button
+                              type="button"
+                              disabled={orphanBusy}
+                              onClick={() => void handleCleanOrphans()}
+                              className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>一键清理全部</span>
+                            </button>
+                          </div>
+                          <div className="max-h-28 space-y-1 overflow-y-auto font-mono text-[10px] text-slate-400">
+                            {orphanAssets.map((a) => (
+                              <div
+                                key={a.rel_path}
+                                className="flex items-center justify-between gap-2"
+                              >
+                                <span className="truncate">{a.rel_path}</span>
+                                <span className="shrink-0">
+                                  {formatBytes(a.byte_size)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </section>
+
                 {/* LAN Companion Shortcut */}
                 <section className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/40 p-4">
                   <div className="flex items-center gap-2.5">
@@ -1687,6 +2143,31 @@ export default function SettingsModal({
                   />
                 </SettingRow>
 
+                <SettingRow
+                  title={isEn ? "RSS Background Auto-Refresh" : "RSS 订阅后台定时自动刷新"}
+                  desc={
+                    isEn
+                      ? "Automatically refresh subscribed feeds while DocRun is active."
+                      : "定时在后台拉取所有 RSS 订阅更新（0 表示仅手动刷新）。"
+                  }
+                >
+                  <select
+                    value={settings.rssAutoRefreshMins}
+                    onChange={(e) =>
+                      updateSettings({
+                        rssAutoRefreshMins: Number(e.target.value) || 0,
+                      })
+                    }
+                    className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    <option value={0}>{isEn ? "Manual only" : "仅手动刷新"}</option>
+                    <option value={15}>{isEn ? "Every 15 min" : "每 15 分钟"}</option>
+                    <option value={30}>{isEn ? "Every 30 min" : "每 30 分钟"}</option>
+                    <option value={60}>{isEn ? "Every 1 hour" : "每 1 小时"}</option>
+                    <option value={180}>{isEn ? "Every 3 hours" : "每 3 小时"}</option>
+                  </select>
+                </SettingRow>
+
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3.5">
                   <div className="mb-2 font-semibold text-slate-200">
                     {isEn ? "Detected Local Toolchains" : "已探测本机语言工具链"}
@@ -1705,6 +2186,95 @@ export default function SettingsModal({
                         <span>{r.display_name}</span>
                       </span>
                     ))}
+                  </div>
+                </div>
+
+                {/* Custom Runner TOML Manager (.docrun/runners/*.toml) */}
+                <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-200">
+                        {isEn
+                          ? "Custom Language Runners (.docrun/runners/*.toml)"
+                          : "自定义语言 Runner 管理（.docrun/runners/*.toml）"}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        {isEn
+                          ? "Add any interpreter/compiler via TOML without recompiling DocRun."
+                          : "可视化新增或编辑任意语言执行器（Lua、Ruby、PHP、Perl 等），即时生效。"}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {CUSTOM_RUNNER_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => {
+                            setRunnerTomlDraft(tpl.toml);
+                            setRunnerMsg(null);
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                        >
+                          <Plus className="h-2.5 w-2.5" />
+                          <span>{tpl.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {customRunners.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {customRunners.map((cr) => (
+                        <div
+                          key={cr.id}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-200"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setRunnerTomlDraft(cr.toml_content)}
+                            className="hover:underline"
+                          >
+                            {cr.display_name} ({cr.id})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={runnerBusy}
+                            onClick={() => void handleDeleteCustomRunner(cr.id)}
+                            className="text-slate-400 hover:text-rose-400"
+                            title="删除该自定义 Runner"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <textarea
+                    rows={8}
+                    value={runnerTomlDraft}
+                    onChange={(e) => setRunnerTomlDraft(e.target.value)}
+                    spellCheck={false}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] leading-relaxed text-slate-200 focus:border-sky-500 focus:outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-400">
+                      {runnerMsg ?? "保存后将自动校验 TOML 并刷新本机工具链列表"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={runnerBusy}
+                      onClick={() => void handleSaveCustomRunner()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 disabled:opacity-40"
+                    >
+                      {runnerBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isEn ? "Validate & Save TOML" : "校验并保存 Runner"}</span>
+                    </button>
                   </div>
                 </div>
               </div>

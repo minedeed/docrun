@@ -936,10 +936,171 @@ pub fn vault_find_replace(
     })
 }
 
+// ============================================================================
+// 6. Orphan Asset Detection & Safe Cleanup (assets/)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanAssetInfo {
+    pub rel_path: String,
+    pub byte_size: u64,
+    pub modified_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanCleanResult {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+}
+
+fn collect_asset_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_asset_files(base, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                if let Ok(norm) = normalize_rel_path(rel) {
+                    out.push((norm, path));
+                }
+            }
+        }
+    }
+}
+
+/// Scan `<vault>/assets/` and return files not referenced by any Markdown note in the vault.
+pub fn find_orphan_assets(vault_root: &Path) -> Result<Vec<OrphanAssetInfo>, String> {
+    let assets_dir = vault_root.join(crate::VAULT_ASSETS_DIR);
+    if !assets_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut asset_files = Vec::new();
+    collect_asset_files(vault_root, &assets_dir, &mut asset_files);
+    if asset_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut md_files = Vec::new();
+    collect_markdown_files(vault_root, vault_root, &mut md_files);
+
+    // Concatenate normalized contents for fast substring matching (also supports %20 URL-encoded spaces)
+    let mut combined_lower = String::new();
+    for (_rel, full_path) in md_files {
+        if let Ok(content) = fs::read_to_string(&full_path) {
+            combined_lower.push_str(&content.to_ascii_lowercase());
+            combined_lower.push('\n');
+        }
+    }
+
+    let mut orphans = Vec::new();
+    for (rel_path, full_path) in asset_files {
+        let rel_lower = rel_path.to_ascii_lowercase();
+        let rel_encoded = rel_lower.replace(' ', "%20");
+        let file_name_lower = full_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let file_name_encoded = file_name_lower.replace(' ', "%20");
+
+        let is_referenced = combined_lower.contains(&rel_lower)
+            || combined_lower.contains(&rel_encoded)
+            || (!file_name_lower.is_empty()
+                && (combined_lower.contains(&file_name_lower)
+                    || combined_lower.contains(&file_name_encoded)));
+
+        if !is_referenced {
+            let meta = fs::metadata(&full_path).ok();
+            let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_unix = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            orphans.push(OrphanAssetInfo {
+                rel_path,
+                byte_size,
+                modified_unix,
+            });
+        }
+    }
+
+    orphans.sort_by(|a, b| b.byte_size.cmp(&a.byte_size).then(a.rel_path.cmp(&b.rel_path)));
+    Ok(orphans)
+}
+
+/// Permanently remove verified orphan asset files strictly inside `<vault>/assets/`.
+pub fn clean_orphan_assets(
+    vault_root: &Path,
+    rel_paths: &[String],
+) -> Result<OrphanCleanResult, String> {
+    let assets_prefix = format!("{}/", crate::VAULT_ASSETS_DIR);
+    let mut deleted_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for raw in rel_paths {
+        let norm = normalize_rel_path(Path::new(raw)).map_err(|e| e.to_string())?;
+        if !norm.starts_with(&assets_prefix) {
+            return Err(format!("拒绝删除非 assets/ 目录下的文件: {norm}"));
+        }
+        let full = resolve_vault_path(vault_root, &norm).map_err(|e| e.to_string())?;
+        if full.is_file() {
+            let size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(&full).map_err(|e| format!("删除文件失败 ({norm}): {e}"))?;
+            deleted_count += 1;
+            freed_bytes = freed_bytes.saturating_add(size);
+        }
+    }
+
+    Ok(OrphanCleanResult {
+        deleted_count,
+        freed_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_orphan_assets_find_and_clean() {
+        let dir = tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("used.png"), b"12345").unwrap();
+        fs::write(assets.join("unused.png"), b"1234567890").unwrap();
+        fs::write(assets.join("my photo.jpg"), b"abcd").unwrap();
+
+        write_note(
+            dir.path(),
+            "note.md",
+            "![ok](assets/used.png)\n![encoded](assets/my%20photo.jpg)\n",
+        )
+        .unwrap();
+
+        let orphans = find_orphan_assets(dir.path()).unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].rel_path, "assets/unused.png");
+        assert_eq!(orphans[0].byte_size, 10);
+
+        // Must refuse deleting outside assets/
+        assert!(clean_orphan_assets(dir.path(), &["note.md".to_string()]).is_err());
+
+        let res = clean_orphan_assets(dir.path(), &["assets/unused.png".to_string()]).unwrap();
+        assert_eq!(res.deleted_count, 1);
+        assert_eq!(res.freed_bytes, 10);
+        assert!(!assets.join("unused.png").exists());
+        assert!(assets.join("used.png").exists());
+    }
 
     #[test]
     fn test_backup_and_restore_roundtrip() {

@@ -197,11 +197,11 @@ class MainActivity : TauriActivity() {
 
   private fun isEbookFile(fileName: String, mimeType: String?): Boolean {
     val lower = fileName.lowercase()
-    if (lower.endsWith(".epub") || lower.endsWith(".azw3") || lower.endsWith(".mobi") || lower.endsWith(".kf8") || lower.endsWith(".azw")) {
+    if (lower.endsWith(".epub") || lower.endsWith(".azw3") || lower.endsWith(".mobi") || lower.endsWith(".kf8") || lower.endsWith(".azw") || lower.endsWith(".cbz") || lower.endsWith(".pdf")) {
       return true
     }
     val mime = mimeType?.lowercase() ?: ""
-    return mime.contains("epub") || mime.contains("mobipocket") || mime.contains("amazon.ebook") || mime.contains("mobi8")
+    return mime.contains("epub") || mime.contains("mobipocket") || mime.contains("amazon.ebook") || mime.contains("mobi8") || mime.contains("comicbook") || mime == "application/pdf"
   }
 
   private fun copyUriToEbookCache(uri: Uri, fileName: String, maxBytes: Long = 100L * 1024L * 1024L): String? {

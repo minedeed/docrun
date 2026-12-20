@@ -42,7 +42,7 @@ jobs:
           body: |
             ## DocRun ${{ steps.meta.outputs.tag_name }}
 
-            本地优先跨端 Markdown 笔记 × 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3）× 多语言本地沙箱。
+            本地优先跨端 Markdown 笔记 × 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3 & MOBI & TXT & CBZ & PDF）× 多语言本地沙箱 × WebDAV / Git 同步。
 
             ### 包含安装包
             - **Android 标准版**：`DocRun-android-arm64.apk`
@@ -135,13 +135,16 @@ jobs:
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-android-arm64.apk
           DOCRUN_EDITION=eink pnpm tauri android build --apk --target aarch64
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk dist-apk/DocRun-Ink-android-arm64.apk
+          (cd dist-apk && sha256sum DocRun-android-arm64.apk > DocRun-android-arm64.apk.sha256 && sha256sum DocRun-Ink-android-arm64.apk > DocRun-Ink-android-arm64.apk.sha256)
           ls -lh dist-apk/
 
       - name: Upload Android APKs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.create-release.outputs.tag_name }}
-          files: dist-apk/*.apk
+          files: |
+            dist-apk/*.apk
+            dist-apk/*.sha256
           draft: false
 
   publish-tauri:

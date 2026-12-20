@@ -1,5 +1,5 @@
 import katex from "katex";
-import { exportSaveFile } from "./ipc";
+import { exportSaveFile, isMobilePlatform, readVaultNote, type NoteEntry } from "./ipc";
 import { markdownToHtml } from "./markdown";
 import { codeOutputKey, type CodeRunSnapshot } from "../store/docrunStore";
 
@@ -208,6 +208,132 @@ export async function exportNoteAsMarkdown(params: {
   });
 }
 
-export function exportNoteAsPdf(): void {
-  window.print();
+export async function exportNoteAsPdf(fallbackParams?: {
+  noteTitle: string;
+  markdown: string;
+  codeOutputs?: Record<string, CodeRunSnapshot>;
+}): Promise<"printed" | "exported_html" | null> {
+  if (!isMobilePlatform() && typeof window.print === "function") {
+    window.print();
+    return "printed";
+  }
+  if (!fallbackParams) return null;
+  const html = buildStandaloneHtml({
+    title: fallbackParams.noteTitle,
+    markdown: fallbackParams.markdown,
+    codeOutputs: fallbackParams.codeOutputs ?? {},
+    includeOutputs: true,
+  });
+  const saved = await exportSaveFile({
+    defaultFilename: `${fallbackParams.noteTitle}-printable.html`,
+    filterName: "Printable HTML (Print to PDF)",
+    extensions: ["html"],
+    content: html,
+    mimeType: "text/html;charset=utf-8",
+  });
+  return saved ? "exported_html" : null;
+}
+
+function flattenVaultEntries(entries: NoteEntry[]): NoteEntry[] {
+  const out: NoteEntry[] = [];
+  for (const e of entries) {
+    if (e.is_dir) {
+      out.push(...flattenVaultEntries(e.children));
+    } else {
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+/**
+ * Batch-export the entire Vault into a single self-contained offline HTML notebook
+ * with an interactive table-of-contents sidebar.
+ */
+export async function exportVaultBundleHtml(params: {
+  vaultName: string;
+  entries: NoteEntry[];
+}): Promise<{ savedPath: string; noteCount: number } | null> {
+  const notes = flattenVaultEntries(params.entries);
+  const renderedNotes: Array<{ id: string; relPath: string; title: string; html: string }> = [];
+
+  for (let i = 0; i < notes.length; i++) {
+    const entry = notes[i];
+    try {
+      const md = await readVaultNote(entry.rel_path);
+      const html = markdownToHtml(md);
+      renderedNotes.push({
+        id: `docrun-note-${i}`,
+        relPath: entry.rel_path,
+        title: entry.title,
+        html,
+      });
+    } catch {
+      // Skip unreadable files
+    }
+  }
+
+  const tocHtml = renderedNotes
+    .map(
+      (n) =>
+        `<li><a href="#${n.id}" title="${escapeHtml(n.relPath)}">${escapeHtml(n.title)}</a></li>`
+    )
+    .join("\n");
+
+  const articlesHtml = renderedNotes
+    .map(
+      (n) => `<article id="${n.id}" class="vault-note">
+  <div class="vault-note-path">${escapeHtml(n.relPath)}</div>
+  ${n.html}
+</article>`
+    )
+    .join("\n<hr />\n");
+
+  const bundle = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(params.vaultName)} — DocRun 离线知识库合集</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; display: flex; min-height: 100vh; font-family: "Inter", "Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif; color: #0f172a; background: #fff; }
+    nav { width: 260px; flex-shrink: 0; border-right: 1px solid #e2e8f0; background: #f8fafc; padding: 1rem; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+    nav h1 { font-size: 1rem; margin: 0 0 0.75rem; color: #0284c7; }
+    nav ul { list-style: none; padding: 0; margin: 0; }
+    nav li { margin: 0.25rem 0; }
+    nav a { display: block; padding: 0.3rem 0.5rem; border-radius: 0.375rem; color: #334155; text-decoration: none; font-size: 0.85rem; }
+    nav a:hover { background: #e0f2fe; color: #0369a1; }
+    main { flex: 1; max-width: 860px; margin: 0 auto; padding: 2rem 1.75rem 4rem; line-height: 1.78; }
+    .vault-note-path { font-family: monospace; font-size: 0.75rem; color: #64748b; margin-bottom: 0.5rem; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 1rem; border-radius: 0.5rem; overflow-x: auto; }
+    code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.88em; }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+    th, td { border: 1px solid #cbd5e1; padding: 0.45rem 0.65rem; text-align: left; }
+    blockquote { margin: 1rem 0; padding: 0.45rem 1rem; border-left: 3px solid #0284c7; background: #f0f9ff; }
+    hr { border: none; border-top: 1px solid #e2e8f0; margin: 3rem 0; }
+    @media (max-width: 768px) { body { flex-direction: column; } nav { width: 100%; height: auto; position: static; border-right: none; border-bottom: 1px solid #e2e8f0; } }
+  </style>
+</head>
+<body>
+  <nav>
+    <h1>${escapeHtml(params.vaultName)} (${renderedNotes.length})</h1>
+    <ul>${tocHtml}</ul>
+  </nav>
+  <main>
+    ${articlesHtml}
+    <footer style="margin-top:3rem;font-size:0.8rem;color:#64748b">Exported ${renderedNotes.length} notes by DocRun (docrun.ink)</footer>
+  </main>
+</body>
+</html>`;
+
+  const savedPath = await exportSaveFile({
+    defaultFilename: `${params.vaultName || "DocRunVault"}-bundle.html`,
+    filterName: "Offline HTML Bundle",
+    extensions: ["html"],
+    content: bundle,
+    mimeType: "text/html;charset=utf-8",
+  });
+  if (!savedPath) return null;
+  return { savedPath, noteCount: renderedNotes.length };
 }

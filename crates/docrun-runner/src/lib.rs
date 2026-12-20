@@ -91,6 +91,93 @@ pub struct RunOptions {
     pub allow_network: Option<bool>,
     pub timeout_secs: Option<u64>,
     pub max_output_bytes: Option<usize>,
+    #[serde(default)]
+    pub interactive_stdin: bool,
+}
+
+/// Custom user-defined runner TOML file stored in `<vault>/.docrun/runners/<id>.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomRunnerFile {
+    pub id: String,
+    pub display_name: String,
+    pub toml_content: String,
+}
+
+pub fn list_custom_runner_files(vault_root: &Path) -> Vec<CustomRunnerFile> {
+    let dir = vault_root.join(".docrun").join("runners");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(spec) = toml::from_str::<RunnerSpec>(&raw) {
+            out.push(CustomRunnerFile {
+                id: spec.id,
+                display_name: spec.display_name,
+                toml_content: raw,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+pub fn save_custom_runner_toml(
+    vault_root: &Path,
+    toml_content: &str,
+) -> Result<CustomRunnerFile, String> {
+    let spec: RunnerSpec = toml::from_str(toml_content)
+        .map_err(|e| format!("TOML 语法或字段校验失败：{e}"))?;
+    let clean_id: String = spec
+        .id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean_id.is_empty() {
+        return Err("语言 id 不能为空，且仅允许英文字母、数字、- 和 _".to_string());
+    }
+    if spec.run.is_empty() {
+        return Err("run 命令数组不能为空".to_string());
+    }
+    let dir = vault_root.join(".docrun").join("runners");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建自定义 Runner 目录: {e}"))?;
+    let path = dir.join(format!("{clean_id}.toml"));
+    fs::write(&path, toml_content).map_err(|e| format!("保存 Runner 配置失败: {e}"))?;
+    Ok(CustomRunnerFile {
+        id: clean_id,
+        display_name: spec.display_name,
+        toml_content: toml_content.to_string(),
+    })
+}
+
+pub fn delete_custom_runner_toml(vault_root: &Path, id: &str) -> Result<bool, String> {
+    let clean_id: String = id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean_id.is_empty() {
+        return Err("无效的 Runner id".to_string());
+    }
+    let path = vault_root
+        .join(".docrun")
+        .join("runners")
+        .join(format!("{clean_id}.toml"));
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("删除 Runner 配置失败: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn default_timeout_secs() -> u64 {
@@ -249,6 +336,19 @@ pub async fn execute_snippet(
     code: &str,
     options: RunOptions,
     backend: Arc<dyn SandboxBackend>,
+    event_tx: mpsc::Sender<RunEvent>,
+    cancel: CancellationToken,
+) -> Result<ExecOutcome, RunnerError> {
+    execute_snippet_with_stdin(spec, code, options, backend, None, event_tx, cancel).await
+}
+
+/// Same as `execute_snippet`, with an optional live interactive `stdin` channel.
+pub async fn execute_snippet_with_stdin(
+    spec: &RunnerSpec,
+    code: &str,
+    options: RunOptions,
+    backend: Arc<dyn SandboxBackend>,
+    live_stdin_rx: Option<mpsc::Receiver<String>>,
     event_tx: mpsc::Sender<RunEvent>,
     cancel: CancellationToken,
 ) -> Result<ExecOutcome, RunnerError> {
@@ -431,13 +531,32 @@ pub async fn execute_snippet(
         })
         .await;
 
-    let (stdin_tx, stdin_rx) = mpsc::channel(4);
-    if let Some(input) = options.stdin {
-        if !input.is_empty() {
-            let _ = stdin_tx.send(input).await;
+    let stdin_rx = if let Some(mut live_rx) = live_stdin_rx {
+        let (tx, rx) = mpsc::channel(16);
+        let initial = options.stdin;
+        tokio::spawn(async move {
+            if let Some(input) = initial {
+                if !input.is_empty() {
+                    let _ = tx.send(input).await;
+                }
+            }
+            while let Some(chunk) = live_rx.recv().await {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    } else {
+        let (stdin_tx, stdin_rx) = mpsc::channel(4);
+        if let Some(input) = options.stdin {
+            if !input.is_empty() {
+                let _ = stdin_tx.send(input).await;
+            }
         }
-    }
-    drop(stdin_tx); // Close stdin so programs expecting EOF finish immediately.
+        drop(stdin_tx); // Close stdin so programs expecting EOF finish immediately.
+        stdin_rx
+    };
 
     let outcome = backend
         .execute(run_cmd, policy, stdin_rx, inner_tx.clone(), cancel)
@@ -689,5 +808,46 @@ run = ["ruby", "{file}"]
         assert_eq!(reg.resolve("python").unwrap().display_name, "Python Custom");
         assert_eq!(reg.resolve("py3").unwrap().timeout_secs, 20);
         assert_eq!(reg.resolve("rb").unwrap().id, "ruby");
+    }
+
+    #[test]
+    fn test_custom_runner_toml_crud_and_validation() {
+        let vault = TempDir::new().unwrap();
+
+        // Invalid TOML must fail validation cleanly
+        assert!(save_custom_runner_toml(vault.path(), "id = 123\nnot valid toml [").is_err());
+        // Empty run array must be rejected
+        assert!(save_custom_runner_toml(
+            vault.path(),
+            r#"
+id = "empty"
+display_name = "Empty"
+file_ext = "txt"
+run = []
+"#
+        )
+        .is_err());
+
+        let saved = save_custom_runner_toml(
+            vault.path(),
+            r#"
+id = "lua"
+display_name = "Lua"
+aliases = ["lua5"]
+file_ext = "lua"
+run = ["lua", "{file}"]
+timeout_secs = 15
+"#,
+        )
+        .unwrap();
+        assert_eq!(saved.id, "lua");
+        assert_eq!(saved.display_name, "Lua");
+
+        let list = list_custom_runner_files(vault.path());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "lua");
+
+        assert!(delete_custom_runner_toml(vault.path(), "lua").unwrap());
+        assert!(list_custom_runner_files(vault.path()).is_empty());
     }
 }

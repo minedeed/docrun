@@ -11,6 +11,7 @@ import {
   UI_ZOOM_MAX,
   UI_ZOOM_MIN,
 } from "./settings";
+import { translate } from "./i18n";
 
 describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
   beforeEach(() => {
@@ -61,5 +62,21 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     expect(root.style.getPropertyValue("--docrun-ui-zoom")).toBe("1");
     expect(root.style.getPropertyValue("--docrun-css-zoom")).toBe("1");
     expect(root.style.getPropertyValue("--docrun-font-size")).toBe("0.9375rem");
+  });
+
+  it("persists RSS auto-refresh interval, GitHub mirror URL, and translates i18n keys", () => {
+    persistSettings({
+      ...DEFAULT_APP_SETTINGS,
+      rssAutoRefreshMins: 30,
+      githubMirrorUrl: "https://ghfast.top",
+    });
+    const loaded = loadInitialSettings();
+    expect(loaded.rssAutoRefreshMins).toBe(30);
+    expect(loaded.githubMirrorUrl).toBe("https://ghfast.top");
+
+    expect(translate("zh-CN", "mobile.books")).toBe("书架");
+    expect(translate("en", "mobile.books")).toBe("Books");
+    expect(translate("en", "error.retry")).toBe("Try Recover");
+    expect(translate("en", "update.verified")).toBe("SHA-256 Verified");
   });
 });

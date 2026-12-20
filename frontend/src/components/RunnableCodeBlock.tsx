@@ -29,7 +29,9 @@ import {
 } from "lucide-react";
 import { getToolchainGuide, parseDiagnostics } from "../lib/diagnostics";
 import {
+  closeCodeStdin,
   runCodeSnippet,
+  sendCodeStdin,
   stopCodeRun,
   type RunEvent,
 } from "../lib/ipc";
@@ -89,6 +91,8 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
     () => !node.textContent.trim()
   );
   const [stdin, setStdin] = useState("");
+  const [interactiveStdin, setInteractiveStdin] = useState(false);
+  const [liveInput, setLiveInput] = useState("");
   const [showStdin, setShowStdin] = useState(false);
   const [showJudge, setShowJudge] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
@@ -197,6 +201,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
           stdin: stdin || undefined,
           allow_network: allowNetwork,
           timeout_secs: useDocRunStore.getState().settings.sandboxTimeoutSecs,
+          interactive_stdin: interactiveStdin,
         },
         onEvent: (ev: RunEvent) => {
           switch (ev.type) {
@@ -970,14 +975,29 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
       {/* Optional stdin drawer */}
       {showStdin && !isMermaid && (
         <div className="border-t border-slate-800 bg-slate-900/60 px-3 py-2">
-          <label className="mb-1 block font-mono text-[11px] text-slate-400">
-            标准输入 (stdin)
-          </label>
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <label className="font-mono text-[11px] text-slate-400">
+              标准输入 (stdin)
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={interactiveStdin}
+                onChange={(e) => setInteractiveStdin(e.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              <span>运行时实时交互输入 (Live Stdin)</span>
+            </label>
+          </div>
           <textarea
             value={stdin}
             onChange={(e) => setStdin(e.target.value)}
             rows={2}
-            placeholder="每行作为一次 input() / scanf() 输入..."
+            placeholder={
+              interactiveStdin
+                ? "预置初始输入（可选）；运行后可在下方输出区逐行实时发送输入..."
+                : "每行作为一次 input() / scanf() 输入..."
+            }
             className="w-full rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-sky-500/60 focus:outline-none"
           />
         </div>
@@ -1200,6 +1220,46 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
             <p className="mt-1.5 text-amber-300">
               [输出超过安全上限，已自动截断]
             </p>
+          )}
+          {running && interactiveStdin && activeRunIdRef.current && (
+            <form
+              className="mt-2 flex items-center gap-1.5 border-t border-slate-800/80 pt-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const rid = activeRunIdRef.current;
+                if (!rid) return;
+                const line = liveInput + "\n";
+                setLiveInput("");
+                setStdout((prev) => prev + `> ${line}`);
+                void sendCodeStdin(rid, line);
+              }}
+            >
+              <span className="font-mono text-sky-400">&gt;</span>
+              <input
+                type="text"
+                value={liveInput}
+                onChange={(e) => setLiveInput(e.target.value)}
+                placeholder="输入一行并回车发送到正在运行的程序..."
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="shrink-0 rounded bg-sky-600 px-2.5 py-1 font-sans text-[11px] font-medium text-white hover:bg-sky-500"
+              >
+                发送
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const rid = activeRunIdRef.current;
+                  if (rid) void closeCodeStdin(rid);
+                }}
+                title="关闭标准输入流 (发送 EOF / Ctrl+D)"
+                className="shrink-0 rounded border border-slate-700 px-2 py-1 font-sans text-[11px] text-slate-300 hover:bg-slate-800"
+              >
+                EOF
+              </button>
+            </form>
           )}
         </div>
       )}

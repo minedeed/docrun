@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
 use crate::common::supervise_child_with;
@@ -27,7 +28,7 @@ pub fn probe_capability() -> SandboxCapability {
         fs_isolation: false,
         net_isolation: false,
         note: Some(
-            "Windows Job Object process-tree & active-process limits with isolated env/workdir ready."
+            "Windows Job Object process-tree, memory & active-process limits with isolated env/workdir ready."
                 .to_string(),
         ),
     }
@@ -43,7 +44,7 @@ unsafe impl Send for JobGuard {}
 unsafe impl Sync for JobGuard {}
 
 impl JobGuard {
-    fn create(max_pids: u32) -> Option<Self> {
+    fn create(max_pids: u32, memory_mb: u64) -> Option<Self> {
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return None;
@@ -52,6 +53,11 @@ impl JobGuard {
         info.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         info.BasicLimitInformation.ActiveProcessLimit = max_pids.max(4);
+        if memory_mb > 0 {
+            let bytes = (memory_mb.max(128) as usize).saturating_mul(1024 * 1024);
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = bytes;
+        }
 
         let ok = unsafe {
             SetInformationJobObject(
@@ -136,7 +142,10 @@ impl SandboxBackend for WindowsJobBackend {
             .spawn()
             .with_context(|| format!("failed to spawn Windows process for {}", cmd.program))?;
 
-        let job = JobGuard::create(policy.max_pids.min(u32::MAX as u64) as u32);
+        let job = JobGuard::create(
+            policy.max_pids.min(u32::MAX as u64) as u32,
+            policy.memory_limit_mb,
+        );
         if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
             j.assign_process(raw as HANDLE);
         }

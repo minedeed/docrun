@@ -884,6 +884,43 @@ pub fn set_rss_starred(
     Ok(state)
 }
 
+/// Rename a subscribed RSS feed and/or update its category folder.
+pub fn update_rss_feed(
+    vault_root: &Path,
+    feed_id: &str,
+    title: Option<&str>,
+    category: Option<Option<&str>>,
+) -> Result<RssState, ReaderError> {
+    let mut state = load_store(vault_root)?;
+    let mut new_title_applied: Option<String> = None;
+    {
+        let feed = state
+            .feeds
+            .iter_mut()
+            .find(|f| f.id == feed_id)
+            .ok_or_else(|| ReaderError::NotFound(feed_id.to_string()))?;
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            feed.title = t.to_string();
+            new_title_applied = Some(t.to_string());
+        }
+        if let Some(cat_opt) = category {
+            feed.category = cat_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+        }
+    }
+    if let Some(nt) = new_title_applied {
+        for item in &mut state.items {
+            if item.feed_id == feed_id {
+                item.feed_title = nt.clone();
+            }
+        }
+    }
+    save_store(vault_root, &mut state)?;
+    Ok(state)
+}
+
 /// Extract `(title, xmlUrl, category)` entries from an OPML 1.0/2.0 document.
 pub fn parse_opml_outlines(opml_xml: &str) -> Vec<(String, String, Option<String>)> {
     let mut out = Vec::new();
@@ -1187,5 +1224,15 @@ mod tests {
         let reparsed = parse_opml_outlines(&exported);
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].2.as_deref(), Some("Tech"));
+
+        // Verify feed rename & category editing updates both feed and item titles
+        let updated = update_rss_feed(tmp.path(), "f1", Some("精选技术源"), Some(Some("编程"))).unwrap();
+        assert_eq!(updated.feeds[0].title, "精选技术源");
+        assert_eq!(updated.feeds[0].category.as_deref(), Some("编程"));
+        assert_eq!(updated.items[0].feed_title, "精选技术源");
+
+        // Clearing category to None
+        let cleared = update_rss_feed(tmp.path(), "f1", None, Some(None)).unwrap();
+        assert_eq!(cleared.feeds[0].category, None);
     }
 }

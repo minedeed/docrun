@@ -1247,18 +1247,51 @@ nav {
   animation: dr-view-enter 220ms var(--dr-ease-out) both;
 }
 
-.docrun-drawer-panel {
-  transition: transform 280ms var(--dr-ease-out);
+@keyframes dr-drawer-slide-in {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.docrun-drawer-slide-in {
+  animation: dr-drawer-slide-in 260ms var(--dr-ease-out) both;
   will-change: transform;
+}
+
+.docrun-drawer-panel {
+  transition:
+    transform 280ms var(--dr-ease-out),
+    translate 280ms var(--dr-ease-out);
+  will-change: transform, translate;
+}
+
+.docrun-drawer-open {
+  transform: translate3d(0, 0, 0);
+}
+
+.docrun-drawer-closed {
+  transform: translate3d(-100%, 0, 0);
 }
 
 .docrun-drawer-backdrop {
   transition: opacity 240ms var(--dr-ease-out);
 }
 
+.docrun-sidebar-anim {
+  transition:
+    width 240ms var(--dr-ease-out),
+    opacity 200ms var(--dr-ease-out),
+    border-color 200ms var(--dr-ease-out);
+}
+
 .docrun-tab-indicator {
-  transition: transform 280ms var(--dr-ease-out);
-  will-change: transform;
+  transition:
+    transform 280ms var(--dr-ease-out),
+    translate 280ms var(--dr-ease-out);
+  will-change: transform, translate;
 }
 
 /* Tactile button press feel */
@@ -1350,16 +1383,12 @@ html[data-theme="eink"] {
   --cm-invalid: #000000;
 }
 
-/* Kill ALL animations, transitions, shadows, blur & scaling in BOTH DocRun Ink APK (`data-eink="true"`) and `eink` theme */
-html[data-eink="true"],
+/* Kill ALL animations, transitions, shadows, blur & scaling ONLY when the E-Ink skin (`data-theme="eink"`) is active */
 html[data-theme="eink"] {
   scroll-behavior: auto !important;
   overscroll-behavior: none !important;
 }
 
-html[data-eink="true"] *,
-html[data-eink="true"] *::before,
-html[data-eink="true"] *::after,
 html[data-theme="eink"] *,
 html[data-theme="eink"] *::before,
 html[data-theme="eink"] *::after {
@@ -1404,24 +1433,16 @@ html[data-theme="eink"] *::after {
   object-fit: contain;
 }
 
-html[data-eink="true"] button:not(:disabled):active,
 html[data-theme="eink"] button:not(:disabled):active,
-html[data-eink="true"] .group:hover img,
 html[data-theme="eink"] .group:hover img {
   transform: none !important;
 }
 
-html[data-eink="true"] .animate-spin,
-html[data-eink="true"] .animate-pulse,
-html[data-eink="true"] .animate-bounce,
-html[data-eink="true"] .docrun-hl-pulse,
 html[data-theme="eink"] .animate-spin,
 html[data-theme="eink"] .animate-pulse,
 html[data-theme="eink"] .animate-bounce,
 html[data-theme="eink"] .docrun-hl-pulse,
-html[data-eink="true"] .cm-cursorLayer,
 html[data-theme="eink"] .cm-cursorLayer,
-html[data-eink="true"] .ProseMirror-gapcursor::after,
 html[data-theme="eink"] .ProseMirror-gapcursor::after {
   animation: none !important;
   opacity: 1 !important;
@@ -1432,10 +1453,8 @@ html[data-theme="eink"] .docrun-popover {
   background-color: #ffffff !important;
 }
 
-/* Eliminate all frosted-glass blur, dim washes, and drawer/modal animations in Ink edition & E-Ink theme */
-html[data-eink="true"] .docrun-drawer-backdrop,
+/* Eliminate frosted-glass blur, dim washes, and drawer/modal animations ONLY in E-Ink skin */
 html[data-theme="eink"] .docrun-drawer-backdrop,
-html[data-eink="true"] .docrun-modal-backdrop,
 html[data-theme="eink"] .docrun-modal-backdrop {
   background-color: transparent !important;
   backdrop-filter: none !important;
@@ -1444,11 +1463,12 @@ html[data-theme="eink"] .docrun-modal-backdrop {
   animation: none !important;
 }
 
-html[data-eink="true"] .docrun-drawer-panel,
-html[data-theme="eink"] .docrun-drawer-panel {
+html[data-theme="eink"] .docrun-drawer-panel,
+html[data-theme="eink"] .docrun-drawer-slide-in {
   transition: none !important;
   animation: none !important;
   transform: none !important;
+  translate: none !important;
   box-shadow: none !important;
   will-change: auto !important;
 }

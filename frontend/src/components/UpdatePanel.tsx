@@ -7,6 +7,7 @@ import {
   FolderOpen,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
@@ -24,6 +25,7 @@ import {
   type AppUpdateProgress,
 } from "../lib/ipc";
 import { isEinkEdition } from "../lib/themes";
+import { useDocRunStore } from "../store/docrunStore";
 
 const AUTO_CHECK_KEY = "docrun_auto_check_update_v1";
 
@@ -67,6 +69,9 @@ export function UpdateCheckCard({
     null
   );
   const [autoCheck, setAutoCheck] = useState<boolean>(getAutoCheckUpdateEnabled);
+  const githubMirrorUrl = useDocRunStore((s) => s.settings.githubMirrorUrl);
+  const langIsEn = useDocRunStore((s) => s.settings.language === "en");
+  const effectiveEn = isEn || langIsEn;
 
   const isInk = isEinkEdition();
   const isMobile = isMobilePlatform();
@@ -91,11 +96,14 @@ export function UpdateCheckCard({
     setDownloaded(null);
     setInstallResult(null);
     try {
-      const res = await appCheckUpdate(isInk ? "eink" : "standard");
+      const res = await appCheckUpdate(
+        isInk ? "eink" : "standard",
+        githubMirrorUrl || undefined
+      );
       setInfo(res);
       if (!res.has_update) {
         onShowToast?.(
-          isEn
+          effectiveEn
             ? `Already up to date (v${res.current_version})`
             : `当前已是最新版本（v${res.current_version}）`
         );
@@ -105,7 +113,7 @@ export function UpdateCheckCard({
     } finally {
       setChecking(false);
     }
-  }, [isEn, isInk, onShowToast]);
+  }, [effectiveEn, githubMirrorUrl, isInk, onShowToast]);
 
   const runInstall = useCallback(
     async (savedPath: string) => {
@@ -138,23 +146,28 @@ export function UpdateCheckCard({
     setInstallResult(null);
     setProgress({ downloaded: 0, total: info.asset_size, percent: 0 });
     try {
-      const result = await appDownloadUpdate(info.asset_url, info.asset_name);
+      const result = await appDownloadUpdate(
+        info.asset_url,
+        info.asset_name,
+        info.expected_sha256 ?? null,
+        githubMirrorUrl || undefined
+      );
       setDownloaded(result);
       setDownloading(false);
       if (result.saved_path) {
         onShowToast?.(
-          isEn
+          effectiveEn
             ? `Downloaded ${result.file_name}`
             : `更新包下载完成：${result.file_name}`
         );
-        // Automatically launch installer (pkexec apt-get on Ubuntu/Debian .deb, native installer on Android/Windows/macOS)
+        // Automatically launch installer (pkexec apt-get on Ubuntu/Debian .deb, AppImage atomic swap, native installer on Android/Windows/macOS)
         await runInstall(result.saved_path);
       }
     } catch (err) {
       setError(String(err));
       setDownloading(false);
     }
-  }, [info, isEn, onShowToast, runInstall]);
+  }, [effectiveEn, githubMirrorUrl, info, onShowToast, runInstall]);
 
   return (
     <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-3.5 text-xs">
@@ -335,6 +348,19 @@ export function UpdateCheckCard({
               </div>
               {installResult?.message && !installResult.needs_restart && (
                 <p className="text-[10px] opacity-85">{installResult.message}</p>
+              )}
+              {downloaded.sha256 && (
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] opacity-85">
+                  <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-400" />
+                  <span>
+                    {downloaded.verified
+                      ? effectiveEn
+                        ? "SHA-256 Verified"
+                        : "SHA-256 校验通过"
+                      : "SHA-256"}
+                    : {downloaded.sha256.slice(0, 16)}…
+                  </span>
+                </div>
               )}
             </div>
           )}

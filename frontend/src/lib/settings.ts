@@ -90,6 +90,8 @@ export interface AppSettings {
   maxBackups: number;
   dailyWordGoal: number;
   sandboxTimeoutSecs: number;
+  rssAutoRefreshMins: number;
+  githubMirrorUrl: string;
   keybindings: Record<ShortcutActionId, string>;
 }
 
@@ -118,6 +120,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   maxBackups: 10,
   dailyWordGoal: 1000,
   sandboxTimeoutSecs: 15,
+  rssAutoRefreshMins: 0,
+  githubMirrorUrl: "",
   keybindings: { ...DEFAULT_KEYBINDINGS },
 };
 
@@ -288,6 +292,15 @@ export function loadInitialSettings(): AppSettings {
         3,
         120
       ),
+      rssAutoRefreshMins: clampNumber(
+        parsed.rssAutoRefreshMins ?? DEFAULT_APP_SETTINGS.rssAutoRefreshMins,
+        0,
+        1440
+      ),
+      githubMirrorUrl:
+        typeof parsed.githubMirrorUrl === "string"
+          ? parsed.githubMirrorUrl.trim()
+          : "",
       keybindings: {
         ...DEFAULT_KEYBINDINGS,
         ...(parsed.keybindings ?? {}),

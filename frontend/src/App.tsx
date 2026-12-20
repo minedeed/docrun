@@ -213,7 +213,7 @@ function resolveVaultRelPathIfInside(
 }
 
 function isEbookExt(nameOrPath: string): boolean {
-  return /\.(epub|azw3|mobi|kf8|azw)$/i.test(nameOrPath);
+  return /\.(epub|azw3|mobi|kf8|azw|cbz|pdf)$/i.test(nameOrPath);
 }
 
 function isMarkdownLikeExt(nameOrPath: string): boolean {
@@ -731,7 +731,9 @@ export default function App() {
     if (!isTauriRuntime() || !getAutoCheckUpdateEnabled()) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void appCheckUpdate(isEinkEdition() ? "eink" : "standard")
+      const mirrorUrl =
+        useDocRunStore.getState().settings.githubMirrorUrl || undefined;
+      void appCheckUpdate(isEinkEdition() ? "eink" : "standard", mirrorUrl)
         .then((info) => {
           if (!cancelled && info.has_update) {
             setAvailableUpdate(info);
@@ -2107,8 +2109,18 @@ export default function App() {
       return;
     }
     switchEditorMode("wysiwyg");
-    window.setTimeout(() => exportNoteAsPdf(), 120);
-  }, [activeNotePath, switchEditorMode]);
+    window.setTimeout(() => {
+      void exportNoteAsPdf({
+        noteTitle: activeNoteTitle,
+        markdown: latestMarkdownRef.current,
+        codeOutputs,
+      }).then((res) => {
+        if (res === "exported_html") {
+          showToast("移动端已导出可打印排版 HTML，可在浏览器中另存为 PDF");
+        }
+      });
+    }, 120);
+  }, [activeNotePath, activeNoteTitle, codeOutputs, showToast, switchEditorMode]);
 
   const handleCreateNoteFromText = useCallback(
     async (title: string, content: string) => {
@@ -3139,16 +3151,25 @@ export default function App() {
           <div className="fixed inset-0 z-50 cursor-col-resize select-none" />
         )}
 
-        {/* Left Sidebar: Vault Files, Tags, Outline & Toolchains */}
+        {/* Left Sidebar: Vault Files, Tags, Outline & Toolchains (smooth slide/collapse on non-E-Ink themes) */}
         <aside
-          style={{ "--dr-sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
+          style={
+            {
+              "--dr-sidebar-w": showSidebar ? `${sidebarWidth}px` : "0px",
+            } as React.CSSProperties
+          }
+          aria-hidden={mobileTab !== "files" && !showSidebar}
           className={`docrun-no-print docrun-sidebar ${
+            draggingPane === "sidebar" ? "" : "docrun-sidebar-anim"
+          } ${
             mobileTab === "files"
-              ? "flex"
-              : showSidebar
-                ? "hidden lg:flex"
-                : "hidden"
-          } w-full shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/75 lg:w-[var(--dr-sidebar-w)]`}
+              ? "flex w-full"
+              : "hidden lg:flex"
+          } shrink-0 flex-col overflow-hidden bg-slate-900/75 lg:w-[var(--dr-sidebar-w)] ${
+            showSidebar
+              ? "border-r border-slate-800/80 opacity-100"
+              : "border-r border-slate-800/80 opacity-100 lg:pointer-events-none lg:border-r-0 lg:opacity-0"
+          }`}
         >
           {/* Vault Header + Actions (Clean 2-button mobile header + ⋯ tray, full inline on desktop) */}
           <div className="relative flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
@@ -4866,7 +4887,7 @@ export default function App() {
               松开即可打开或导入文档
             </div>
             <div className="text-xs text-slate-400">
-              支持拖入本地 Markdown（.md / .markdown / .txt）与电子书（.epub / .azw3 / .mobi）
+              支持拖入本地 Markdown（.md / .markdown / .txt）与电子书/漫画/PDF（.epub / .azw3 / .mobi / .cbz / .pdf）
             </div>
           </div>
         </div>
@@ -4897,7 +4918,7 @@ export default function App() {
                   : ""
               }
             >
-              笔记
+              {t("mobile.files")}
             </span>
           </button>
           <button
@@ -4909,7 +4930,7 @@ export default function App() {
           >
             <BookOpen className="h-4 w-4" />
             <span className={mobileTab === "books" ? "font-medium" : ""}>
-              书架
+              {t("mobile.books")}
             </span>
           </button>
           <button
@@ -4921,7 +4942,7 @@ export default function App() {
           >
             <Rss className="h-4 w-4" />
             <span className={mobileTab === "rss" ? "font-medium" : ""}>
-              订阅
+              {t("mobile.rss")}
             </span>
           </button>
         </nav>

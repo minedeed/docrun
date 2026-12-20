@@ -2,24 +2,27 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use docrun_reader::{
     add_book_annotation, add_book_bookmark, add_highlight, delete_book_annotation,
     delete_book_bookmark, delete_book_from_shelf, delete_highlight, delete_saved_article,
     export_opml_feeds, fetch_webpage, get_book_chapter, import_book_base64_to_shelf,
     import_ebook_base64_to_reader, import_opml_feeds, list_book_annotations, list_books_on_shelf,
-    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, refresh_all_rss_feeds,
-    refresh_rss_feed, save_article_snapshot, search_book_text, set_rss_starred, subscribe_rss_feed,
-    unsubscribe_rss_feed, update_book_annotation_note, update_book_progress, update_highlight_note,
+    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, read_book_pdf_bytes,
+    refresh_all_rss_feeds, refresh_rss_feed, save_article_snapshot, search_book_text,
+    set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed, update_book_annotation_note,
+    update_book_progress_with_time, update_highlight_note, update_rss_feed,
 };
-use docrun_runner::{execute_snippet, RunOptions, RunnerRegistry};
+use docrun_runner::{execute_snippet_with_stdin, RunOptions, RunnerRegistry};
 use docrun_sandbox::{default_backend, RunEvent};
 use docrun_vault::{
-    create_folder, create_note, delete_folder, empty_trash, get_note_backlinks, get_vault_graph,
-    index_single_note, list_note_history, list_trash_items, list_vault_tags, move_to_trash,
-    open_vault, purge_trash_item, read_note, read_note_revision, remove_note_from_index,
-    rename_folder, rename_note, resolve_vault_path, resolve_wikilink, restore_trash_item,
-    rewrite_wikilinks_on_rename, save_image_asset_base64, search_vault, write_note,
+    clean_orphan_assets, create_folder, create_note, delete_folder, empty_trash,
+    find_orphan_assets, get_note_backlinks, get_vault_graph, index_single_note, list_note_history,
+    list_trash_items, list_vault_tags, move_to_trash, open_vault, purge_trash_item, read_note,
+    read_note_revision, remove_note_from_index, rename_folder, rename_note, resolve_vault_path,
+    resolve_wikilink, restore_trash_item, rewrite_wikilinks_on_rename, save_image_asset_base64,
+    search_vault, write_note,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -76,6 +79,15 @@ struct RemoteRunRequest {
 #[derive(Debug, Deserialize)]
 struct RemoteStopRequest {
     run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteStdinRequest {
+    run_id: String,
+    #[serde(default)]
+    input: String,
+    #[serde(default)]
+    close: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +181,24 @@ struct EbookProgressReq {
     book_id: String,
     chapter_index: usize,
     progress: f64,
+    #[serde(default)]
+    add_reading_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RssUpdateFeedReq {
+    feed_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    update_category: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CleanOrphansReq {
+    rel_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -292,6 +322,9 @@ struct EbookSearchReq {
     max_hits: Option<usize>,
 }
 
+const AUTH_RATE_LIMIT_MAX_FAILURES: u32 = 10;
+const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 struct ServerContext {
     token: String,
@@ -299,6 +332,43 @@ struct ServerContext {
     web_dist_dir: Option<PathBuf>,
     vault_root: Arc<Mutex<Option<PathBuf>>>,
     active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+    auth_failures: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+}
+
+fn is_ip_rate_limited(ctx: &ServerContext, ip: IpAddr) -> bool {
+    if let Ok(mut map) = ctx.auth_failures.lock() {
+        if let Some((count, first_ts)) = map.get(&ip).copied() {
+            if first_ts.elapsed() >= AUTH_RATE_LIMIT_WINDOW {
+                map.remove(&ip);
+                return false;
+            }
+            return count >= AUTH_RATE_LIMIT_MAX_FAILURES;
+        }
+    }
+    false
+}
+
+fn record_auth_failure(ctx: &ServerContext, ip: IpAddr) {
+    if let Ok(mut map) = ctx.auth_failures.lock() {
+        let now = Instant::now();
+        // Prevent unbounded map growth
+        if map.len() > 256 {
+            map.retain(|_, (_, ts)| ts.elapsed() < AUTH_RATE_LIMIT_WINDOW);
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if entry.1.elapsed() >= AUTH_RATE_LIMIT_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+}
+
+fn clear_auth_failure(ctx: &ServerContext, ip: IpAddr) {
+    if let Ok(mut map) = ctx.auth_failures.lock() {
+        map.remove(&ip);
+    }
 }
 
 /// Check whether an IPv4 address is a usable LAN address.
@@ -469,6 +539,7 @@ pub async fn start_companion_server(
     web_dist_dir: Option<PathBuf>,
     vault_root: Arc<Mutex<Option<PathBuf>>>,
     active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
 ) -> Result<CompanionHandle, String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
@@ -496,6 +567,8 @@ pub async fn start_companion_server(
         web_dist_dir,
         vault_root,
         active_runs,
+        active_stdin,
+        auth_failures: Arc::new(Mutex::new(HashMap::new())),
     };
 
     tokio::spawn(async move {
@@ -505,10 +578,10 @@ pub async fn start_companion_server(
                     break;
                 }
                 accept_res = listener.accept() => {
-                    if let Ok((stream, _peer)) = accept_res {
+                    if let Ok((stream, peer)) = accept_res {
                         let req_ctx = ctx.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, req_ctx).await;
+                            let _ = handle_connection(stream, peer.ip(), req_ctx).await;
                         });
                     }
                 }
@@ -530,7 +603,11 @@ pub async fn start_companion_server(
     })
 }
 
-async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), std::io::Error> {
+async fn handle_connection(
+    stream: TcpStream,
+    peer_ip: IpAddr,
+    ctx: ServerContext,
+) -> Result<(), std::io::Error> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await? == 0 {
@@ -580,17 +657,30 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
         return Ok(());
     }
 
+    // Rate-limit brute-force token attempts per client IP
+    if is_ip_rate_limited(&ctx, peer_ip) {
+        write_error_json(
+            &mut stream,
+            429,
+            "Too Many Requests: 认证失败次数过多，请 60 秒后重试",
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Require pairing token on all `/api/*` routes
     let provided_token = headers
         .get("x-docrun-token")
         .map(|s| s.as_str())
         .unwrap_or("");
     if provided_token != ctx.token {
+        record_auth_failure(&ctx, peer_ip);
         let body = serde_json::json!({ "error": "Unauthorized: invalid or missing X-DocRun-Token" })
             .to_string();
         write_json_response(&mut stream, 401, "Unauthorized", &body).await?;
         return Ok(());
     }
+    clear_auth_failure(&ctx, peer_ip);
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/ping") => {
@@ -643,6 +733,38 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
                 }
             };
             handle_remote_run(&mut stream, &ctx, req).await?;
+        }
+        ("POST", "/api/run/stdin") => {
+            let req: RemoteStdinRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            if req.close {
+                let closed = ctx
+                    .active_stdin
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&req.run_id))
+                    .is_some();
+                let body = serde_json::json!({ "closed": closed }).to_string();
+                write_json_response(&mut stream, 200, "OK", &body).await?;
+            } else {
+                let tx_opt = ctx
+                    .active_stdin
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&req.run_id).cloned());
+                let sent = if let Some(tx) = tx_opt {
+                    tx.send(req.input).await.is_ok()
+                } else {
+                    false
+                };
+                let body = serde_json::json!({ "sent": sent }).to_string();
+                write_json_response(&mut stream, 200, "OK", &body).await?;
+            }
         }
         // --- Mobile Web / PWA Vault & Reader REST API ---
         ("GET", "/api/vault/open") => {
@@ -1173,7 +1295,13 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
                 return Ok(());
             };
             match tokio::task::spawn_blocking(move || {
-                update_book_progress(&root, &req.book_id, req.chapter_index, req.progress)
+                update_book_progress_with_time(
+                    &root,
+                    &req.book_id,
+                    req.chapter_index,
+                    req.progress,
+                    req.add_reading_secs.unwrap_or(0),
+                )
             })
             .await
             {
@@ -1182,6 +1310,96 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
                     write_json_response(&mut stream, 200, "OK", &body).await?;
                 }
                 Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/pdf") => {
+            let req: EbookDeleteReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || read_book_pdf_bytes(&root, &req.book_id))
+                .await
+            {
+                Ok(Ok(bytes)) => {
+                    write_bytes_response(&mut stream, 200, "OK", "application/pdf", &bytes)
+                        .await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 404, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/rss/update-feed") => {
+            let req: RssUpdateFeedReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                let cat_arg = if req.update_category {
+                    Some(req.category.as_deref())
+                } else {
+                    None
+                };
+                update_rss_feed(&root, &req.feed_id, req.title.as_deref(), cat_arg)
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("GET", "/api/vault/orphan-assets") => {
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", "[]").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || find_orphan_assets(&root)).await {
+                Ok(Ok(items)) => {
+                    let body = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 500, &e).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/orphan-assets/clean") => {
+            let req: CleanOrphansReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || clean_orphan_assets(&root, &req.rel_paths))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e).await?,
                 Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
             }
         }
@@ -1960,9 +2178,20 @@ async fn handle_remote_run(
         runs.insert(req.run_id.clone(), cancel.clone());
     }
 
+    let live_stdin_rx = if req.options.interactive_stdin {
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>(32);
+        if let Ok(mut map) = ctx.active_stdin.lock() {
+            map.insert(req.run_id.clone(), stdin_tx);
+        }
+        Some(stdin_rx)
+    } else {
+        None
+    };
+
     let (tx, mut rx) = mpsc::channel::<RunEvent>(64);
     let exec_task = tokio::spawn(async move {
-        execute_snippet(&spec, &req.code, req.options, backend, tx, cancel).await
+        execute_snippet_with_stdin(&spec, &req.code, req.options, backend, live_stdin_rx, tx, cancel)
+            .await
     });
 
     while let Some(ev) = rx.recv().await {
@@ -1979,6 +2208,9 @@ async fn handle_remote_run(
     let _ = exec_task.await;
     if let Ok(mut runs) = ctx.active_runs.lock() {
         runs.remove(&req.run_id);
+    }
+    if let Ok(mut map) = ctx.active_stdin.lock() {
+        map.remove(&req.run_id);
     }
 
     // End chunked stream
@@ -2007,6 +2239,7 @@ async fn write_error_json(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
     };
@@ -2067,6 +2300,7 @@ mod tests {
             runners_dir,
             None,
             Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
         )
         .await
@@ -2133,6 +2367,7 @@ mod tests {
             Some(tmp_dist.clone()),
             Arc::new(Mutex::new(Some(tmp_vault.clone()))),
             Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await
         .unwrap();
@@ -2175,6 +2410,48 @@ mod tests {
         handle.shutdown.cancel();
         let _ = std::fs::remove_dir_all(&tmp_vault);
         let _ = std::fs::remove_dir_all(&tmp_dist);
+    }
+
+    #[tokio::test]
+    async fn test_companion_rate_limiter_lockout() {
+        let runners_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("runners");
+        let handle = start_companion_server(
+            0,
+            runners_dir,
+            None,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+        .unwrap();
+
+        let base = handle.status.local_url.clone().unwrap();
+        let client = reqwest::Client::new();
+
+        for _ in 0..AUTH_RATE_LIMIT_MAX_FAILURES {
+            let resp = client
+                .get(format!("{base}/api/ping"))
+                .header("X-DocRun-Token", "wrong-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+
+        // Next request from same IP must be locked out with HTTP 429
+        let blocked = client
+            .get(format!("{base}/api/ping"))
+            .header("X-DocRun-Token", "wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status().as_u16(), 429);
+
+        handle.shutdown.cancel();
     }
 
     #[test]

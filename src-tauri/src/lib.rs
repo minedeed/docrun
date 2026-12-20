@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub mod companion;
 pub mod updater;
+pub mod webdav;
 
 use companion::{
     start_companion_server, CompanionHandle, CompanionStatus, DEFAULT_COMPANION_PORT,
@@ -17,6 +18,9 @@ use updater::{
     check_github_update, download_update_asset, open_downloaded_file, AppUpdateDownloadResult,
     AppUpdateInfo, AppUpdateInstallResult,
 };
+use webdav::{
+    sync_vault_webdav, test_webdav_connection, WebDavConfig, WebDavSyncReport, WebDavTestResult,
+};
 
 use docrun_reader::{
     add_book_annotation, add_book_bookmark, add_highlight, delete_book_annotation,
@@ -24,32 +28,37 @@ use docrun_reader::{
     export_opml_feeds, fetch_and_cache_image, fetch_webpage, get_book_chapter,
     import_book_file_to_shelf, import_book_to_shelf, import_ebook_file_to_reader,
     import_ebook_to_reader, import_opml_feeds, list_book_annotations, list_books_on_shelf,
-    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, refresh_all_rss_feeds,
-    refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir, search_book_text,
-    set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed, update_book_annotation_note,
-    update_book_progress, update_highlight_note, CachedImage, EbookAnnotationsState, EbookBookMeta,
-    EbookChapterPayload, EbookProgressState, EbookSearchHit, FetchedPage, HighlightAnnotation,
-    ImportedEbookResult, LoadedArticle, RssState, SavedArticle,
+    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, read_book_pdf_bytes,
+    refresh_all_rss_feeds, refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir,
+    search_book_text, set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed,
+    update_book_annotation_note, update_book_progress_with_time, update_highlight_note,
+    update_rss_feed, CachedImage, EbookAnnotationsState, EbookBookMeta, EbookChapterPayload,
+    EbookProgressState, EbookSearchHit, FetchedPage, HighlightAnnotation, ImportedEbookResult,
+    LoadedArticle, RssState, SavedArticle,
 };
 #[cfg(not(mobile))]
 use docrun_reader::{detect_verification_reason, CHROME_USER_AGENT};
-use docrun_runner::{execute_snippet, RunOptions, RunnerInfo, RunnerRegistry};
+use docrun_runner::{
+    delete_custom_runner_toml, execute_snippet_with_stdin, list_custom_runner_files,
+    save_custom_runner_toml, CustomRunnerFile, RunOptions, RunnerInfo, RunnerRegistry,
+};
 use docrun_sandbox::{default_backend, RunEvent, SandboxCapability};
 use docrun_vault::{
-    base64_to_binary_file, binary_file_to_base64, create_folder, create_note, create_vault_backup,
-    delete_folder, delete_vault_backup, empty_trash, ensure_starter_vault, get_note_backlinks,
-    get_vault_graph, git_vault_init, git_vault_set_remote, git_vault_status, git_vault_sync,
-    index_single_note, inspect_base64_payload, inspect_large_file, list_note_history,
-    list_trash_items, list_vault_backups, list_vault_tags, merge_large_files, move_to_trash,
-    open_vault, purge_trash_item, read_large_file_chunk, read_note, read_note_revision,
-    rebuild_vault_index, record_note_revision, remove_note_from_index, rename_folder, rename_note,
-    resolve_vault_path, resolve_wikilink, restore_trash_item, restore_vault_backup,
-    rewrite_wikilinks_on_rename, save_image_asset, search_large_file, search_vault,
-    split_large_file, transform_large_file, vault_find_replace, write_note, BacklinkItem,
-    BackupSnapshot, Base64InspectResult, Base64ToBinaryResult, BinaryToBase64Result,
-    GitSyncResult, GitVaultStatus, LargeFileChunk, LargeFileInfo, LargeFileSearchResult,
-    LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult, NoteEntry, NoteRevision,
-    SearchHit, TagSummary, TrashItem, VaultGraph, VaultReplaceReport, VaultSnapshot,
+    base64_to_binary_file, binary_file_to_base64, clean_orphan_assets, create_folder, create_note,
+    create_vault_backup, delete_folder, delete_vault_backup, empty_trash, ensure_starter_vault,
+    find_orphan_assets, get_note_backlinks, get_vault_graph, git_vault_init, git_vault_set_remote,
+    git_vault_status, git_vault_sync, index_single_note, inspect_base64_payload,
+    inspect_large_file, list_note_history, list_trash_items, list_vault_backups, list_vault_tags,
+    merge_large_files, move_to_trash, open_vault, purge_trash_item, read_large_file_chunk,
+    read_note, read_note_revision, rebuild_vault_index, record_note_revision,
+    remove_note_from_index, rename_folder, rename_note, resolve_vault_path, resolve_wikilink,
+    restore_trash_item, restore_vault_backup, rewrite_wikilinks_on_rename, save_image_asset,
+    search_large_file, search_vault, split_large_file, transform_large_file, vault_find_replace,
+    write_note, BacklinkItem, BackupSnapshot, Base64InspectResult, Base64ToBinaryResult,
+    BinaryToBase64Result, GitSyncResult, GitVaultStatus, LargeFileChunk, LargeFileInfo,
+    LargeFileSearchResult, LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult,
+    NoteEntry, NoteRevision, OrphanAssetInfo, OrphanCleanResult, SearchHit, TagSummary, TrashItem,
+    VaultGraph, VaultReplaceReport, VaultSnapshot,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 #[cfg(not(mobile))]
@@ -178,6 +187,7 @@ impl SaveWorker {
 
 pub struct AppState {
     active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     current_vault: Arc<Mutex<Option<PathBuf>>>,
     companion: Mutex<Option<CompanionHandle>>,
     vault_watcher: Mutex<Option<RecommendedWatcher>>,
@@ -200,6 +210,7 @@ impl Default for AppState {
         let initial_open_files = extract_openable_paths(std::env::args().skip(1));
         Self {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            active_stdin: Arc::new(Mutex::new(HashMap::new())),
             current_vault: Arc::new(Mutex::new(None)),
             companion: Mutex::new(None),
             vault_watcher: Mutex::new(None),
@@ -403,6 +414,29 @@ async fn list_runners(
     })
     .await
     .map_err(|e| format!("list_runners task failed: {e}"))?
+}
+
+#[tauri::command]
+fn list_custom_runners(state: State<'_, AppState>) -> Result<Vec<CustomRunnerFile>, String> {
+    let root = active_vault_root(&state)?;
+    Ok(list_custom_runner_files(&root))
+}
+
+#[tauri::command]
+fn save_custom_runner(
+    state: State<'_, AppState>,
+    toml_content: String,
+) -> Result<CustomRunnerFile, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    save_custom_runner_toml(&root, &toml_content)
+}
+
+#[tauri::command]
+fn delete_custom_runner(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    delete_custom_runner_toml(&root, &id)
 }
 
 // --- Vault Commands ---
@@ -714,6 +748,43 @@ async fn vault_git_set_remote(
     tokio::task::spawn_blocking(move || git_vault_set_remote(&root, &remote_url))
         .await
         .map_err(|e| format!("vault_git_set_remote failed: {e}"))?
+}
+
+#[tauri::command]
+async fn vault_find_orphan_assets(
+    state: State<'_, AppState>,
+) -> Result<Vec<OrphanAssetInfo>, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || find_orphan_assets(&root))
+        .await
+        .map_err(|e| format!("vault_find_orphan_assets failed: {e}"))?
+}
+
+#[tauri::command]
+async fn vault_clean_orphan_assets(
+    state: State<'_, AppState>,
+    rel_paths: Vec<String>,
+) -> Result<OrphanCleanResult, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || clean_orphan_assets(&root, &rel_paths))
+        .await
+        .map_err(|e| format!("vault_clean_orphan_assets failed: {e}"))?
+}
+
+#[tauri::command]
+async fn vault_webdav_test(config: WebDavConfig) -> Result<WebDavTestResult, String> {
+    test_webdav_connection(&config).await
+}
+
+#[tauri::command]
+async fn vault_webdav_sync(
+    state: State<'_, AppState>,
+    config: WebDavConfig,
+) -> Result<WebDavSyncReport, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    sync_vault_webdav(&root, &config).await
 }
 
 #[tauri::command]
@@ -1549,9 +1620,31 @@ fn ebook_update_progress(
     book_id: String,
     chapter_index: usize,
     progress: f64,
+    add_reading_secs: Option<u64>,
 ) -> Result<EbookProgressState, String> {
     let root = active_vault_root(&state)?;
-    update_book_progress(&root, &book_id, chapter_index, progress).map_err(|e| e.to_string())
+    update_book_progress_with_time(
+        &root,
+        &book_id,
+        chapter_index,
+        progress,
+        add_reading_secs.unwrap_or(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ebook_read_pdf_bytes(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Response, String> {
+    let root = active_vault_root(&state)?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        read_book_pdf_bytes(&root, &book_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("读取 PDF 失败: {e}"))??;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1724,6 +1817,24 @@ fn rss_set_starred(
 }
 
 #[tauri::command]
+fn rss_update_feed(
+    state: State<'_, AppState>,
+    feed_id: String,
+    title: Option<String>,
+    category: Option<String>,
+    update_category: Option<bool>,
+) -> Result<RssState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    let cat_arg = if update_category.unwrap_or(false) {
+        Some(category.as_deref())
+    } else {
+        None
+    };
+    update_rss_feed(&root, &feed_id, title.as_deref(), cat_arg).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn rss_import_opml(
     state: State<'_, AppState>,
     opml_xml: String,
@@ -1763,6 +1874,15 @@ async fn run_code(
         runs.insert(run_id.clone(), cancel.clone());
     }
 
+    let live_stdin_rx = if options.interactive_stdin {
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>(32);
+        let mut stdin_map = state.active_stdin.lock().map_err(|e| e.to_string())?;
+        stdin_map.insert(run_id.clone(), stdin_tx);
+        Some(stdin_rx)
+    } else {
+        None
+    };
+
     let (tx, mut rx) = mpsc::channel::<RunEvent>(64);
     let forwarder = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
@@ -1772,14 +1892,41 @@ async fn run_code(
         }
     });
 
-    let exec_result = execute_snippet(&spec, &code, options, backend, tx, cancel).await;
+    let exec_result =
+        execute_snippet_with_stdin(&spec, &code, options, backend, live_stdin_rx, tx, cancel).await;
     let _ = forwarder.await;
 
     if let Ok(mut runs) = state.active_runs.lock() {
         runs.remove(&run_id);
     }
+    if let Ok(mut stdin_map) = state.active_stdin.lock() {
+        stdin_map.remove(&run_id);
+    }
 
     exec_result.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_run_stdin(
+    state: State<'_, AppState>,
+    run_id: String,
+    input: String,
+) -> Result<bool, String> {
+    let tx_opt = {
+        let map = state.active_stdin.lock().map_err(|e| e.to_string())?;
+        map.get(&run_id).cloned()
+    };
+    if let Some(tx) = tx_opt {
+        Ok(tx.send(input).await.is_ok())
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn close_run_stdin(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    let mut map = state.active_stdin.lock().map_err(|e| e.to_string())?;
+    Ok(map.remove(&run_id).is_some())
 }
 
 #[tauri::command]
@@ -1825,6 +1972,7 @@ async fn companion_start(
         web_dist_dir,
         Arc::clone(&state.current_vault),
         Arc::clone(&state.active_runs),
+        Arc::clone(&state.active_stdin),
     )
     .await?;
 
@@ -2259,7 +2407,7 @@ fn parse_openable_path(raw: &str) -> Option<String> {
         .unwrap_or_default();
     if matches!(
         ext.as_str(),
-        "md" | "markdown" | "txt" | "epub" | "azw3" | "mobi" | "kf8" | "azw"
+        "md" | "markdown" | "txt" | "epub" | "azw3" | "mobi" | "kf8" | "azw" | "cbz" | "pdf"
     ) {
         Some(
             candidate
@@ -2321,8 +2469,11 @@ fn get_launch_open_files(state: State<'_, AppState>) -> Vec<String> {
 }
 
 #[tauri::command]
-async fn app_check_update(edition: Option<String>) -> Result<AppUpdateInfo, String> {
-    check_github_update(edition).await
+async fn app_check_update(
+    edition: Option<String>,
+    mirror_url: Option<String>,
+) -> Result<AppUpdateInfo, String> {
+    check_github_update(edition, mirror_url).await
 }
 
 #[tauri::command]
@@ -2330,8 +2481,10 @@ async fn app_download_update(
     app: AppHandle,
     download_url: String,
     file_name: String,
+    expected_sha256: Option<String>,
+    mirror_url: Option<String>,
 ) -> Result<AppUpdateDownloadResult, String> {
-    download_update_asset(&app, &download_url, &file_name).await
+    download_update_asset(&app, &download_url, &file_name, expected_sha256, mirror_url).await
 }
 
 #[tauri::command]
@@ -2376,6 +2529,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ping,
             list_runners,
+            list_custom_runners,
+            save_custom_runner,
+            delete_custom_runner,
             vault_open_default,
             vault_open,
             vault_refresh,
@@ -2407,6 +2563,10 @@ pub fn run() {
             vault_git_init,
             vault_git_sync,
             vault_git_set_remote,
+            vault_find_orphan_assets,
+            vault_clean_orphan_assets,
+            vault_webdav_test,
+            vault_webdav_sync,
             vault_find_replace_all,
             export_write_file,
             open_external_url,
@@ -2432,6 +2592,7 @@ pub fn run() {
             ebook_import_bytes,
             ebook_get_chapter,
             ebook_update_progress,
+            ebook_read_pdf_bytes,
             ebook_delete_book,
             ebook_list_annotations,
             ebook_add_bookmark,
@@ -2447,10 +2608,13 @@ pub fn run() {
             rss_unsubscribe,
             rss_mark_read,
             rss_set_starred,
+            rss_update_feed,
             rss_import_opml,
             rss_export_opml,
             run_code,
             stop_run,
+            send_run_stdin,
+            close_run_stdin,
             companion_status,
             companion_start,
             companion_stop,

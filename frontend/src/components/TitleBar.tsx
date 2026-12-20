@@ -45,7 +45,6 @@ import {
 } from "../lib/settings";
 import {
   APP_THEMES,
-  isNoMotionMode,
   THEME_BY_ID,
   type AppTheme,
 } from "../lib/themes";
@@ -191,7 +190,7 @@ export default function TitleBar({
   const effectiveBarWidth = viewportWidth / cssZoomFactor;
   const compactBar = !isDesktopTauri || effectiveBarWidth < 980;
   const ultraCompactBar = effectiveBarWidth < 520;
-  const noMotion = appTheme === "eink" || isNoMotionMode();
+  const noMotion = appTheme === "eink";
   const [maximized, setMaximized] = useState(false);
   const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
@@ -854,7 +853,9 @@ export default function TitleBar({
                   noMotion
                     ? "docrun-popover absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r-2 border-slate-700 bg-slate-950"
                     : `docrun-popover docrun-drawer-panel absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r border-slate-700/80 shadow-2xl ${
-                        mobileMenuOpen ? "translate-x-0" : "-translate-x-full"
+                        mobileMenuOpen
+                          ? "docrun-drawer-open"
+                          : "docrun-drawer-closed"
                       }`
                 }
               >

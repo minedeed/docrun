@@ -341,16 +341,14 @@ export function isEinkEdition(): boolean {
 }
 
 /**
- * True whenever ALL animations, transitions, and smooth scrolling must be completely disabled
- * (either inside the standalone DocRun Ink APK OR whenever the `eink` theme is active).
+ * True ONLY when the `eink` skin (`data-theme="eink"`) is active so non-E-Ink themes
+ * keep smooth sidebar, drawer, and transition animations even on DocRun Ink builds.
  */
 export function isNoMotionMode(): boolean {
-  if (isEinkEdition()) return true;
   if (typeof document !== "undefined") {
-    const ds = document.documentElement.dataset;
-    if (ds.eink === "true" || ds.theme === "eink") return true;
+    return document.documentElement.dataset.theme === "eink";
   }
-  return false;
+  return isEinkEdition();
 }
 
 let einkRuntimeInstalled = false;
