@@ -46,6 +46,7 @@ import ContextMenu, {
 } from "./ContextMenu";
 import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 import { useDocRunStore } from "../store/docrunStore";
+import { useFitPager } from "../lib/useFitPager";
 
 type EbookReadMode = "scroll" | "paginated";
 
@@ -552,7 +553,6 @@ export default function EbookReaderView({
   const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
   const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
   const einkPaginated = isEink && einkNavMode === "paginated";
-  const [shelfPage, setShelfPage] = useState(0);
   const wheelCooldownRef = useRef<number>(0);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
     if (theme === "eink" || isEinkEdition()) {
@@ -704,14 +704,14 @@ export default function EbookReaderView({
     }
   }, [readMode, isEink]);
 
-  const einkShelfPageSize = 6;
-  const shelfTotalPages = Math.max(
-    1,
-    Math.ceil(books.length / einkShelfPageSize)
+  // Content-aware E-Ink shelf pagination (grid columns, cover size, and UI zoom all vary).
+  const shelfViewportRef = useRef<HTMLDivElement | null>(null);
+  const shelfPager = useFitPager(
+    books.length,
+    einkPaginated,
+    shelfViewportRef,
+    "shelf"
   );
-  useEffect(() => {
-    setShelfPage((p) => Math.min(p, Math.max(0, shelfTotalPages - 1)));
-  }, [shelfTotalPages]);
 
   useEffect(() => {
     if (typeof localStorage !== "undefined") {
@@ -1592,10 +1592,7 @@ export default function EbookReaderView({
   // --- VIEW 1: BOOKSHELF ---
   if (!activeBook) {
     const displayedBooks = einkPaginated
-      ? books.slice(
-          shelfPage * einkShelfPageSize,
-          (shelfPage + 1) * einkShelfPageSize
-        )
+      ? books.slice(shelfPager.start, shelfPager.end)
       : books;
     return (
       <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
@@ -1626,19 +1623,18 @@ export default function EbookReaderView({
 
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
+          ref={shelfViewportRef}
           onWheel={(e) => {
-            if (!einkPaginated || shelfTotalPages <= 1) return;
+            if (!einkPaginated || !shelfPager.paged) return;
             if (Math.abs(e.deltaY) < 12) return;
             const now = Date.now();
             if (now - wheelCooldownRef.current < 160) return;
             wheelCooldownRef.current = now;
-            setShelfPage((p) =>
-              Math.max(0, Math.min(shelfTotalPages - 1, p + (e.deltaY > 0 ? 1 : -1)))
-            );
+            shelfPager.step(e.deltaY > 0 ? 1 : -1);
           }}
           className={`flex-1 ${
             einkPaginated
-              ? `overflow-hidden py-3.5 ${shelfTotalPages > 1 ? "px-10" : "px-3.5"}`
+              ? `overflow-hidden py-3.5 ${shelfPager.paged ? "px-10" : "px-3.5"}`
               : "overflow-y-auto p-3.5"
           }`}
         >
@@ -1666,8 +1662,11 @@ export default function EbookReaderView({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-2 xl:grid-cols-3">
-              {displayedBooks.map((book) => {
+            <div
+              ref={shelfPager.listRef}
+              className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-2 xl:grid-cols-3"
+            >
+              {displayedBooks.map((book, idx) => {
                 const overallPct =
                   book.chapter_count > 0
                     ? Math.min(
@@ -1682,6 +1681,7 @@ export default function EbookReaderView({
                 return (
                   <div
                     key={book.id}
+                    {...shelfPager.itemProps(idx)}
                     className="group relative flex flex-col overflow-hidden rounded-xl border border-slate-800/90 bg-slate-900/50 transition hover:border-sky-500/45"
                   >
                     <button
@@ -1764,37 +1764,33 @@ export default function EbookReaderView({
             </div>
           )}
         </div>
-        {einkPaginated && shelfTotalPages > 1 && (
+        {einkPaginated && shelfPager.paged && (
           <EinkSidePageButtons
-            canPrev={shelfPage > 0}
-            canNext={shelfPage < shelfTotalPages - 1}
-            onPrev={() => setShelfPage((p) => Math.max(0, p - 1))}
-            onNext={() =>
-              setShelfPage((p) => Math.min(shelfTotalPages - 1, p + 1))
-            }
+            canPrev={shelfPager.canPrev}
+            canNext={shelfPager.canNext}
+            onPrev={shelfPager.prev}
+            onNext={shelfPager.next}
           />
         )}
         </div>
-        {einkPaginated && books.length > einkShelfPageSize && (
+        {einkPaginated && shelfPager.paged && (
           <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
             <button
               type="button"
-              disabled={shelfPage <= 0}
-              onClick={() => setShelfPage((p) => Math.max(0, p - 1))}
+              disabled={!shelfPager.canPrev}
+              onClick={shelfPager.prev}
               className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
               <span>上一页</span>
             </button>
             <span className="font-mono text-[11px]">
-              第 {shelfPage + 1} / {shelfTotalPages} 页
+              第 {shelfPager.page + 1} / {shelfPager.totalPages} 页
             </span>
             <button
               type="button"
-              disabled={shelfPage >= shelfTotalPages - 1}
-              onClick={() =>
-                setShelfPage((p) => Math.min(shelfTotalPages - 1, p + 1))
-              }
+              disabled={!shelfPager.canNext}
+              onClick={shelfPager.next}
               className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
             >
               <span>下一页</span>

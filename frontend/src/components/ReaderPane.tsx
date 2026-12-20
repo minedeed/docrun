@@ -105,6 +105,7 @@ import {
   type AppTheme,
 } from "../lib/themes";
 import { CURATED_RSS_PRESETS, RSS_PRESET_TAGS } from "../lib/rssPresets";
+import { useFitPager } from "../lib/useFitPager";
 import ReaderCodeCard from "./ReaderCodeCard";
 
 type ReaderTheme = AppTheme;
@@ -262,9 +263,6 @@ const ReaderPane = memo(function ReaderPane({
   }>({ w: 600, h: 640 });
   const [einkPage, setEinkPage] = useState(0);
   const [einkTotalPages, setEinkTotalPages] = useState(1);
-  const [einkRssPage, setEinkRssPage] = useState(0);
-  const [einkPresetPage, setEinkPresetPage] = useState(0);
-  const [einkLibraryPage, setEinkLibraryPage] = useState(0);
   const einkPageRef = useRef(0);
   einkPageRef.current = einkPage;
   const einkTotalPagesRef = useRef(1);
@@ -1292,45 +1290,28 @@ const ReaderPane = memo(function ReaderPane({
     });
   }, [rssPresetTag, rssPresetQuery]);
 
-  const einkRssPageSize = 6;
-  const einkRssTotalPages = Math.max(
-    1,
-    Math.ceil(visibleRssItems.length / einkRssPageSize)
+  // Content-aware E-Ink pagination: page size follows how many cards actually fit
+  // (screen size, UI zoom, wrapped titles) instead of a fixed count that clipped items.
+  const rssViewportRef = useRef<HTMLDivElement | null>(null);
+  const libraryViewportRef = useRef<HTMLDivElement | null>(null);
+  const rssPager = useFitPager(
+    visibleRssItems.length,
+    isEink,
+    rssViewportRef,
+    `${selectedFeedId ?? "all"}|${rssUnreadOnly}`
   );
-  const einkPresetPageSize = 6;
-  const einkPresetTotalPages = Math.max(
-    1,
-    Math.ceil(filteredRssPresets.length / einkPresetPageSize)
+  const presetPager = useFitPager(
+    filteredRssPresets.length,
+    isEink,
+    rssViewportRef,
+    `${rssPresetTag}|${rssPresetQuery}`
   );
-  const einkLibraryPageSize = 7;
-  const einkLibraryTotalPages = Math.max(
-    1,
-    Math.ceil(savedList.length / einkLibraryPageSize)
+  const libraryPager = useFitPager(
+    savedList.length,
+    isEink,
+    libraryViewportRef,
+    "library"
   );
-
-  useEffect(() => {
-    setEinkRssPage(0);
-  }, [selectedFeedId, rssUnreadOnly]);
-
-  useEffect(() => {
-    setEinkRssPage((p) => Math.min(p, Math.max(0, einkRssTotalPages - 1)));
-  }, [einkRssTotalPages]);
-
-  useEffect(() => {
-    setEinkPresetPage(0);
-  }, [rssPresetTag, rssPresetQuery]);
-
-  useEffect(() => {
-    setEinkPresetPage((p) =>
-      Math.min(p, Math.max(0, einkPresetTotalPages - 1))
-    );
-  }, [einkPresetTotalPages]);
-
-  useEffect(() => {
-    setEinkLibraryPage((p) =>
-      Math.min(p, Math.max(0, einkLibraryTotalPages - 1))
-    );
-  }, [einkLibraryTotalPages]);
 
   const handleRssSubscribe = async (rawUrl?: string) => {
     const target = (rawUrl ?? rssUrlInput).trim();
@@ -2125,6 +2106,7 @@ const ReaderPane = memo(function ReaderPane({
           {/* RSS Items / Curated Top-RSS-List Catalog */}
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
+            ref={rssViewportRef}
             onWheel={(e) => {
               if (!isEink || Math.abs(e.deltaY) < 12) return;
               const now = Date.now();
@@ -2132,21 +2114,17 @@ const ReaderPane = memo(function ReaderPane({
               einkWheelCooldownRef.current = now;
               const step = e.deltaY > 0 ? 1 : -1;
               if (rssState.feeds.length === 0 || rssShowPresets) {
-                setEinkPresetPage((p) =>
-                  Math.max(0, Math.min(einkPresetTotalPages - 1, p + step))
-                );
+                presetPager.step(step);
               } else {
-                setEinkRssPage((p) =>
-                  Math.max(0, Math.min(einkRssTotalPages - 1, p + step))
-                );
+                rssPager.step(step);
               }
             }}
             className={`flex-1 ${
               isEink
                 ? `overflow-hidden py-3 ${
                     (rssState.feeds.length === 0 || rssShowPresets
-                      ? einkPresetTotalPages > 1
-                      : einkRssTotalPages > 1)
+                      ? presetPager.paged
+                      : rssPager.paged)
                       ? "px-10"
                       : "px-3"
                   }`
@@ -2211,14 +2189,11 @@ const ReaderPane = memo(function ReaderPane({
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
+                <div ref={presetPager.listRef} className="space-y-1.5">
                   {(isEink
-                    ? filteredRssPresets.slice(
-                        einkPresetPage * einkPresetPageSize,
-                        (einkPresetPage + 1) * einkPresetPageSize
-                      )
+                    ? filteredRssPresets.slice(presetPager.start, presetPager.end)
                     : filteredRssPresets.slice(0, rssPresetLimit)
-                  ).map((preset) => {
+                  ).map((preset, idx) => {
                     const isSubscribed = subscribedRssUrlSet.has(
                       normalizeRssUrlKey(preset.url)
                     );
@@ -2229,6 +2204,7 @@ const ReaderPane = memo(function ReaderPane({
                     return (
                       <div
                         key={preset.url}
+                        {...presetPager.itemProps(idx)}
                         className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/50 px-3 py-2"
                       >
                         <div className="min-w-0">
@@ -2287,16 +2263,14 @@ const ReaderPane = memo(function ReaderPane({
                 {rssUnreadOnly ? "当前没有未读文章" : "暂无订阅文章，点击上方「刷新」拉取最新更新"}
               </div>
             ) : (
-              <div className="space-y-2">
+              <div ref={rssPager.listRef} className="space-y-2">
                 {(isEink
-                  ? visibleRssItems.slice(
-                      einkRssPage * einkRssPageSize,
-                      (einkRssPage + 1) * einkRssPageSize
-                    )
+                  ? visibleRssItems.slice(rssPager.start, rssPager.end)
                   : visibleRssItems
-                ).map((item) => (
+                ).map((item, idx) => (
                   <div
                     key={item.id}
+                    {...rssPager.itemProps(idx)}
                     className={`group rounded-xl border p-3 transition ${
                       item.is_read
                         ? "border-slate-800/60 bg-slate-900/25 opacity-75 hover:opacity-100"
@@ -2371,35 +2345,31 @@ const ReaderPane = memo(function ReaderPane({
           </div>
           {isEink &&
             (rssState.feeds.length === 0 || rssShowPresets
-              ? einkPresetTotalPages > 1
-              : einkRssTotalPages > 1) && (
+              ? presetPager.paged
+              : rssPager.paged) && (
               <EinkSidePageButtons
                 canPrev={
                   rssState.feeds.length === 0 || rssShowPresets
-                    ? einkPresetPage > 0
-                    : einkRssPage > 0
+                    ? presetPager.canPrev
+                    : rssPager.canPrev
                 }
                 canNext={
                   rssState.feeds.length === 0 || rssShowPresets
-                    ? einkPresetPage < einkPresetTotalPages - 1
-                    : einkRssPage < einkRssTotalPages - 1
+                    ? presetPager.canNext
+                    : rssPager.canNext
                 }
                 onPrev={() => {
                   if (rssState.feeds.length === 0 || rssShowPresets) {
-                    setEinkPresetPage((p) => Math.max(0, p - 1));
+                    presetPager.prev();
                   } else {
-                    setEinkRssPage((p) => Math.max(0, p - 1));
+                    rssPager.prev();
                   }
                 }}
                 onNext={() => {
                   if (rssState.feeds.length === 0 || rssShowPresets) {
-                    setEinkPresetPage((p) =>
-                      Math.min(einkPresetTotalPages - 1, p + 1)
-                    );
+                    presetPager.next();
                   } else {
-                    setEinkRssPage((p) =>
-                      Math.min(einkRssTotalPages - 1, p + 1)
-                    );
+                    rssPager.next();
                   }
                 }}
               />
@@ -2407,34 +2377,28 @@ const ReaderPane = memo(function ReaderPane({
           </div>
           {isEink &&
             (rssState.feeds.length === 0 || rssShowPresets
-              ? filteredRssPresets.length > einkPresetPageSize
-              : visibleRssItems.length > einkRssPageSize) && (
+              ? presetPager.paged
+              : rssPager.paged) && (
               <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
                 {rssState.feeds.length === 0 || rssShowPresets ? (
                   <>
                     <button
                       type="button"
-                      disabled={einkPresetPage <= 0}
-                      onClick={() =>
-                        setEinkPresetPage((p) => Math.max(0, p - 1))
-                      }
+                      disabled={!presetPager.canPrev}
+                      onClick={presetPager.prev}
                       className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
                     >
                       <ChevronLeft className="h-3.5 w-3.5" />
                       <span>上一页</span>
                     </button>
                     <span className="font-mono text-[11px]">
-                      第 {einkPresetPage + 1} / {einkPresetTotalPages} 页 · 共{" "}
+                      第 {presetPager.page + 1} / {presetPager.totalPages} 页 · 共{" "}
                       {filteredRssPresets.length} 个
                     </span>
                     <button
                       type="button"
-                      disabled={einkPresetPage >= einkPresetTotalPages - 1}
-                      onClick={() =>
-                        setEinkPresetPage((p) =>
-                          Math.min(einkPresetTotalPages - 1, p + 1)
-                        )
-                      }
+                      disabled={!presetPager.canNext}
+                      onClick={presetPager.next}
                       className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
                     >
                       <span>下一页</span>
@@ -2445,25 +2409,21 @@ const ReaderPane = memo(function ReaderPane({
                   <>
                     <button
                       type="button"
-                      disabled={einkRssPage <= 0}
-                      onClick={() => setEinkRssPage((p) => Math.max(0, p - 1))}
+                      disabled={!rssPager.canPrev}
+                      onClick={rssPager.prev}
                       className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
                     >
                       <ChevronLeft className="h-3.5 w-3.5" />
                       <span>上一页</span>
                     </button>
                     <span className="font-mono text-[11px]">
-                      第 {einkRssPage + 1} / {einkRssTotalPages} 页 · 共{" "}
+                      第 {rssPager.page + 1} / {rssPager.totalPages} 页 · 共{" "}
                       {visibleRssItems.length} 篇
                     </span>
                     <button
                       type="button"
-                      disabled={einkRssPage >= einkRssTotalPages - 1}
-                      onClick={() =>
-                        setEinkRssPage((p) =>
-                          Math.min(einkRssTotalPages - 1, p + 1)
-                        )
-                      }
+                      disabled={!rssPager.canNext}
+                      onClick={rssPager.next}
                       className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
                     >
                       <span>下一页</span>
@@ -2631,18 +2591,14 @@ const ReaderPane = memo(function ReaderPane({
       ) : panelView === "library" ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <div
+            ref={libraryViewportRef}
             onWheel={(e) => {
-              if (!isEink || einkLibraryTotalPages <= 1 || Math.abs(e.deltaY) < 12)
+              if (!isEink || !libraryPager.paged || Math.abs(e.deltaY) < 12)
                 return;
               const now = Date.now();
               if (now - einkWheelCooldownRef.current < 150) return;
               einkWheelCooldownRef.current = now;
-              setEinkLibraryPage((p) =>
-                Math.max(
-                  0,
-                  Math.min(einkLibraryTotalPages - 1, p + (e.deltaY > 0 ? 1 : -1))
-                )
-              );
+              libraryPager.step(e.deltaY > 0 ? 1 : -1);
             }}
             className={`flex-1 p-4 ${
               isEink ? "overflow-hidden" : "overflow-y-auto"
@@ -2665,16 +2621,14 @@ const ReaderPane = memo(function ReaderPane({
                 暂无离线文章，粘贴网页 URL 或载入示例教程开始体验。
               </p>
             ) : (
-              <ul className="space-y-2">
+              <ul ref={libraryPager.listRef} className="space-y-2">
                 {(isEink
-                  ? savedList.slice(
-                      einkLibraryPage * einkLibraryPageSize,
-                      (einkLibraryPage + 1) * einkLibraryPageSize
-                    )
+                  ? savedList.slice(libraryPager.start, libraryPager.end)
                   : savedList
-                ).map((item) => (
+                ).map((item, idx) => (
                   <li
                     key={item.id}
+                    {...libraryPager.itemProps(idx)}
                     className="group flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 transition hover:border-slate-700"
                   >
                     <button
@@ -2702,28 +2656,24 @@ const ReaderPane = memo(function ReaderPane({
               </ul>
             )}
           </div>
-          {isEink && savedList.length > einkLibraryPageSize && (
+          {isEink && libraryPager.paged && (
             <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
               <button
                 type="button"
-                disabled={einkLibraryPage <= 0}
-                onClick={() => setEinkLibraryPage((p) => Math.max(0, p - 1))}
+                disabled={!libraryPager.canPrev}
+                onClick={libraryPager.prev}
                 className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
                 <span>上一页</span>
               </button>
               <span className="font-mono text-[11px]">
-                第 {einkLibraryPage + 1} / {einkLibraryTotalPages} 页
+                第 {libraryPager.page + 1} / {libraryPager.totalPages} 页
               </span>
               <button
                 type="button"
-                disabled={einkLibraryPage >= einkLibraryTotalPages - 1}
-                onClick={() =>
-                  setEinkLibraryPage((p) =>
-                    Math.min(einkLibraryTotalPages - 1, p + 1)
-                  )
-                }
+                disabled={!libraryPager.canNext}
+                onClick={libraryPager.next}
                 className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
               >
                 <span>下一页</span>
