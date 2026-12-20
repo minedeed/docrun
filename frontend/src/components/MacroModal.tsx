@@ -123,11 +123,11 @@ export default function MacroModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-3"
       onClick={onClose}
     >
       <div
-        className="flex h-[86vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-2xl"
+        className="flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 bg-slate-900 shadow-2xl sm:h-[86vh] sm:max-w-6xl sm:rounded-xl sm:border sm:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

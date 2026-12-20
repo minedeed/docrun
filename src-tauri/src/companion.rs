@@ -4,17 +4,22 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use docrun_reader::{
-    delete_book_from_shelf, export_opml_feeds, fetch_webpage, get_book_chapter,
-    import_book_base64_to_shelf, import_ebook_base64_to_reader, import_opml_feeds,
-    list_books_on_shelf, list_rss_state, mark_rss_read, refresh_all_rss_feeds, refresh_rss_feed,
-    subscribe_rss_feed, unsubscribe_rss_feed, update_book_progress,
+    add_book_annotation, add_book_bookmark, add_highlight, delete_book_annotation,
+    delete_book_bookmark, delete_book_from_shelf, delete_highlight, delete_saved_article,
+    export_opml_feeds, fetch_webpage, get_book_chapter, import_book_base64_to_shelf,
+    import_ebook_base64_to_reader, import_opml_feeds, list_book_annotations, list_books_on_shelf,
+    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, refresh_all_rss_feeds,
+    refresh_rss_feed, save_article_snapshot, search_book_text, set_rss_starred, subscribe_rss_feed,
+    unsubscribe_rss_feed, update_book_annotation_note, update_book_progress, update_highlight_note,
 };
 use docrun_runner::{execute_snippet, RunOptions, RunnerRegistry};
 use docrun_sandbox::{default_backend, RunEvent};
 use docrun_vault::{
-    create_folder, create_note, get_note_backlinks, get_vault_graph, index_single_note,
-    list_vault_tags, move_to_trash, open_vault, read_note, remove_note_from_index, rename_note,
-    resolve_wikilink, search_vault, write_note,
+    create_folder, create_note, delete_folder, empty_trash, get_note_backlinks, get_vault_graph,
+    index_single_note, list_note_history, list_trash_items, list_vault_tags, move_to_trash,
+    open_vault, purge_trash_item, read_note, read_note_revision, remove_note_from_index,
+    rename_folder, rename_note, resolve_vault_path, resolve_wikilink, restore_trash_item,
+    rewrite_wikilinks_on_rename, save_image_asset_base64, search_vault, write_note,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -169,6 +174,122 @@ struct EbookProgressReq {
 #[derive(Debug, Deserialize)]
 struct EbookDeleteReq {
     book_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveImageReq {
+    bytes_base64: String,
+    ext: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrashIdReq {
+    trash_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadRevisionReq {
+    rel_path: String,
+    rev_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReaderSaveArticleReq {
+    url: String,
+    title: String,
+    #[serde(default)]
+    byline: Option<String>,
+    #[serde(default)]
+    site_name: Option<String>,
+    clean_html: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReaderArticleIdReq {
+    article_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReaderAddHighlightReq {
+    article_id: String,
+    quote: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    suffix: String,
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReaderDeleteHighlightReq {
+    article_id: String,
+    highlight_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReaderUpdateHighlightNoteReq {
+    article_id: String,
+    highlight_id: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RssStarReq {
+    item_id: String,
+    starred: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookAddBookmarkReq {
+    book_id: String,
+    chapter_index: usize,
+    chapter_title: String,
+    progress: f64,
+    #[serde(default)]
+    excerpt: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookDeleteBookmarkReq {
+    book_id: String,
+    bookmark_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookAddAnnotationReq {
+    book_id: String,
+    chapter_index: usize,
+    chapter_title: String,
+    quote: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    color: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookUpdateAnnotationNoteReq {
+    book_id: String,
+    annotation_id: String,
+    note: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookDeleteAnnotationReq {
+    book_id: String,
+    annotation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EbookSearchReq {
+    book_id: String,
+    query: String,
+    #[serde(default)]
+    max_hits: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -634,6 +755,7 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
                 if let Ok(content) = read_note(&root, &next) {
                     let _ = index_single_note(&root, &next, &content);
                 }
+                let _ = rewrite_wikilinks_on_rename(&root, &req.old_rel_path, &next);
                 Ok::<_, docrun_vault::VaultError>(next)
             })
             .await
@@ -1080,6 +1202,625 @@ async fn handle_connection(stream: TcpStream, ctx: ServerContext) -> Result<(), 
             {
                 Ok(Ok(())) => {
                     write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/folder-rename") => {
+            let req: RenameNoteReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                rename_folder(&root, &req.old_rel_path, &req.new_rel_path)
+            })
+            .await
+            {
+                Ok(Ok(rel_path)) => {
+                    let body = serde_json::json!({ "rel_path": rel_path }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/folder-delete") => {
+            let req: RelPathReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || delete_folder(&root, &req.rel_path)).await {
+                Ok(Ok(count)) => {
+                    let body = serde_json::json!({ "trashed": count }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/save-image") => {
+            let req: SaveImageReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                save_image_asset_base64(&root, &req.bytes_base64, &req.ext)
+            })
+            .await
+            {
+                Ok(Ok(rel_path)) => {
+                    let body = serde_json::json!({ "rel_path": rel_path }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/read-asset") => {
+            let req: RelPathReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                let full = resolve_vault_path(&root, &req.rel_path).map_err(|e| e.to_string())?;
+                std::fs::read(&full).map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => {
+                    write_bytes_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/octet-stream",
+                        &bytes,
+                    )
+                    .await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 404, &e).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("GET", "/api/vault/trash") => {
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", "[]").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || list_trash_items(&root)).await {
+                Ok(Ok(items)) => {
+                    let body = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/trash/restore") => {
+            let req: TrashIdReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                let restored = restore_trash_item(&root, &req.trash_id)?;
+                if let Ok(content) = read_note(&root, &restored) {
+                    let _ = index_single_note(&root, &restored, &content);
+                }
+                Ok::<_, docrun_vault::VaultError>(restored)
+            })
+            .await
+            {
+                Ok(Ok(rel_path)) => {
+                    let body = serde_json::json!({ "rel_path": rel_path }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/trash/purge") => {
+            let req: TrashIdReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || purge_trash_item(&root, &req.trash_id)).await {
+                Ok(Ok(())) => {
+                    write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/trash/empty") => {
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || empty_trash(&root)).await {
+                Ok(Ok(count)) => {
+                    let body = serde_json::json!({ "count": count }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/history") => {
+            let req: RelPathReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", "[]").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || list_note_history(&root, &req.rel_path)).await
+            {
+                Ok(Ok(list)) => {
+                    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/vault/revision") => {
+            let req: ReadRevisionReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                read_note_revision(&root, &req.rel_path, &req.rev_id)
+            })
+            .await
+            {
+                Ok(Ok(content)) => {
+                    let body = serde_json::json!({ "content": content }).to_string();
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 404, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("GET", "/api/reader/articles") => {
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", "[]").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || list_saved_articles(&root)).await {
+                Ok(Ok(list)) => {
+                    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/save") => {
+            let req: ReaderSaveArticleReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                save_article_snapshot(
+                    &root,
+                    req.url,
+                    req.title,
+                    req.byline,
+                    req.site_name,
+                    req.clean_html,
+                )
+            })
+            .await
+            {
+                Ok(Ok(saved)) => {
+                    let body = serde_json::to_string(&saved).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/load") => {
+            let req: ReaderArticleIdReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || load_saved_article(&root, &req.article_id))
+                .await
+            {
+                Ok(Ok(loaded)) => {
+                    let body = serde_json::to_string(&loaded).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 404, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/delete") => {
+            let req: ReaderArticleIdReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || delete_saved_article(&root, &req.article_id))
+                .await
+            {
+                Ok(Ok(())) => {
+                    write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/highlight/add") => {
+            let req: ReaderAddHighlightReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                add_highlight(
+                    &root,
+                    &req.article_id,
+                    req.quote,
+                    req.prefix,
+                    req.suffix,
+                    req.color,
+                    req.note,
+                )
+            })
+            .await
+            {
+                Ok(Ok(hl)) => {
+                    let body = serde_json::to_string(&hl).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/highlight/delete") => {
+            let req: ReaderDeleteHighlightReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                delete_highlight(&root, &req.article_id, &req.highlight_id)
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/reader/highlight/note") => {
+            let req: ReaderUpdateHighlightNoteReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                update_highlight_note(
+                    &root,
+                    &req.article_id,
+                    &req.highlight_id,
+                    req.note,
+                )
+            })
+            .await
+            {
+                Ok(Ok(hl)) => {
+                    let body = serde_json::to_string(&hl).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/rss/star") => {
+            let req: RssStarReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                set_rss_starred(&root, &req.item_id, req.starred)
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/annotations") => {
+            let req: EbookDeleteReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", r#"{"bookmarks":[],"annotations":[]}"#)
+                    .await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || list_book_annotations(&root, &req.book_id))
+                .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/bookmark/add") => {
+            let req: EbookAddBookmarkReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                add_book_bookmark(
+                    &root,
+                    &req.book_id,
+                    req.chapter_index,
+                    &req.chapter_title,
+                    req.progress,
+                    &req.excerpt,
+                )
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/bookmark/delete") => {
+            let req: EbookDeleteBookmarkReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                delete_book_bookmark(&root, &req.book_id, &req.bookmark_id)
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/annotation/add") => {
+            let req: EbookAddAnnotationReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                add_book_annotation(
+                    &root,
+                    &req.book_id,
+                    req.chapter_index,
+                    &req.chapter_title,
+                    &req.quote,
+                    &req.note,
+                    &req.color,
+                )
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/annotation/note") => {
+            let req: EbookUpdateAnnotationNoteReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                update_book_annotation_note(&root, &req.book_id, &req.annotation_id, &req.note)
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/annotation/delete") => {
+            let req: EbookDeleteAnnotationReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                delete_book_annotation(&root, &req.book_id, &req.annotation_id)
+            })
+            .await
+            {
+                Ok(Ok(st)) => {
+                    let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
+                }
+                Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/ebook/search") => {
+            let req: EbookSearchReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &e.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_json_response(&mut stream, 200, "OK", "[]").await?;
+                return Ok(());
+            };
+            match tokio::task::spawn_blocking(move || {
+                search_book_text(&root, &req.book_id, &req.query, req.max_hits.unwrap_or(80))
+            })
+            .await
+            {
+                Ok(Ok(hits)) => {
+                    let body = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into());
+                    write_json_response(&mut stream, 200, "OK", &body).await?;
                 }
                 Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
                 Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,

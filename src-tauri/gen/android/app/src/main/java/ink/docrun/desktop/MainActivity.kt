@@ -558,6 +558,10 @@ class MainActivity : TauriActivity() {
     readerOverlay?.let { overlay ->
       overlay.visibility = View.VISIBLE
       overlay.bringToFront()
+      // Re-add so this callback sits above Tauri's back-button callback (LIFO order):
+      // while the native overlay is visible, back must close it, not the web UI.
+      overlayBackCallback.remove()
+      onBackPressedDispatcher.addCallback(this, overlayBackCallback)
       overlayBackCallback.isEnabled = true
     }
   }

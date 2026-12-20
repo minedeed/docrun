@@ -257,11 +257,11 @@ export default function LargeFileModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-3"
       onClick={onClose}
     >
       <div
-        className="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-2xl"
+        className="flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 bg-slate-900 shadow-2xl sm:h-[88vh] sm:max-w-6xl sm:rounded-xl sm:border sm:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -425,7 +425,7 @@ export default function LargeFileModal({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && void handleSearch()}
                 placeholder="全文件流式搜索 / 筛选（支持正则，不占内存）..."
-                className="min-w-[240px] flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-xs text-slate-200"
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 font-mono text-xs text-slate-200 sm:min-w-[240px]"
               />
               <label className="flex items-center gap-1 text-slate-400">
                 <input

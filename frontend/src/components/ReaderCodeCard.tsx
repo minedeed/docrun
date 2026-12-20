@@ -187,7 +187,7 @@ const ReaderCodeCard = memo(function ReaderCodeCard({
           </select>
 
           <span
-            className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300"
+            className="hidden items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300 sm:inline-flex"
             title="外部网页教程代码强制开启断网只读沙箱"
           >
             <ShieldAlert className="h-3 w-3" />
@@ -230,12 +230,12 @@ const ReaderCodeCard = memo(function ReaderCodeCard({
             {cloned ? (
               <>
                 <Check className="h-3 w-3 text-emerald-400" />
-                <span>已加入笔记</span>
+                <span>已加入</span>
               </>
             ) : (
               <>
                 <CopyPlus className="h-3 w-3" />
-                <span>克隆到笔记</span>
+                <span>克隆</span>
               </>
             )}
           </button>

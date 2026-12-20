@@ -94,19 +94,22 @@ export default function GlobalReplaceModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex h-[76vh] max-h-[620px] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-[76vh] sm:max-h-[620px] sm:max-w-2xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
-          <div className="flex items-center gap-2">
-            <Replace className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              跨文档全局查找与替换（支持正则 · 替换前自动存历史快照）
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Replace className="h-4 w-4 shrink-0 text-sky-400" />
+            <h2 className="truncate text-sm font-semibold text-slate-100">
+              跨文档全局查找与替换
+              <span className="hidden font-normal text-slate-400 sm:inline">
+                （支持正则 · 替换前自动存历史快照）
+              </span>
             </h2>
           </div>
           <button

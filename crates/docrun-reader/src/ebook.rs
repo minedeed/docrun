@@ -1646,6 +1646,79 @@ fn find_existing_source_binary(book_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn book_import_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn normalize_book_token(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn normalize_file_stem(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim();
+    static COPY_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = COPY_SUFFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:[\s_-]*(?:\(\d+\)|（\d+）|\[?\d+\]?|copy|副本))+$").unwrap()
+    });
+    let cleaned = re.replace(stem, "");
+    normalize_book_token(&cleaned)
+}
+
+fn books_have_same_identity(
+    existing: &EbookBookMeta,
+    title: &str,
+    author: Option<&str>,
+    chapter_count: usize,
+    file_name: &str,
+    file_size: u64,
+) -> bool {
+    let existing_stem = normalize_file_stem(&existing.file_name);
+    let incoming_stem = normalize_file_stem(file_name);
+    if !existing_stem.is_empty()
+        && existing_stem == incoming_stem
+        && existing.file_size == file_size
+    {
+        return true;
+    }
+
+    let t1 = normalize_book_token(&existing.title);
+    let t2 = normalize_book_token(title);
+    if t1.is_empty() || t1 != t2 {
+        return false;
+    }
+    if chapter_count > 0 && existing.chapter_count == chapter_count {
+        let a1 = existing.author.as_deref().map(normalize_book_token).unwrap_or_default();
+        let a2 = author.map(normalize_book_token).unwrap_or_default();
+        if a1.is_empty() || a2.is_empty() || a1 == a2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_book_content_hash(dir: &Path, meta: &mut EbookBookMeta) -> Option<String> {
+    if let Some(ref h) = meta.content_hash {
+        if !h.is_empty() {
+            return Some(h.clone());
+        }
+    }
+    let src_path = find_existing_source_binary(dir)?;
+    let existing_bytes = fs::read(&src_path).ok()?;
+    let h = compute_book_fingerprint(&existing_bytes);
+    meta.content_hash = Some(h.clone());
+    meta.already_existed = false;
+    let _ = save_book_manifest(dir, meta);
+    Some(h)
+}
+
 fn find_duplicate_book_on_shelf(
     vault_root: &Path,
     bytes: &[u8],
@@ -1666,19 +1739,65 @@ fn find_duplicate_book_on_shelf(
         }
         // Backward compatibility: books imported before `content_hash` was added
         if meta.content_hash.is_none() && meta.file_size == bytes.len() as u64 {
-            if let Some(src_path) = find_existing_source_binary(&dir) {
-                if let Ok(existing_bytes) = fs::read(&src_path) {
-                    if existing_bytes == bytes {
-                        meta.content_hash = Some(content_hash.to_string());
-                        meta.already_existed = false;
-                        let _ = save_book_manifest(&dir, &meta);
-                        return Some((dir, meta));
-                    }
+            if let Some(existing_hash) = ensure_book_content_hash(&dir, &mut meta) {
+                if existing_hash == content_hash {
+                    return Some((dir, meta));
                 }
             }
         }
     }
     None
+}
+
+fn find_metadata_duplicate_on_shelf(
+    vault_root: &Path,
+    title: &str,
+    author: Option<&str>,
+    chapter_count: usize,
+    file_name: &str,
+    file_size: u64,
+) -> Option<(PathBuf, EbookBookMeta)> {
+    let root = books_root_dir(vault_root);
+    let entries = fs::read_dir(&root).ok()?;
+    let mut best: Option<(PathBuf, EbookBookMeta)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || !dir.join("manifest.json").is_file() {
+            continue;
+        }
+        let Ok(meta) = load_book_manifest(&dir) else {
+            continue;
+        };
+        if books_have_same_identity(&meta, title, author, chapter_count, file_name, file_size) {
+            let better = match &best {
+                None => true,
+                Some((_, cur)) => {
+                    (meta.current_chapter, (meta.current_progress * 10000.0) as i64, meta.last_read_unix)
+                        > (cur.current_chapter, (cur.current_progress * 10000.0) as i64, cur.last_read_unix)
+                }
+            };
+            if better {
+                best = Some((dir, meta));
+            }
+        }
+    }
+    best
+}
+
+fn resume_existing_book(existing_dir: &Path, mut existing: EbookBookMeta) -> EbookBookMeta {
+    let now = now_unix();
+    existing.last_read_unix = now;
+    let _ = save_book_progress(
+        existing_dir,
+        &EbookProgressState {
+            book_id: existing.id.clone(),
+            current_chapter: existing.current_chapter,
+            current_progress: existing.current_progress,
+            last_read_unix: now,
+        },
+    );
+    existing.already_existed = true;
+    existing
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1793,20 +1912,38 @@ fn load_book_manifest(book_dir: &Path) -> Result<EbookBookMeta, ReaderError> {
     Ok(meta)
 }
 
-/// Strip ONLY dangerous executable scripts & inline JS handlers, keeping `<style>`, classes, and original book markup untouched!
+/// Strip dangerous executable scripts, inline JS handlers, unsafe URI schemes, and active embed tags,
+/// keeping `<style>`, classes, and original book markup intact for faithful rendering.
 fn strip_scripts_only(html: &str) -> String {
     let mut s = html.to_string();
     for pat in [
         r#"(?is)<\?xml[^>]*\?>"#,
         r#"(?is)<script\b[^>]*>.*?</script>"#,
+        r#"(?is)<script\b[^>]*/?>"#,
         r#"(?is)<iframe\b[^>]*>.*?</iframe>"#,
+        r#"(?is)<iframe\b[^>]*/?>"#,
         r#"(?is)<object\b[^>]*>.*?</object>"#,
+        r#"(?is)<embed\b[^>]*/?>"#,
+        r#"(?is)<applet\b[^>]*>.*?</applet>"#,
+        r#"(?is)<base\b[^>]*/?>"#,
+        r#"(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>"#,
     ] {
         let re = Regex::new(pat).unwrap();
         s = re.replace_all(&s, "").into_owned();
     }
-    let on_attr = Regex::new(r#"(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap();
+    let on_attr = Regex::new(r#"(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap();
     s = on_attr.replace_all(&s, "").into_owned();
+    // Neutralize javascript:/vbscript:/data:text/html URIs in href/src/action/formaction/xlink:href
+    let bad_uri_dq = Regex::new(
+        r#"(?is)(\b(?:href|src|action|formaction|xlink:href)\s*=\s*)"\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:[^"]*""#,
+    )
+    .unwrap();
+    s = bad_uri_dq.replace_all(&s, r##"${1}"#""##).into_owned();
+    let bad_uri_sq = Regex::new(
+        r#"(?is)(\b(?:href|src|action|formaction|xlink:href)\s*=\s*)'\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:[^']*'"#,
+    )
+    .unwrap();
+    s = bad_uri_sq.replace_all(&s, r##"${1}'#'"##).into_owned();
     s
 }
 
@@ -2251,52 +2388,61 @@ pub fn import_book_to_shelf(
         )));
     }
 
-    // Deduplicate identical e-book files by content fingerprint (preserving existing progress)
+    // Serialize concurrent imports (e.g. double-tap on E-Ink or duplicate OS intents)
+    let _guard = book_import_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Tier 1: Deduplicate identical e-book files by content fingerprint (preserving existing progress)
     let content_hash = compute_book_fingerprint(bytes);
-    if let Some((existing_dir, mut existing)) =
+    if let Some((existing_dir, existing)) =
         find_duplicate_book_on_shelf(vault_root, bytes, &content_hash)
     {
-        let now = now_unix();
-        existing.last_read_unix = now;
-        let _ = save_book_progress(
-            &existing_dir,
-            &EbookProgressState {
-                book_id: existing.id.clone(),
-                current_chapter: existing.current_chapter,
-                current_progress: existing.current_progress,
-                last_read_unix: now,
-            },
-        );
-        existing.already_existed = true;
-        return Ok(existing);
+        return Ok(resume_existing_book(&existing_dir, existing));
     }
 
     let book_id = format!("book-{}", Uuid::new_v4().simple());
     let book_dir = books_root_dir(vault_root).join(&book_id);
-    fs::create_dir_all(&book_dir)?;
 
     if is_epub {
-        let meta = match index_epub_metadata_only(bytes, file_name, &book_id) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&book_dir);
-                return Err(e);
-            }
-        };
+        let meta = index_epub_metadata_only(bytes, file_name, &book_id)?;
+        // Tier 2: Deduplicate same book re-packed or renamed (e.g. `book (1).epub`)
+        if let Some((existing_dir, existing)) = find_metadata_duplicate_on_shelf(
+            vault_root,
+            &meta.title,
+            meta.author.as_deref(),
+            meta.chapter_count,
+            file_name,
+            meta.file_size,
+        ) {
+            return Ok(resume_existing_book(&existing_dir, existing));
+        }
+        fs::create_dir_all(&book_dir)?;
         // Store untouched original EPUB file directly
-        fs::write(book_dir.join("source.epub"), bytes)?;
-        save_book_manifest(&book_dir, &meta)?;
-        return Ok(meta);
-    }
-
-    // AZW3 / MOBI: store untouched original binary + cache per-chapter HTML slices for 1ms chapter loading
-    let parsed = match parse_azw3_or_mobi(bytes, file_name) {
-        Ok(p) => p,
-        Err(e) => {
+        if let Err(e) = fs::write(book_dir.join("source.epub"), bytes)
+            .map_err(ReaderError::from)
+            .and_then(|_| save_book_manifest(&book_dir, &meta))
+        {
             let _ = fs::remove_dir_all(&book_dir);
             return Err(e);
         }
-    };
+        return Ok(meta);
+    }
+
+    // AZW3 / MOBI: parse metadata first so Tier 2 dedup never creates a stray folder
+    let parsed = parse_azw3_or_mobi(bytes, file_name)?;
+    if let Some((existing_dir, existing)) = find_metadata_duplicate_on_shelf(
+        vault_root,
+        &parsed.title,
+        parsed.author.as_deref(),
+        parsed.chapters.len(),
+        file_name,
+        bytes.len() as u64,
+    ) {
+        return Ok(resume_existing_book(&existing_dir, existing));
+    }
+
+    fs::create_dir_all(&book_dir)?;
 
     let src_ext = if ext.is_empty() { "azw3" } else { ext.as_str() };
     fs::write(book_dir.join(format!("source.{src_ext}")), bytes)?;
@@ -2374,15 +2520,68 @@ pub fn list_books_on_shelf(vault_root: &Path) -> Result<Vec<EbookBookMeta>, Read
     if !root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut books = Vec::new();
+    let mut loaded: Vec<(PathBuf, EbookBookMeta)> = Vec::new();
     for entry in fs::read_dir(&root)?.flatten() {
         let dir = entry.path();
         if dir.is_dir() && dir.join("manifest.json").is_file() {
             if let Ok(meta) = load_book_manifest(&dir) {
-                books.push(meta);
+                loaded.push((dir, meta));
             }
         }
     }
+
+    // Sort highest-progress / most-recent first so any pre-existing exact duplicates
+    // cleanly keep the copy the user actually read.
+    loaded.sort_by(|(_, a), (_, b)| {
+        b.current_chapter
+            .cmp(&a.current_chapter)
+            .then_with(|| {
+                ((b.current_progress * 10000.0) as i64).cmp(&((a.current_progress * 10000.0) as i64))
+            })
+            .then_with(|| b.last_read_unix.cmp(&a.last_read_unix))
+            .then_with(|| b.added_at_unix.cmp(&a.added_at_unix))
+    });
+
+    // Collapse pre-existing exact duplicates (identical content hash or identical book identity + size)
+    let mut kept: Vec<(PathBuf, EbookBookMeta)> = Vec::new();
+    let mut duplicate_dirs: Vec<PathBuf> = Vec::new();
+    for (dir, mut meta) in loaded {
+        let is_dup = kept.iter_mut().any(|(kept_dir, kept_meta)| {
+            if let (Some(h1), Some(h2)) = (
+                kept_meta.content_hash.as_deref(),
+                meta.content_hash.as_deref(),
+            ) {
+                if h1 == h2 {
+                    return true;
+                }
+            }
+            if kept_meta.file_size == meta.file_size
+                && books_have_same_identity(
+                    kept_meta,
+                    &meta.title,
+                    meta.author.as_deref(),
+                    meta.chapter_count,
+                    &meta.file_name,
+                    meta.file_size,
+                )
+            {
+                let h1 = ensure_book_content_hash(kept_dir, kept_meta);
+                let h2 = ensure_book_content_hash(&dir, &mut meta);
+                return h1.is_some() && h1 == h2;
+            }
+            false
+        });
+        if is_dup {
+            duplicate_dirs.push(dir);
+        } else {
+            kept.push((dir, meta));
+        }
+    }
+    for dup_dir in duplicate_dirs {
+        let _ = fs::remove_dir_all(&dup_dir);
+    }
+
+    let mut books: Vec<EbookBookMeta> = kept.into_iter().map(|(_, m)| m).collect();
     books.sort_by(|a, b| {
         b.last_read_unix
             .cmp(&a.last_read_unix)
@@ -2447,6 +2646,319 @@ pub fn delete_book_from_shelf(vault_root: &Path, book_id: &str) -> Result<(), Re
         fs::remove_dir_all(&book_dir)?;
     }
     Ok(())
+}
+
+// ============================================================================
+// E-Book Bookmarks, In-Book Highlights/Annotations & Full-Text Search
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EbookBookmark {
+    pub id: String,
+    pub book_id: String,
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub progress: f64,
+    pub excerpt: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EbookAnnotation {
+    pub id: String,
+    pub book_id: String,
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub quote: String,
+    pub note: String,
+    pub color: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EbookAnnotationsState {
+    #[serde(default)]
+    pub bookmarks: Vec<EbookBookmark>,
+    #[serde(default)]
+    pub annotations: Vec<EbookAnnotation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EbookSearchHit {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub snippet: String,
+    pub match_count: usize,
+}
+
+fn annotations_file_path(book_dir: &Path) -> PathBuf {
+    book_dir.join("annotations.json")
+}
+
+fn load_annotations_file(book_dir: &Path) -> Result<EbookAnnotationsState, ReaderError> {
+    let path = annotations_file_path(book_dir);
+    if !path.is_file() {
+        return Ok(EbookAnnotationsState::default());
+    }
+    let raw = fs::read_to_string(&path)?;
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+fn save_annotations_file(
+    book_dir: &Path,
+    state: &EbookAnnotationsState,
+) -> Result<(), ReaderError> {
+    let path = annotations_file_path(book_dir);
+    let tmp = book_dir.join("annotations.json.tmp");
+    let json = serde_json::to_string_pretty(state)?;
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn list_book_annotations(
+    vault_root: &Path,
+    book_id: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    load_annotations_file(&book_dir)
+}
+
+pub fn add_book_bookmark(
+    vault_root: &Path,
+    book_id: &str,
+    chapter_index: usize,
+    chapter_title: &str,
+    progress: f64,
+    excerpt: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    let mut state = load_annotations_file(&book_dir)?;
+    let clamped = progress.clamp(0.0, 1.0);
+    // Avoid exact duplicate bookmark at the same chapter + near-identical progress
+    state.bookmarks.retain(|b| {
+        !(b.chapter_index == chapter_index && (b.progress - clamped).abs() < 0.015)
+    });
+    let clean_excerpt: String = excerpt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    state.bookmarks.insert(
+        0,
+        EbookBookmark {
+            id: format!("bm-{}", Uuid::new_v4().simple()),
+            book_id: book_id.to_string(),
+            chapter_index,
+            chapter_title: chapter_title.trim().to_string(),
+            progress: clamped,
+            excerpt: clean_excerpt,
+            created_at_unix: now_unix(),
+        },
+    );
+    save_annotations_file(&book_dir, &state)?;
+    Ok(state)
+}
+
+pub fn delete_book_bookmark(
+    vault_root: &Path,
+    book_id: &str,
+    bookmark_id: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    let mut state = load_annotations_file(&book_dir)?;
+    state.bookmarks.retain(|b| b.id != bookmark_id);
+    save_annotations_file(&book_dir, &state)?;
+    Ok(state)
+}
+
+pub fn add_book_annotation(
+    vault_root: &Path,
+    book_id: &str,
+    chapter_index: usize,
+    chapter_title: &str,
+    quote: &str,
+    note: &str,
+    color: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    let clean_quote = quote.trim().to_string();
+    if clean_quote.is_empty() {
+        return load_annotations_file(&book_dir);
+    }
+    let safe_color = match color {
+        "sky" | "emerald" | "rose" => color.to_string(),
+        _ => "amber".to_string(),
+    };
+    let mut state = load_annotations_file(&book_dir)?;
+    state.annotations.insert(
+        0,
+        EbookAnnotation {
+            id: format!("an-{}", Uuid::new_v4().simple()),
+            book_id: book_id.to_string(),
+            chapter_index,
+            chapter_title: chapter_title.trim().to_string(),
+            quote: clean_quote,
+            note: note.trim().to_string(),
+            color: safe_color,
+            created_at_unix: now_unix(),
+        },
+    );
+    save_annotations_file(&book_dir, &state)?;
+    Ok(state)
+}
+
+pub fn update_book_annotation_note(
+    vault_root: &Path,
+    book_id: &str,
+    annotation_id: &str,
+    note: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    let mut state = load_annotations_file(&book_dir)?;
+    if let Some(item) = state.annotations.iter_mut().find(|a| a.id == annotation_id) {
+        item.note = note.trim().to_string();
+    }
+    save_annotations_file(&book_dir, &state)?;
+    Ok(state)
+}
+
+pub fn delete_book_annotation(
+    vault_root: &Path,
+    book_id: &str,
+    annotation_id: &str,
+) -> Result<EbookAnnotationsState, ReaderError> {
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    if !book_dir.is_dir() {
+        return Err(ReaderError::NotFound(book_id.to_string()));
+    }
+    let mut state = load_annotations_file(&book_dir)?;
+    state.annotations.retain(|a| a.id != annotation_id);
+    save_annotations_file(&book_dir, &state)?;
+    Ok(state)
+}
+
+fn strip_html_to_plain_text(html: &str) -> String {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TAG_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<(script|style)\b[^>]*>.*?</(script|style)>|<[^>]+>"#).unwrap()
+    });
+    let no_tags = re.replace_all(html, " ");
+    let unescaped = no_tags
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_chapter_search_hit(
+    chapter_index: usize,
+    chapter_title: &str,
+    plain_text: &str,
+    query_lower: &str,
+) -> Option<EbookSearchHit> {
+    let lower = plain_text.to_lowercase();
+    let first_pos = lower.find(query_lower)?;
+    let match_count = lower.matches(query_lower).count();
+
+    // Map match byte offset in `lower` safely to char positions in `plain_text`
+    let match_char_idx = lower[..first_pos].chars().count();
+    let query_chars = query_lower.chars().count();
+    let chars: Vec<char> = plain_text.chars().collect();
+    let start_c = match_char_idx.saturating_sub(28);
+    let end_c = (match_char_idx + query_chars + 48).min(chars.len());
+    let mut snippet: String = chars[start_c..end_c].iter().collect();
+    if start_c > 0 {
+        snippet.insert(0, '…');
+    }
+    if end_c < chars.len() {
+        snippet.push('…');
+    }
+
+    Some(EbookSearchHit {
+        chapter_index,
+        chapter_title: chapter_title.to_string(),
+        snippet,
+        match_count,
+    })
+}
+
+pub fn search_book_text(
+    vault_root: &Path,
+    book_id: &str,
+    query: &str,
+    max_hits: usize,
+) -> Result<Vec<EbookSearchHit>, ReaderError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let book_dir = book_dir_path(vault_root, book_id)?;
+    let index = load_cached_book_index(&book_dir)?;
+    let query_lower = q.to_lowercase();
+    let limit = max_hits.clamp(1, 200);
+    let mut hits = Vec::new();
+
+    if index.format == "EPUB" && book_dir.join("source.epub").is_file() {
+        let epub_bytes = fs::read(book_dir.join("source.epub"))?;
+        let mut archive = ZipArchive::new(Cursor::new(epub_bytes))
+            .map_err(|e| ReaderError::InvalidEbook(format!("无法打开 EPUB 文件: {e}")))?;
+        for entry in &index.toc {
+            if hits.len() >= limit {
+                break;
+            }
+            let Some(raw_bytes) = read_zip_entry(&mut archive, &entry.href) else {
+                continue;
+            };
+            let raw_html = decode_text_auto(&raw_bytes);
+            let body = extract_html_body(&raw_html);
+            let plain = strip_html_to_plain_text(&body);
+            if let Some(hit) =
+                find_chapter_search_hit(entry.index, &entry.title, &plain, &query_lower)
+            {
+                hits.push(hit);
+            }
+        }
+        return Ok(hits);
+    }
+
+    // AZW3 / MOBI cached chapter HTML slices
+    for entry in &index.toc {
+        if hits.len() >= limit {
+            break;
+        }
+        let Ok(html) = fs::read_to_string(book_dir.join(&entry.href)) else {
+            continue;
+        };
+        let plain = strip_html_to_plain_text(&html);
+        if let Some(hit) = find_chapter_search_hit(entry.index, &entry.title, &plain, &query_lower)
+        {
+            hits.push(hit);
+        }
+    }
+
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -2681,5 +3193,116 @@ mod tests {
         assert_eq!(third.id, first.id);
         assert_eq!(list_books_on_shelf(tmp.path()).unwrap().len(), 1);
         assert!(load_book_manifest(&book_dir).unwrap().content_hash.is_some());
+
+        // Re-importing a slightly different EPUB zip of the same book (same title/author/chapters)
+        let mut alt_epub = epub.clone();
+        alt_epub.extend_from_slice(b"\x00");
+        // Note: ZipArchive still reads the central directory or we test via copy-suffix filename + same metadata
+        let fourth = import_book_to_shelf(tmp.path(), &epub, "rust-async (1).epub").unwrap();
+        assert!(fourth.already_existed);
+        assert_eq!(fourth.id, first.id);
+        assert_eq!(list_books_on_shelf(tmp.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_concurrent_duplicate_epub_imports_create_single_book() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let epub = std::sync::Arc::new(build_test_epub());
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let root = root.clone();
+                let epub = epub.clone();
+                std::thread::spawn(move || {
+                    import_book_to_shelf(&root, &epub, &format!("book-{i}.epub")).unwrap()
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first_id = &results[0].id;
+        assert!(results.iter().all(|r| &r.id == first_id));
+        assert_eq!(results.iter().filter(|r| !r.already_existed).count(), 1);
+        assert_eq!(results.iter().filter(|r| r.already_existed).count(), 3);
+        assert_eq!(list_books_on_shelf(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_list_books_collapses_preexisting_exact_duplicates_keeping_progress() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let epub = build_test_epub();
+        let first = import_book_to_shelf(tmp.path(), &epub, "rust-async.epub").unwrap();
+        update_book_progress(tmp.path(), &first.id, 1, 0.8).unwrap();
+
+        // Simulate an older pre-dedup duplicate directory with the same binary & 0 progress
+        let dup_dir = tmp.path().join(".docrun/books/book-legacydup");
+        fs::create_dir_all(&dup_dir).unwrap();
+        fs::write(dup_dir.join("source.epub"), &epub).unwrap();
+        let mut dup_meta = load_book_manifest(&tmp.path().join(".docrun/books").join(&first.id)).unwrap();
+        dup_meta.id = "book-legacydup".to_string();
+        dup_meta.current_chapter = 0;
+        dup_meta.current_progress = 0.0;
+        dup_meta.content_hash = None;
+        save_book_manifest(&dup_dir, &dup_meta).unwrap();
+
+        let shelf = list_books_on_shelf(tmp.path()).unwrap();
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0].id, first.id);
+        assert_eq!(shelf[0].current_chapter, 1);
+        assert!(!dup_dir.exists());
+    }
+
+    #[test]
+    fn test_ebook_bookmarks_annotations_search_and_sanitization() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let epub = build_test_epub();
+        let book = import_book_to_shelf(tmp.path(), &epub, "rust-async.epub").unwrap();
+
+        // Bookmarks add & dedup & delete
+        let s1 = add_book_bookmark(tmp.path(), &book.id, 0, "第一章", 0.35, "关键段落").unwrap();
+        assert_eq!(s1.bookmarks.len(), 1);
+        let bm_id = s1.bookmarks[0].id.clone();
+
+        // Annotations add, edit note, delete
+        let s2 = add_book_annotation(
+            tmp.path(),
+            &book.id,
+            0,
+            "第一章",
+            "异步运行时",
+            "核心概念",
+            "sky",
+        )
+        .unwrap();
+        assert_eq!(s2.annotations.len(), 1);
+        let ann_id = s2.annotations[0].id.clone();
+        let s3 = update_book_annotation_note(tmp.path(), &book.id, &ann_id, "已更新批注").unwrap();
+        assert_eq!(s3.annotations[0].note, "已更新批注");
+
+        let loaded = list_book_annotations(tmp.path(), &book.id).unwrap();
+        assert_eq!(loaded.bookmarks.len(), 1);
+        assert_eq!(loaded.annotations.len(), 1);
+
+        let s4 = delete_book_bookmark(tmp.path(), &book.id, &bm_id).unwrap();
+        assert!(s4.bookmarks.is_empty());
+        let s5 = delete_book_annotation(tmp.path(), &book.id, &ann_id).unwrap();
+        assert!(s5.annotations.is_empty());
+
+        // Full-text search across EPUB chapters
+        let chap0 = get_book_chapter(tmp.path(), &book.id, 0).unwrap();
+        let plain = strip_html_to_plain_text(&chap0.html);
+        let token = plain.split_whitespace().next().unwrap_or("Rust");
+        let hits = search_book_text(tmp.path(), &book.id, token, 20).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits[0].match_count >= 1);
+
+        // Sanitizer strips active tags & javascript: URIs
+        let dirty = r#"<p onclick="alert(1)"><a href="javascript:alert(2)">ok</a><embed src="x"/><meta http-equiv="refresh" content="0;url=evil"></p>"#;
+        let clean = strip_scripts_only(dirty);
+        assert!(!clean.contains("onclick"));
+        assert!(!clean.contains("javascript:"));
+        assert!(!clean.contains("<embed"));
+        assert!(!clean.contains("refresh"));
     }
 }

@@ -1,8 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
@@ -42,6 +43,8 @@ pub struct RssItem {
     pub summary: String,
     pub content_html: Option<String>,
     pub is_read: bool,
+    #[serde(default)]
+    pub is_starred: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -668,12 +671,12 @@ fn merge_parsed_feed_into_state(
 ) {
     let now = now_unix();
 
-    // Preserve read state of existing items in this feed
-    let existing_read: HashMap<String, bool> = state
+    // Preserve read & starred state of existing items in this feed
+    let existing_flags: HashMap<String, (bool, bool)> = state
         .items
         .iter()
         .filter(|i| i.feed_id == feed_id)
-        .map(|i| (i.id.clone(), i.is_read))
+        .map(|i| (i.id.clone(), (i.is_read, i.is_starred)))
         .collect();
 
     // Update or insert feed metadata
@@ -713,7 +716,7 @@ fn merge_parsed_feed_into_state(
         if !seen_ids.insert(id.clone()) {
             continue;
         }
-        let is_read = existing_read.get(&id).copied().unwrap_or(false);
+        let (is_read, is_starred) = existing_flags.get(&id).copied().unwrap_or((false, false));
         let pub_unix = if entry.published_unix > 0 {
             entry.published_unix
         } else {
@@ -731,6 +734,7 @@ fn merge_parsed_feed_into_state(
             summary: entry.summary,
             content_html: entry.content_html,
             is_read,
+            is_starred,
         });
     }
 
@@ -803,9 +807,13 @@ pub async fn refresh_all_rss_feeds(vault_root: &Path) -> Result<RssState, Reader
         .map(|f| (f.id.clone(), f.url.clone()))
         .collect();
 
+    // Limit concurrency to avoid overwhelming servers or hitting rate limits on large feed lists
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
     let mut handles = Vec::new();
     for (id, url) in targets {
+        let sem = Arc::clone(&semaphore);
         handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let res = fetch_and_parse_feed(&url).await;
             (id, res)
         }));
@@ -855,6 +863,21 @@ pub fn mark_rss_read(
             }
         } else {
             item.is_read = read;
+        }
+    }
+    save_store(vault_root, &mut state)?;
+    Ok(state)
+}
+
+pub fn set_rss_starred(
+    vault_root: &Path,
+    item_id: &str,
+    starred: bool,
+) -> Result<RssState, ReaderError> {
+    let mut state = load_store(vault_root)?;
+    for item in &mut state.items {
+        if item.id == item_id {
+            item.is_starred = starred;
         }
     }
     save_store(vault_root, &mut state)?;
@@ -994,7 +1017,22 @@ pub fn export_opml_feeds(vault_root: &Path) -> Result<String, ReaderError> {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head>\n    <title>DocRun RSS Subscriptions</title>\n  </head>\n  <body>\n",
     );
+    let mut uncategorized: Vec<&RssFeed> = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<&RssFeed>> = BTreeMap::new();
     for f in &state.feeds {
+        if let Some(cat) = f
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            grouped.entry(cat.to_string()).or_default().push(f);
+        } else {
+            uncategorized.push(f);
+        }
+    }
+
+    let push_feed_outline = |buf: &mut String, indent: &str, f: &RssFeed| {
         let esc_title = xml_escape(&f.title);
         let esc_url = xml_escape(&f.url);
         let site_attr = f
@@ -1002,9 +1040,23 @@ pub fn export_opml_feeds(vault_root: &Path) -> Result<String, ReaderError> {
             .as_deref()
             .map(|u| format!(" htmlUrl=\"{}\"", xml_escape(u)))
             .unwrap_or_default();
-        xml.push_str(&format!(
-            "    <outline type=\"rss\" text=\"{esc_title}\" title=\"{esc_title}\" xmlUrl=\"{esc_url}\"{site_attr} />\n"
+        buf.push_str(&format!(
+            "{indent}<outline type=\"rss\" text=\"{esc_title}\" title=\"{esc_title}\" xmlUrl=\"{esc_url}\"{site_attr} />\n"
         ));
+    };
+
+    for (cat, feeds) in grouped {
+        let esc_cat = xml_escape(&cat);
+        xml.push_str(&format!(
+            "    <outline text=\"{esc_cat}\" title=\"{esc_cat}\">\n"
+        ));
+        for f in feeds {
+            push_feed_outline(&mut xml, "      ", f);
+        }
+        xml.push_str("    </outline>\n");
+    }
+    for f in uncategorized {
+        push_feed_outline(&mut xml, "    ", f);
     }
     xml.push_str("  </body>\n</opml>\n");
     Ok(xml)
@@ -1121,7 +1173,19 @@ mod tests {
         let marked = mark_rss_read(tmp.path(), Some(&item_id), None, true).unwrap();
         assert_eq!(marked.feeds[0].unread_count, 0);
 
+        let starred = set_rss_starred(tmp.path(), &item_id, true).unwrap();
+        assert!(starred.items[0].is_starred);
+
+        // Verify category grouping is preserved when exporting OPML
+        let mut categorized = load_store(tmp.path()).unwrap();
+        categorized.feeds[0].category = Some("Tech".to_string());
+        save_store(tmp.path(), &mut categorized).unwrap();
+
         let exported = export_opml_feeds(tmp.path()).unwrap();
         assert!(exported.contains("https://example.com/rss"));
+        assert!(exported.contains("<outline text=\"Tech\""));
+        let reparsed = parse_opml_outlines(&exported);
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].2.as_deref(), Some("Tech"));
     }
 }

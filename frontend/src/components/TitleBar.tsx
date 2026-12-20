@@ -50,6 +50,7 @@ import {
   type AppTheme,
 } from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
+import { BackPriority, useBackHandler } from "../lib/backStack";
 
 type MenuId = "file" | "edit" | "view" | "tools" | "help";
 
@@ -84,6 +85,8 @@ interface TitleBarProps {
   focusMode: boolean;
   appTheme: AppTheme;
   mobileHidden?: boolean;
+  /** Tailwind visibility classes for the WYSIWYG/Source toggle (hidden while reading). */
+  editorModeToggleClassName?: string;
   onNewNote: () => void;
   onOpenLocalMarkdown: () => void;
   onImportMarkdown: () => void;
@@ -131,6 +134,7 @@ export default function TitleBar({
   focusMode,
   appTheme,
   mobileHidden = false,
+  editorModeToggleClassName = "flex",
   onNewNote,
   onOpenLocalMarkdown,
   onImportMarkdown,
@@ -172,6 +176,22 @@ export default function TitleBar({
   const updateSettings = useDocRunStore((s) => s.updateSettings);
   const isDesktopTauri =
     isTauriRuntime() && !isMobilePlatform(status?.sandbox?.platform);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  // Account for mobile/tablet CSS root zoom so high zoom (up to 200%) collapses the
+  // top bar cleanly instead of overflowing desktop menus across narrow/zoomed screens.
+  const cssZoomFactor = isDesktopTauri ? 1 : Math.max(0.75, uiZoom / 100);
+  const effectiveBarWidth = viewportWidth / cssZoomFactor;
+  const compactBar = !isDesktopTauri || effectiveBarWidth < 980;
+  const ultraCompactBar = effectiveBarWidth < 520;
+  const noMotion = appTheme === "eink" || isNoMotionMode();
   const [maximized, setMaximized] = useState(false);
   const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
@@ -191,6 +211,19 @@ export default function TitleBar({
   const adjustZoom = (delta: number) => {
     updateSettings({ uiZoom: stepUiZoom(uiZoom, delta) });
   };
+
+  // Android back gesture closes the drawer / open menus before anything else.
+  useBackHandler(
+    mobileMenuOpen || zoomPickerOpen || themePickerOpen || openMenu !== null,
+    () => {
+      setMobileMenuOpen(false);
+      setZoomPickerOpen(false);
+      setThemePickerOpen(false);
+      setOpenMenu(null);
+      setOpenSubmenu(null);
+    },
+    BackPriority.Overlay
+  );
 
   useEffect(() => {
     if (!isDesktopTauri) return;
@@ -260,7 +293,7 @@ export default function TitleBar({
     let startY: number | null = null;
 
     const onTouchStart = (e: TouchEvent) => {
-      if (window.innerWidth >= 768 || mobileMenuOpen || e.touches.length !== 1) {
+      if (!compactBar || mobileMenuOpen || e.touches.length !== 1) {
         startX = null;
         return;
       }
@@ -295,7 +328,7 @@ export default function TitleBar({
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchend", onTouchEnd);
     };
-  }, [mobileMenuOpen]);
+  }, [compactBar, mobileMenuOpen]);
 
   const drawerTouchRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -584,17 +617,20 @@ export default function TitleBar({
       <div
         ref={menuBarRef}
         data-menu-root
-        className="flex min-w-0 shrink items-center gap-0.5 overflow-visible"
+        className="flex min-w-0 flex-1 items-center gap-0.5 overflow-visible"
       >
-        <div
-          className="mr-1 hidden h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400 sm:flex"
-          title="DocRun (docrun.ink)"
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-        </div>
+        {!compactBar && (
+          <div
+            className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400"
+            title="DocRun (docrun.ink)"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+          </div>
+        )}
 
-        {/* Desktop Menu Bar (文件 / 编辑 / 视图 / 帮助) */}
-        <div className="hidden shrink-0 items-center gap-0.5 md:flex">
+        {/* Desktop Menu Bar (文件 / 编辑 / 视图 / 工具 / 帮助) */}
+        {!compactBar && (
+        <div className="flex shrink-0 items-center gap-0.5">
           {menus.map((menu) => (
             <div key={menu.id} className="relative shrink-0">
               <button
@@ -754,9 +790,11 @@ export default function TitleBar({
             </div>
           ))}
         </div>
+        )}
 
-        {/* Compact Hamburger Trigger on Narrow Screens (< md) */}
-        <div className="relative md:hidden">
+        {/* Compact Hamburger Trigger (Mobile, Tablet, BOOX & High-Zoom Desktop) */}
+        {compactBar && (
+        <div className="relative shrink-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
@@ -766,26 +804,32 @@ export default function TitleBar({
             <Menu className="h-4 w-4" />
           </button>
         </div>
+        )}
 
-        {/* Left Slide-Out Navigation Drawer (Mobile < md) */}
-        {typeof document !== "undefined" &&
-          (!isNoMotionMode() || mobileMenuOpen) &&
+        {/* Left Slide-Out Navigation Drawer (Mobile, Tablet, BOOX & High-Zoom Desktop) */}
+        {compactBar &&
+          typeof document !== "undefined" &&
+          (!noMotion || mobileMenuOpen) &&
           createPortal(
             <div
-              className={`fixed inset-0 z-50 md:hidden ${
+              className={`fixed inset-0 z-50 ${
                 mobileMenuOpen ? "pointer-events-auto" : "pointer-events-none"
               }`}
               aria-hidden={!mobileMenuOpen}
             >
-              {/* Dimmed Backdrop */}
+              {/* Backdrop (instant transparent hit-target in E-Ink / Ink edition: no blur, no gray wash) */}
               <div
                 onClick={() => setMobileMenuOpen(false)}
-                className={`docrun-drawer-backdrop absolute inset-0 bg-black/50 backdrop-blur-[2px] ${
-                  mobileMenuOpen ? "opacity-100" : "opacity-0"
-                }`}
+                className={
+                  noMotion
+                    ? "absolute inset-0 bg-transparent"
+                    : `docrun-drawer-backdrop absolute inset-0 bg-black/50 backdrop-blur-[2px] ${
+                        mobileMenuOpen ? "opacity-100" : "opacity-0"
+                      }`
+                }
               />
 
-              {/* Sliding Left Panel */}
+              {/* Left Navigation Panel (instant mount with crisp border in E-Ink / Ink edition) */}
               <aside
                 onTouchStart={(e) => {
                   if (e.touches.length === 1) {
@@ -806,9 +850,13 @@ export default function TitleBar({
                     setMobileMenuOpen(false);
                   }
                 }}
-                className={`docrun-popover docrun-drawer-panel absolute inset-y-0 left-0 flex w-[78vw] max-w-[300px] flex-col border-r border-slate-700/80 shadow-2xl ${
-                  mobileMenuOpen ? "translate-x-0" : "-translate-x-full"
-                }`}
+                className={
+                  noMotion
+                    ? "docrun-popover absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r-2 border-slate-700 bg-slate-950"
+                    : `docrun-popover docrun-drawer-panel absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r border-slate-700/80 shadow-2xl ${
+                        mobileMenuOpen ? "translate-x-0" : "-translate-x-full"
+                      }`
+                }
               >
                 {/* Drawer Header */}
                 <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
@@ -1037,12 +1085,15 @@ export default function TitleBar({
             document.body
           )}
 
-        <span className="mx-1.5 hidden h-4 w-px shrink-0 bg-slate-800 sm:inline-block" />
+        {!compactBar && (
+          <span className="mx-1.5 inline-block h-4 w-px shrink-0 bg-slate-800" />
+        )}
 
+        {!compactBar && (
         <button
           type="button"
           onClick={onToggleSidebar}
-          className={`hidden shrink-0 rounded-md p-1.5 transition lg:inline-flex ${
+          className={`inline-flex shrink-0 rounded-md p-1.5 transition ${
             showSidebar
               ? "text-slate-300 hover:bg-slate-800"
               : "text-slate-500 hover:bg-slate-800 hover:text-slate-200"
@@ -1051,9 +1102,10 @@ export default function TitleBar({
         >
           <PanelLeft className="h-3.5 w-3.5" />
         </button>
+        )}
 
-        {activeNotePath && (
-          <div className="flex min-w-0 items-center gap-1.5 pl-1 pr-2">
+        {activeNotePath && !ultraCompactBar && (
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-1 pr-2">
             <span className="min-w-0 truncate font-mono text-xs text-slate-300">
               {activeNotePath}
             </span>
@@ -1079,14 +1131,17 @@ export default function TitleBar({
       </div>
 
       {/* Center Drag Region */}
-      <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
+      {isDesktopTauri && !compactBar && (
+        <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
+      )}
 
       {/* Right: Search + Sandbox Badge + Mode Toggle + Reader Toggle + Window Controls */}
-      <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+      <div className="flex shrink-0 items-center gap-1 whitespace-nowrap sm:gap-1.5">
+        {!compactBar && (
         <button
           type="button"
           onClick={onOpenCommandPalette}
-          className="group hidden h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/70 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100 sm:flex"
+          className="group flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/70 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
           title={`${t("menu.commandPalette")} (${keybindings.commandPalette})`}
         >
           <Search className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
@@ -1095,28 +1150,34 @@ export default function TitleBar({
             {keybindings.commandPalette}
           </kbd>
         </button>
+        )}
 
+        {!compactBar && effectiveBarWidth >= 1280 && (
         <button
           type="button"
           onClick={onOpenDailyNote}
-          className="group hidden h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100 xl:flex"
+          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
           title={t("menu.dailyNote")}
         >
           <Calendar className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.daily")}</span>
         </button>
+        )}
 
+        {!compactBar && effectiveBarWidth >= 1060 && (
         <button
           type="button"
           onClick={onOpenGraph}
-          className="group hidden h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100 md:flex"
+          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
           title={t("menu.graph")}
         >
           <Network className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.graph")}</span>
         </button>
+        )}
 
-        <div ref={themePickerRef} data-menu-root className="relative hidden shrink-0 md:block">
+        {!compactBar && (
+        <div ref={themePickerRef} data-menu-root className="relative block shrink-0">
           <button
             type="button"
             onClick={() => setThemePickerOpen((v) => !v)}
@@ -1213,21 +1274,25 @@ export default function TitleBar({
             </div>
           )}
         </div>
+        )}
 
+        {!compactBar && effectiveBarWidth >= 1280 && (
         <button
           type="button"
           onClick={onOpenCompanion}
-          className="group hidden h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100 xl:flex"
+          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
           title={t("menu.companion")}
         >
           <Wifi className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.companion")}</span>
         </button>
+        )}
 
+        {!compactBar && effectiveBarWidth >= 1120 && (
         <button
           type="button"
           onClick={onToggleSplit}
-          className={`hidden h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition lg:flex ${
+          className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition ${
             splitMode
               ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
               : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-sky-500/40 hover:text-slate-100"
@@ -1237,6 +1302,7 @@ export default function TitleBar({
           <Columns2 className="h-3 w-3 shrink-0" />
           <span>{t("bar.split")}</span>
         </button>
+        )}
 
         {/* Global Zoom Quick Control (All Platforms: Phone, Tablet, E-Ink & Desktop) */}
         <div ref={zoomPickerRef} data-menu-root className="relative shrink-0">
@@ -1387,11 +1453,11 @@ export default function TitleBar({
           <span className="hidden 2xl:inline">{t("bar.settings")}</span>
         </button>
 
-        {status && (
+        {!compactBar && status && effectiveBarWidth >= 1340 && (
           <button
             type="button"
             onClick={onOpenAbout}
-            className="hidden h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200 xl:flex"
+            className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
             title={status.sandbox.note ?? undefined}
           >
             <ShieldCheck
@@ -1403,7 +1469,9 @@ export default function TitleBar({
           </button>
         )}
 
-        <div className="flex h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+        <div
+          className={`${editorModeToggleClassName} h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]`}
+        >
           <button
             type="button"
             onClick={() => onChangeEditorMode("wysiwyg")}
@@ -1429,8 +1497,9 @@ export default function TitleBar({
         </div>
 
         {/* 3-way Desktop Workspace View Switcher: Editor Only | Split (Resizable) | Reader Only */}
+        {!compactBar && effectiveBarWidth >= 1024 && (
         <div
-          className="hidden h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px] lg:flex"
+          className="flex h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]"
           title={`切换工作区视图（分屏模式可拖动中间分割线调节宽度，快捷键 ${keybindings.toggleReader}）`}
         >
           {(
@@ -1454,6 +1523,7 @@ export default function TitleBar({
             </button>
           ))}
         </div>
+        )}
 
         {/* Custom Desktop Window Controls */}
         {isDesktopTauri && (

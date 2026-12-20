@@ -75,7 +75,7 @@ export default function EinkSidePageButtons({
           e.stopPropagation();
           onPrev();
         }}
-        className="absolute left-0 top-[56%] z-10 flex h-16 w-8 -translate-y-1/2 items-center justify-center rounded-r-xl border-2 border-l-0 border-black bg-white text-black active:bg-black active:text-white disabled:pointer-events-none disabled:opacity-20"
+        className="absolute left-0 top-[56%] z-10 hidden h-16 w-8 -translate-y-1/2 items-center justify-center rounded-r-xl border-2 border-l-0 border-black bg-white text-black active:bg-black active:text-white disabled:pointer-events-none disabled:opacity-20 sm:flex"
       >
         <ChevronLeft className="h-5 w-5" strokeWidth={2.5} />
       </button>
@@ -88,7 +88,7 @@ export default function EinkSidePageButtons({
           e.stopPropagation();
           onNext();
         }}
-        className="absolute right-0 top-[56%] z-10 flex h-16 w-8 -translate-y-1/2 items-center justify-center rounded-l-xl border-2 border-r-0 border-black bg-white text-black active:bg-black active:text-white disabled:pointer-events-none disabled:opacity-20"
+        className="absolute right-0 top-[56%] z-10 hidden h-16 w-8 -translate-y-1/2 items-center justify-center rounded-l-xl border-2 border-r-0 border-black bg-white text-black active:bg-black active:text-white disabled:pointer-events-none disabled:opacity-20 sm:flex"
       >
         <ChevronRight className="h-5 w-5" strokeWidth={2.5} />
       </button>

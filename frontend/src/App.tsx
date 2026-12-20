@@ -13,6 +13,7 @@ import {
   Code2,
   Columns2,
   Copy,
+  Ellipsis,
   FilePlus2,
   FileText,
   FileUp,
@@ -29,6 +30,8 @@ import {
   ListTree,
   Network,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Rss,
@@ -135,8 +138,10 @@ import {
   rssUnsubscribe,
   vaultCreateBackup,
   vaultCreateFolder,
+  vaultDeleteFolder,
   vaultGetBacklinks,
   vaultListTags,
+  vaultRenameFolder,
   vaultResolveWikilink,
   writeLocalTextFile,
   writeVaultNote,
@@ -150,6 +155,10 @@ import {
   type TagSummary,
 } from "./lib/ipc";
 import { extractOutline } from "./lib/markdown";
+import { CURATED_RSS_PRESETS } from "./lib/rssPresets";
+import { installAndroidBackHandling } from "./lib/androidBack";
+import { BackPriority, useBackHandler } from "./lib/backStack";
+import { useIsCompactLayout } from "./lib/useCompactLayout";
 import { useDocRunStore } from "./store/docrunStore";
 
 type MobileTab = "files" | "editor" | "books" | "rss";
@@ -373,6 +382,32 @@ export default function App() {
   // Multi-tab open notes
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
+  const [pinnedNotes, setPinnedNotes] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("docrun_pinned_notes_v1");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
+  const [dragOverDir, setDragOverDir] = useState<string | null>(null);
+  const [mobileVaultMoreOpen, setMobileVaultMoreOpen] = useState(false);
+
+  const togglePinNote = useCallback((relPath: string) => {
+    setPinnedNotes((prev) => {
+      const next = prev.includes(relPath)
+        ? prev.filter((p) => p !== relPath)
+        : [relPath, ...prev];
+      try {
+        localStorage.setItem("docrun_pinned_notes_v1", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
 
   // Left sidebar view switcher ("files" | "books" | "rss") & synced bookshelf / RSS
   const [sidebarTab, setSidebarTab] = useState<"files" | "books" | "rss">("files");
@@ -633,6 +668,62 @@ export default function App() {
   const [appCtxMenu, setAppCtxMenu] = useState<ContextMenuState | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(
     null
+  );
+
+  // Phone / narrow-tablet layout (< lg) where the bottom tab bar drives navigation.
+  const isCompactLayout = useIsCompactLayout();
+
+  // Android system back gesture / button -> close the topmost in-app layer first.
+  const backendPlatform = status?.sandbox?.platform;
+  useEffect(() => {
+    if (!isTauriRuntime() || !isMobilePlatform(backendPlatform)) return;
+    return installAndroidBackHandling();
+  }, [backendPlatform]);
+
+  const anyAppModalOpen =
+    modal !== null ||
+    paletteOpen ||
+    companionOpen ||
+    graphOpen ||
+    settingsOpen ||
+    templatesOpen ||
+    historyTrashOpen ||
+    globalReplaceOpen ||
+    textWorkbenchOpen ||
+    encodeDecodeOpen ||
+    csvEditorOpen ||
+    largeFileOpen ||
+    diffCompareOpen ||
+    macroOpen ||
+    appCtxMenu !== null;
+  useBackHandler(
+    anyAppModalOpen,
+    () => {
+      setModal(null);
+      setPaletteOpen(false);
+      setCompanionOpen(false);
+      setGraphOpen(false);
+      setSettingsOpen(false);
+      setTemplatesOpen(false);
+      setHistoryTrashOpen(false);
+      setGlobalReplaceOpen(false);
+      setTextWorkbenchOpen(false);
+      setEncodeDecodeOpen(false);
+      setCsvEditorOpen(false);
+      setLargeFileOpen(false);
+      setDiffCompareOpen(false);
+      setMacroOpen(false);
+      setAppCtxMenu(null);
+    },
+    BackPriority.Overlay
+  );
+
+  // Phone tabs: editor -> notes list; other secondary tabs -> home tab; home tab -> leave app.
+  const homeMobileTab: MobileTab = isEinkEdition() ? "books" : "files";
+  useBackHandler(
+    isCompactLayout && mobileTab !== homeMobileTab,
+    () => setMobileTab(mobileTab === "editor" ? "files" : homeMobileTab),
+    BackPriority.Tab
   );
 
   // Silent startup update check (delayed 4s so app launch stays instant)
@@ -1018,7 +1109,11 @@ export default function App() {
           setShowReader(true);
           setMobileTab("books");
           setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
-          showToast(`已导入电子书并打开：《${book.title}》`);
+          showToast(
+            book.already_existed
+              ? `《${book.title}》已在书架中，已直接续读`
+              : `已导入电子书并打开：《${book.title}》`
+          );
         } catch (err) {
           setErrorBanner(`导入电子书失败: ${String(err)}`);
         }
@@ -1125,7 +1220,11 @@ export default function App() {
               setShowReader(true);
               setMobileTab("books");
               setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
-              showToast(`已导入电子书：《${book.title}》`);
+              showToast(
+                book.already_existed
+                  ? `《${book.title}》已在书架中，已直接续读`
+                  : `已导入电子书：《${book.title}》`
+              );
             } catch (err) {
               setErrorBanner(`导入电子书失败: ${String(err)}`);
             }
@@ -1801,13 +1900,139 @@ export default function App() {
       const snap = await refreshVault();
       setVault(snap);
       setOpenTabs((prev) => prev.map((p) => (p === oldRelPath ? renamed : p)));
+      setPinnedNotes((prev) => {
+        if (!prev.includes(oldRelPath)) return prev;
+        const next = prev.map((p) => (p === oldRelPath ? renamed : p));
+        try {
+          localStorage.setItem("docrun_pinned_notes_v1", JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       if (activeNoteRef.current === oldRelPath) {
         setActiveNotePath(renamed);
       }
       void refreshKnowledgeMeta(renamed);
-      showToast(`已重命名为 ${renamed}`);
+      showToast(`已重命名为 ${renamed}（双链已自动同步）`);
     } catch (err) {
       setErrorBanner(`重命名失败: ${String(err)}`);
+    }
+  };
+
+  const handleMoveNoteToFolder = async (
+    oldRelPath: string,
+    targetFolderRel: string
+  ) => {
+    const fileName = oldRelPath.includes("/")
+      ? oldRelPath.slice(oldRelPath.lastIndexOf("/") + 1)
+      : oldRelPath;
+    const nextRel = targetFolderRel ? `${targetFolderRel}/${fileName}` : fileName;
+    if (nextRel === oldRelPath) return;
+    try {
+      if (saveStateRef.current === "dirty" && activeNoteRef.current === oldRelPath) {
+        await flushSave();
+      }
+      const renamed = await renameVaultNote(oldRelPath, nextRel);
+      const snap = await refreshVault();
+      setVault(snap);
+      setOpenTabs((prev) => prev.map((p) => (p === oldRelPath ? renamed : p)));
+      setPinnedNotes((prev) => {
+        if (!prev.includes(oldRelPath)) return prev;
+        const next = prev.map((p) => (p === oldRelPath ? renamed : p));
+        try {
+          localStorage.setItem("docrun_pinned_notes_v1", JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      if (activeNoteRef.current === oldRelPath) {
+        setActiveNotePath(renamed);
+      }
+      void refreshKnowledgeMeta(renamed);
+      showToast(`已移动到 ${renamed}`);
+    } catch (err) {
+      setErrorBanner(`移动笔记失败: ${String(err)}`);
+    }
+  };
+
+  const handleRenameFolder = async (oldFolderRel: string) => {
+    const nextInput = window.prompt(
+      "输入新的文件夹路径或名称：",
+      oldFolderRel
+    );
+    const trimmed = nextInput?.trim().replace(/^\/+|\/+$/g, "");
+    if (!trimmed || trimmed === oldFolderRel) return;
+    try {
+      if (saveStateRef.current === "dirty") await flushSave();
+      const renamed = await vaultRenameFolder(oldFolderRel, trimmed);
+      const snap = await refreshVault();
+      setVault(snap);
+      const oldPrefix = `${oldFolderRel}/`;
+      const newPrefix = `${renamed}/`;
+      setOpenTabs((prev) =>
+        prev.map((p) =>
+          p.startsWith(oldPrefix) ? `${newPrefix}${p.slice(oldPrefix.length)}` : p
+        )
+      );
+      setPinnedNotes((prev) => {
+        const next = prev.map((p) =>
+          p.startsWith(oldPrefix) ? `${newPrefix}${p.slice(oldPrefix.length)}` : p
+        );
+        try {
+          localStorage.setItem("docrun_pinned_notes_v1", JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      if (activeNoteRef.current?.startsWith(oldPrefix)) {
+        setActiveNotePath(
+          `${newPrefix}${activeNoteRef.current.slice(oldPrefix.length)}`
+        );
+      }
+      void refreshKnowledgeMeta();
+      showToast(`文件夹已重命名为 ${renamed}`);
+    } catch (err) {
+      setErrorBanner(`重命名文件夹失败: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteFolder = async (folderRel: string) => {
+    if (
+      !window.confirm(
+        `确定删除文件夹 "${folderRel}" 吗？\n其中的所有 Markdown 笔记会先安全移入回收站，可在「历史与回收站」恢复。`
+      )
+    ) {
+      return;
+    }
+    try {
+      if (saveStateRef.current === "dirty") await flushSave();
+      const trashedCount = await vaultDeleteFolder(folderRel);
+      const snap = await refreshVault();
+      setVault(snap);
+      const prefix = `${folderRel}/`;
+      setOpenTabs((prev) => prev.filter((p) => !p.startsWith(prefix)));
+      if (activeNoteRef.current?.startsWith(prefix)) {
+        const next = findFirstNote(snap.entries);
+        if (next) {
+          await loadNote(next);
+        } else {
+          setActiveNotePath(null);
+          applyExternalMarkdown("");
+          void refreshKnowledgeMeta(null);
+        }
+      } else {
+        void refreshKnowledgeMeta();
+      }
+      showToast(
+        trashedCount > 0
+          ? `已删除文件夹，${trashedCount} 篇笔记已移入回收站`
+          : `已删除空文件夹 ${folderRel}`
+      );
+    } catch (err) {
+      setErrorBanner(`删除文件夹失败: ${String(err)}`);
     }
   };
 
@@ -2313,6 +2538,23 @@ export default function App() {
         },
       },
       {
+        id: "tree-pin",
+        label: pinnedNotes.includes(entry.rel_path) ? "取消置顶" : "置顶笔记",
+        icon: pinnedNotes.includes(entry.rel_path) ? (
+          <PinOff className="h-3.5 w-3.5" />
+        ) : (
+          <Pin className="h-3.5 w-3.5" />
+        ),
+        onClick: () => {
+          togglePinNote(entry.rel_path);
+          showToast(
+            pinnedNotes.includes(entry.rel_path)
+              ? `已取消置顶：${entry.title}`
+              : `已置顶笔记：${entry.title}`
+          );
+        },
+      },
+      {
         id: "tree-dup",
         label: "创建笔记副本",
         icon: <Copy className="h-3.5 w-3.5" />,
@@ -2388,13 +2630,27 @@ export default function App() {
         onClick: () => toggleDirCollapse(entry.rel_path),
       },
       {
+        id: "dir-rename",
+        label: "重命名文件夹",
+        icon: <Pencil className="h-3.5 w-3.5" />,
+        onClick: () => void handleRenameFolder(entry.rel_path),
+      },
+      {
         id: "dir-copy-path",
         label: "复制文件夹路径",
         icon: <Copy className="h-3.5 w-3.5" />,
+        dividerAfter: true,
         onClick: () => {
           void navigator.clipboard.writeText(entry.rel_path);
           showToast(`已复制路径：${entry.rel_path}`);
         },
+      },
+      {
+        id: "dir-delete",
+        label: "删除文件夹（笔记移入回收站）",
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onClick: () => void handleDeleteFolder(entry.rel_path),
       },
     ];
     setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
@@ -2583,12 +2839,44 @@ export default function App() {
     setAppCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
-  const renderTree = (entries: NoteEntry[], depth = 0) => (
+  const renderTree = (entries: NoteEntry[], depth = 0) => {
+    const ordered = [...entries].sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      if (!a.is_dir && !b.is_dir) {
+        const aPin = pinnedNotes.includes(a.rel_path);
+        const bPin = pinnedNotes.includes(b.rel_path);
+        if (aPin !== bPin) return aPin ? -1 : 1;
+      }
+      return a.title.localeCompare(b.title, "zh-CN");
+    });
+
+    return (
     <ul className="space-y-0.5">
-      {entries.map((entry) => (
+      {ordered.map((entry) => {
+        const isPinned = !entry.is_dir && pinnedNotes.includes(entry.rel_path);
+        return (
         <li key={entry.rel_path}>
           {entry.is_dir ? (
-            <div>
+            <div
+              onDragOver={(e) => {
+                if (!draggedNotePath) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (dragOverDir !== entry.rel_path) setDragOverDir(entry.rel_path);
+              }}
+              onDragLeave={() => {
+                if (dragOverDir === entry.rel_path) setDragOverDir(null);
+              }}
+              onDrop={(e) => {
+                if (!draggedNotePath) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const moving = draggedNotePath;
+                setDraggedNotePath(null);
+                setDragOverDir(null);
+                void handleMoveNoteToFolder(moving, entry.rel_path);
+              }}
+            >
               <button
                 type="button"
                 onClick={() => toggleDirCollapse(entry.rel_path)}
@@ -2596,11 +2884,15 @@ export default function App() {
                 {...createLongPressHandlers((x, y) =>
                   openFolderContextMenu({ clientX: x, clientY: y }, entry)
                 )}
-                className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-xs font-medium text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+                className={`flex w-full items-center gap-1.5 rounded-md px-2 py-2 text-left text-xs font-medium transition lg:py-1 ${
+                  dragOverDir === entry.rel_path
+                    ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/50"
+                    : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+                }`}
                 style={{ paddingLeft: `${depth * 12 + 6}px` }}
               >
                 <ChevronRight
-                  className={`h-3 w-3 shrink-0 transition-transform duration-200 ${
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 lg:h-3 lg:w-3 ${
                     collapsedDirs.has(entry.rel_path) ? "rotate-0" : "rotate-90"
                   }`}
                 />
@@ -2613,7 +2905,7 @@ export default function App() {
             </div>
           ) : renamingPath === entry.rel_path ? (
             <div
-              className="py-0.5 pr-1"
+              className="py-1 pr-1"
               style={{ paddingLeft: `${depth * 12 + 8}px` }}
             >
               <input
@@ -2630,11 +2922,21 @@ export default function App() {
                     setRenamingPath(null);
                   }
                 }}
-                className="w-full rounded border border-sky-500 bg-slate-950 px-2 py-0.5 text-xs text-slate-100 focus:outline-none"
+                className="w-full rounded border border-sky-500 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:outline-none"
               />
             </div>
           ) : (
             <div
+              draggable
+              onDragStart={(e) => {
+                setDraggedNotePath(entry.rel_path);
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", entry.rel_path);
+              }}
+              onDragEnd={() => {
+                setDraggedNotePath(null);
+                setDragOverDir(null);
+              }}
               onContextMenu={(e) => openNoteContextMenu(e, entry)}
               {...createLongPressHandlers((x, y) =>
                 openNoteContextMenu({ clientX: x, clientY: y }, entry)
@@ -2648,13 +2950,27 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void loadNote(entry.rel_path)}
-                className="flex min-w-0 flex-1 items-center gap-2 py-1.5 text-left"
+                className="flex min-w-0 flex-1 items-center gap-2 py-2.5 text-left lg:py-1.5"
                 style={{ paddingLeft: `${depth * 12 + 8}px` }}
               >
-                <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                <span className="truncate text-xs">{entry.title}</span>
+                {isPinned ? (
+                  <Pin className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                )}
+                <span className="truncate text-sm lg:text-xs">{entry.title}</span>
               </button>
               <div className="hidden items-center gap-0.5 group-hover:flex">
+                <button
+                  type="button"
+                  onClick={() => togglePinNote(entry.rel_path)}
+                  className={`rounded p-1 hover:bg-slate-800 ${
+                    isPinned ? "text-amber-400" : "text-slate-500 hover:text-amber-300"
+                  }`}
+                  title={isPinned ? "取消置顶" : "置顶笔记"}
+                >
+                  <Pin className="h-3 w-3" />
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -2678,9 +2994,11 @@ export default function App() {
             </div>
           )}
         </li>
-      ))}
+        );
+      })}
     </ul>
-  );
+    );
+  };
 
   const activeToolchainGuide = toolchainModalLang
     ? getToolchainGuide(toolchainModalLang)
@@ -2716,6 +3034,9 @@ export default function App() {
         focusMode={focusMode}
         appTheme={appTheme}
         mobileHidden={mobileImmersiveBook && mobileTab === "books"}
+        editorModeToggleClassName={
+          workspaceView === "reader" ? "hidden" : "hidden lg:flex"
+        }
         onNewNote={() => {
           setShowSidebar(true);
           setMobileTab("files");
@@ -2829,31 +3150,32 @@ export default function App() {
                 : "hidden"
           } w-full shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/75 lg:w-[var(--dr-sidebar-w)]`}
         >
-          {/* Vault Header + Actions */}
-          <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
+          {/* Vault Header + Actions (Clean 2-button mobile header + ⋯ tray, full inline on desktop) */}
+          <div className="relative flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
             <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
-              <FolderTree className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-              <span className="truncate" title={vault?.root}>
+              <FolderTree className="h-4 w-4 shrink-0 text-sky-400 lg:h-3.5 lg:w-3.5" />
+              <span className="truncate text-sm lg:text-xs" title={vault?.root}>
                 {vault?.name ?? "Vault"}
               </span>
             </div>
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-1 lg:gap-0.5">
               <button
                 type="button"
                 onClick={() =>
                   setCreatingMode((m) => (m === "note" ? null : "note"))
                 }
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25 lg:min-h-0 lg:rounded lg:bg-transparent lg:p-1 lg:text-slate-400 lg:ring-0 lg:hover:bg-slate-800 lg:hover:text-slate-100"
                 title="新建 Markdown 笔记"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
+                <span className="lg:hidden">新建</span>
               </button>
               <button
                 type="button"
                 onClick={() =>
                   setCreatingMode((m) => (m === "folder" ? null : "folder"))
                 }
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
                 title="新建子文件夹"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -2861,7 +3183,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleOpenLocalMarkdown()}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
                 title="打开本地 Markdown 文档（原地编辑）"
               >
                 <FolderInput className="h-3.5 w-3.5" />
@@ -2869,7 +3191,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleImportMarkdownFiles()}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300 lg:inline-flex"
                 title="导入 Markdown 文档到当前笔记库"
               >
                 <FileUp className="h-3.5 w-3.5" />
@@ -2920,11 +3242,90 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleRefreshVault()}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
                 title="刷新目录与索引"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
+
+              {/* Phone ⋯ actions menu for secondary vault operations */}
+              <div className="relative lg:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMobileVaultMoreOpen((v) => !v)}
+                  className={`inline-flex min-h-[34px] items-center justify-center rounded-lg border px-2 py-1 ${
+                    mobileVaultMoreOpen
+                      ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                      : "border-slate-800 bg-slate-950/70 text-slate-300"
+                  }`}
+                  title="更多笔记库操作"
+                >
+                  <Ellipsis className="h-4 w-4" />
+                </button>
+                {mobileVaultMoreOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setMobileVaultMoreOpen(false)}
+                    />
+                    <div className="docrun-popover absolute right-0 top-full z-40 mt-1.5 w-48 rounded-xl border border-slate-700/80 p-1.5 text-xs shadow-xl">
+                      {[
+                        {
+                          label: "新建文件夹",
+                          icon: <FolderPlus className="h-3.5 w-3.5 text-sky-400" />,
+                          onClick: () => setCreatingMode("folder"),
+                        },
+                        {
+                          label: "今日学习日记",
+                          icon: <Calendar className="h-3.5 w-3.5 text-amber-400" />,
+                          onClick: () => void handleOpenDailyNote(),
+                        },
+                        {
+                          label: "从模板新建",
+                          icon: <LayoutTemplate className="h-3.5 w-3.5 text-sky-400" />,
+                          onClick: () => setTemplatesOpen(true),
+                        },
+                        {
+                          label: "打开本地 Markdown",
+                          icon: <FolderInput className="h-3.5 w-3.5 text-sky-300" />,
+                          onClick: () => void handleOpenLocalMarkdown(),
+                        },
+                        {
+                          label: "导入 Markdown 文件",
+                          icon: <FileUp className="h-3.5 w-3.5 text-emerald-400" />,
+                          onClick: () => void handleImportMarkdownFiles(),
+                        },
+                        {
+                          label: "历史版本与回收站",
+                          icon: <History className="h-3.5 w-3.5 text-slate-400" />,
+                          onClick: () => {
+                            setHistoryTrashTab("trash");
+                            setHistoryTrashOpen(true);
+                          },
+                        },
+                        {
+                          label: "刷新目录与索引",
+                          icon: <RefreshCw className="h-3.5 w-3.5 text-slate-400" />,
+                          onClick: () => void handleRefreshVault(),
+                        },
+                      ].map((item) => (
+                        <button
+                          key={item.label}
+                          type="button"
+                          onClick={() => {
+                            setMobileVaultMoreOpen(false);
+                            item.onClick();
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 active:bg-sky-500/20"
+                        >
+                          {item.icon}
+                          <span>{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
@@ -3141,7 +3542,7 @@ export default function App() {
                     <Rss className="mb-2 h-7 w-7 text-amber-400/50" />
                     <p className="text-xs font-medium text-slate-300">暂无 RSS 订阅</p>
                     <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                      在上方输入订阅地址，或一键挑选 339+ 中文精选 RSS 源。
+                      在上方输入订阅地址，或一键挑选 {CURATED_RSS_PRESETS.length} 个中英文精选 RSS 源。
                     </p>
                     <button
                       type="button"
@@ -3895,6 +4296,7 @@ export default function App() {
             }}
             rssRefreshNonce={rssRefreshNonce}
             onRssChange={setSidebarRss}
+            onNotify={showToast}
           />
         </aside>
         </div>
@@ -4359,7 +4761,7 @@ export default function App() {
           onClick={() => setModal(null)}
         >
           <div
-            className="docrun-popover w-full max-w-md rounded-xl border border-slate-700/80 p-5"
+            className="docrun-popover max-h-[86dvh] w-full max-w-md overflow-y-auto rounded-xl border border-slate-700/80 p-4 sm:p-5"
             onClick={(e) => e.stopPropagation()}
           >
             {modal === "shortcuts" ? (

@@ -348,6 +348,7 @@ export interface CodeMirrorBoxHandle {
   getSelectedText: () => string;
   replaceSelection: (text: string) => boolean;
   insertAtCursor: (text: string) => void;
+  selectRange: (from: number, to: number) => void;
   focus: () => void;
 }
 
@@ -417,6 +418,17 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
           selection: { anchor: from + text.length },
         });
         view.focus();
+      },
+      selectRange: (from: number, to: number) => {
+        const view = viewRef.current;
+        if (!view) return;
+        const len = view.state.doc.length;
+        const safeFrom = Math.max(0, Math.min(from, len));
+        const safeTo = Math.max(safeFrom, Math.min(to, len));
+        view.dispatch({
+          selection: { anchor: safeFrom, head: safeTo },
+          effects: EditorView.scrollIntoView(safeFrom, { y: "center" }),
+        });
       },
       focus: () => {
         viewRef.current?.focus();

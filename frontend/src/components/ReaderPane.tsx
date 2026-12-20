@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 import {
   AppWindow,
@@ -21,6 +22,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Ellipsis,
   ExternalLink,
   FileDown,
   Globe,
@@ -38,8 +40,10 @@ import {
   Quote,
   RefreshCw,
   Rss,
+  Search,
   ShieldAlert,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   X,
@@ -70,6 +74,7 @@ import {
   rssMarkRead,
   rssRefreshAll,
   rssRefreshFeed,
+  rssSetStarred,
   rssSubscribe,
   rssUnsubscribe,
   type EbookBookMeta,
@@ -106,6 +111,8 @@ import {
 } from "../lib/themes";
 import { CURATED_RSS_PRESETS, RSS_PRESET_TAGS } from "../lib/rssPresets";
 import { useFitPager } from "../lib/useFitPager";
+import { BackPriority, useBackHandler } from "../lib/backStack";
+import { useIsCompactLayout } from "../lib/useCompactLayout";
 import ReaderCodeCard from "./ReaderCodeCard";
 
 type ReaderTheme = AppTheme;
@@ -146,6 +153,7 @@ interface ReaderPaneProps {
   onBooksChange?: (books: EbookBookMeta[], activeBookId: string | null) => void;
   rssRefreshNonce?: number;
   onRssChange?: (state: RssState) => void;
+  onNotify?: (message: string) => void;
 }
 
 const PROGRESS_STORAGE_PREFIX = "docrun_reader_progress_v1:";
@@ -187,6 +195,7 @@ const ReaderPane = memo(function ReaderPane({
   onBooksChange,
   rssRefreshNonce = 0,
   onRssChange,
+  onNotify,
 }: ReaderPaneProps) {
   const [urlInput, setUrlInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -211,11 +220,17 @@ const ReaderPane = memo(function ReaderPane({
   const [rssSubscribingUrl, setRssSubscribingUrl] = useState<string | null>(null);
   const [selectedFeedId, setSelectedFeedId] = useState<string>("all");
   const [rssUnreadOnly, setRssUnreadOnly] = useState(false);
+  const [rssStarredOnly, setRssStarredOnly] = useState(false);
+  const [rssSearchQuery, setRssSearchQuery] = useState("");
   const [rssShowPresets, setRssShowPresets] = useState(false);
+  const [rssPresetLang, setRssPresetLang] = useState<"all" | "zh" | "en">("all");
   const [rssPresetTag, setRssPresetTag] = useState<string>("全部");
   const [rssPresetQuery, setRssPresetQuery] = useState("");
   const [rssPresetLimit, setRssPresetLimit] = useState(40);
   const [mobileUrlOpen, setMobileUrlOpen] = useState(false);
+  // Phone RSS header: secondary actions live in a ⋯ menu; subscribe input on demand.
+  const [rssMoreOpen, setRssMoreOpen] = useState(false);
+  const [rssAddOpen, setRssAddOpen] = useState(false);
   const [webpageState, setWebpageState] = useState<{
     url: string;
     reason: string | null;
@@ -1244,6 +1259,11 @@ const ReaderPane = memo(function ReaderPane({
       await refreshBooksList();
       setActiveBook(book);
       setPanelView("books");
+      onNotify?.(
+        book.already_existed
+          ? `《${book.title}》已在书架中，已直接续读`
+          : `已加入书架：《${book.title}》`
+      );
     } catch (err) {
       setError(`导入电子书失败: ${String(err)}`);
     } finally {
@@ -1257,14 +1277,24 @@ const ReaderPane = memo(function ReaderPane({
   );
 
   const visibleRssItems = useMemo(() => {
+    const q = rssSearchQuery.trim().toLowerCase();
     return rssState.items.filter((item) => {
       if (selectedFeedId !== "all" && item.feed_id !== selectedFeedId) {
         return false;
       }
       if (rssUnreadOnly && item.is_read) return false;
+      if (rssStarredOnly && !item.is_starred) return false;
+      if (
+        q &&
+        !item.title.toLowerCase().includes(q) &&
+        !item.summary.toLowerCase().includes(q) &&
+        !item.feed_title.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [rssState.items, selectedFeedId, rssUnreadOnly]);
+  }, [rssState.items, selectedFeedId, rssUnreadOnly, rssStarredOnly, rssSearchQuery]);
 
   const subscribedRssUrlSet = useMemo(() => {
     const s = new Set<string>();
@@ -1277,18 +1307,20 @@ const ReaderPane = memo(function ReaderPane({
   const filteredRssPresets = useMemo(() => {
     const q = rssPresetQuery.trim().toLowerCase();
     return CURATED_RSS_PRESETS.filter((p) => {
+      if (rssPresetLang !== "all" && p.lang !== rssPresetLang) return false;
       if (rssPresetTag !== "全部" && p.tag !== rssPresetTag) return false;
       if (
         q &&
         !p.title.toLowerCase().includes(q) &&
         !p.url.toLowerCase().includes(q) &&
-        !p.tag.toLowerCase().includes(q)
+        !p.tag.toLowerCase().includes(q) &&
+        !(p.subtag && p.subtag.toLowerCase().includes(q))
       ) {
         return false;
       }
       return true;
     });
-  }, [rssPresetTag, rssPresetQuery]);
+  }, [rssPresetLang, rssPresetTag, rssPresetQuery]);
 
   // Content-aware E-Ink pagination: page size follows how many cards actually fit
   // (screen size, UI zoom, wrapped titles) instead of a fixed count that clipped items.
@@ -1298,19 +1330,52 @@ const ReaderPane = memo(function ReaderPane({
     visibleRssItems.length,
     isEink,
     rssViewportRef,
-    `${selectedFeedId ?? "all"}|${rssUnreadOnly}`
+    `${selectedFeedId ?? "all"}|${rssUnreadOnly}|${rssStarredOnly}|${rssSearchQuery}`,
+    uiZoom
   );
   const presetPager = useFitPager(
     filteredRssPresets.length,
     isEink,
     rssViewportRef,
-    `${rssPresetTag}|${rssPresetQuery}`
+    `${rssPresetLang}|${rssPresetTag}|${rssPresetQuery}`,
+    uiZoom
   );
   const libraryPager = useFitPager(
     savedList.length,
     isEink,
     libraryViewportRef,
-    "library"
+    "library",
+    uiZoom
+  );
+
+  // Android back gesture: article -> article list, close catalog / URL bar first.
+  const isCompactLayout = useIsCompactLayout();
+  useBackHandler(
+    isCompactLayout &&
+      (panelView === "article" || panelView === "webpage") &&
+      Boolean(article || webpageState),
+    () => setPanelView("rss"),
+    BackPriority.Content
+  );
+  useBackHandler(
+    panelView === "rss" && rssShowPresets && rssState.feeds.length > 0,
+    () => setRssShowPresets(false),
+    BackPriority.Panel
+  );
+  useBackHandler(
+    isCompactLayout && mobileUrlOpen,
+    () => setMobileUrlOpen(false),
+    BackPriority.Panel
+  );
+  useBackHandler(
+    rssMoreOpen,
+    () => setRssMoreOpen(false),
+    BackPriority.Overlay
+  );
+  useBackHandler(
+    isCompactLayout && rssAddOpen && rssState.feeds.length > 0,
+    () => setRssAddOpen(false),
+    BackPriority.Panel
   );
 
   const handleRssSubscribe = async (rawUrl?: string) => {
@@ -1813,7 +1878,7 @@ const ReaderPane = memo(function ReaderPane({
 
       {/* Clean Single-Row Mobile Article Bar (< lg only, when reading an RSS/web article) */}
       {(panelView === "article" || panelView === "webpage") && (article || webpageState) && (
-        <div className="flex items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px] text-slate-300 lg:hidden">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px] text-slate-300 lg:hidden">
           <button
             type="button"
             onClick={() => setPanelView("rss")}
@@ -1865,7 +1930,7 @@ const ReaderPane = memo(function ReaderPane({
 
       {/* Reading Progress Bar */}
       {article && panelView === "article" && (
-        <div className="h-0.5 w-full overflow-hidden bg-slate-800/70">
+        <div className="h-0.5 w-full shrink-0 overflow-hidden bg-slate-800/70">
           <div
             ref={progressBarRef}
             className="h-full w-full origin-left bg-sky-400"
@@ -1929,13 +1994,15 @@ const ReaderPane = memo(function ReaderPane({
       ) : panelView === "rss" ? (
         <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
           {/* Add RSS Feed Bar + Actions */}
-          <div className="space-y-2 border-b border-slate-800/80 bg-slate-900/60 p-3">
+          <div className="shrink-0 space-y-2 border-b border-slate-800/80 bg-slate-900/60 p-3">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void handleRssSubscribe();
               }}
-              className="flex items-center gap-1.5"
+              className={`${
+                rssAddOpen || rssState.feeds.length === 0 ? "flex" : "hidden"
+              } items-center gap-1.5 lg:flex`}
             >
               <input
                 type="text"
@@ -1980,7 +2047,7 @@ const ReaderPane = memo(function ReaderPane({
                       .then(setRssState)
                       .catch((e) => setError(String(e)))
                   }
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40"
+                  className="hidden items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-emerald-500/40 hover:text-emerald-300 disabled:opacity-40 lg:inline-flex"
                 >
                   <CheckCheck className="h-3 w-3" />
                   <span>全部已读</span>
@@ -1998,8 +2065,21 @@ const ReaderPane = memo(function ReaderPane({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRssShowPresets((v) => !v)}
+                  onClick={() => setRssStarredOnly((v) => !v)}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 transition ${
+                    rssStarredOnly
+                      ? "border-amber-500/45 bg-amber-500/15 text-amber-300"
+                      : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="仅查看已星标收藏的文章"
+                >
+                  <Star className={`h-3 w-3 ${rssStarredOnly ? "fill-amber-400 text-amber-400" : ""}`} />
+                  <span>收藏</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRssShowPresets((v) => !v)}
+                  className={`hidden items-center gap-1 rounded-md border px-2 py-1 transition lg:inline-flex ${
                     rssShowPresets || rssState.feeds.length === 0
                       ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
                       : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
@@ -2009,31 +2089,13 @@ const ReaderPane = memo(function ReaderPane({
                   <Rss className="h-3 w-3" />
                   <span>推荐源 ({CURATED_RSS_PRESETS.length})</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setMobileUrlOpen((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 lg:hidden ${
-                    mobileUrlOpen
-                      ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
-                      : "border-slate-800 bg-slate-950/70 text-slate-400"
-                  }`}
-                  title="输入单个网页链接净化阅读"
-                >
-                  <Globe className="h-3 w-3" />
-                  <span>读网页</span>
-                </button>
               </div>
               <div className="flex items-center gap-1">
-                {isEinkTheme && (
-                  <span className="lg:hidden">
-                    <EinkNavModeToggle compact />
-                  </span>
-                )}
                 <button
                   type="button"
                   disabled={rssBusy}
                   onClick={handleRssImportOpmlFile}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200"
+                  className="hidden items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200 lg:inline-flex"
                   title="导入 OPML 订阅列表"
                 >
                   <Upload className="h-3 w-3" />
@@ -2043,15 +2105,151 @@ const ReaderPane = memo(function ReaderPane({
                   <button
                     type="button"
                     onClick={() => void handleRssExportOpmlFile()}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200"
+                    className="hidden items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-400 transition hover:text-slate-200 lg:inline-flex"
                     title="导出 OPML 备份"
                   >
                     <Download className="h-3 w-3" />
                     <span>导出</span>
                   </button>
                 )}
+
+                {/* Phone-only ⋯ menu for secondary RSS actions */}
+                <div className="relative lg:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setRssMoreOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 ${
+                      rssMoreOpen
+                        ? "border-sky-500/45 bg-sky-500/15 text-sky-300"
+                        : "border-slate-800 bg-slate-950/70 text-slate-300"
+                    }`}
+                    aria-haspopup="menu"
+                    aria-expanded={rssMoreOpen}
+                    title="更多操作"
+                  >
+                    <Ellipsis className="h-3.5 w-3.5" />
+                    <span>更多</span>
+                  </button>
+                  {rssMoreOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setRssMoreOpen(false)}
+                      />
+                      <div
+                        role="menu"
+                        className="docrun-popover docrun-menu-pop absolute right-0 top-full z-50 mt-1 w-56 rounded-xl border border-slate-700/80 p-1.5 text-xs"
+                      >
+                        {(
+                          [
+                            {
+                              key: "add",
+                              icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
+                              label: rssAddOpen ? "收起添加订阅" : "添加订阅源",
+                              onClick: () => setRssAddOpen((v) => !v),
+                            },
+                            {
+                              key: "presets",
+                              icon: <Rss className="h-3.5 w-3.5 text-sky-400" />,
+                              label: `${rssShowPresets ? "收起" : "浏览"}推荐源 (${CURATED_RSS_PRESETS.length})`,
+                              onClick: () => setRssShowPresets((v) => !v),
+                            },
+                            {
+                              key: "web",
+                              icon: <Globe className="h-3.5 w-3.5 text-sky-400" />,
+                              label: mobileUrlOpen ? "收起网页链接栏" : "读网页（输入链接净化阅读）",
+                              onClick: () => setMobileUrlOpen((v) => !v),
+                            },
+                            {
+                              key: "read-all",
+                              icon: <CheckCheck className="h-3.5 w-3.5 text-emerald-400" />,
+                              label: "全部标为已读",
+                              disabled: totalRssUnread === 0,
+                              onClick: () =>
+                                void rssMarkRead({
+                                  feedId:
+                                    selectedFeedId === "all" ? undefined : selectedFeedId,
+                                  read: true,
+                                })
+                                  .then(setRssState)
+                                  .catch((e) => setError(String(e))),
+                            },
+                            {
+                              key: "import",
+                              icon: <Upload className="h-3.5 w-3.5 text-slate-400" />,
+                              label: "导入 OPML 订阅列表",
+                              disabled: rssBusy,
+                              onClick: () => void handleRssImportOpmlFile(),
+                            },
+                            ...(rssState.feeds.length > 0
+                              ? [
+                                  {
+                                    key: "export",
+                                    icon: <Download className="h-3.5 w-3.5 text-slate-400" />,
+                                    label: "导出 OPML 备份",
+                                    disabled: false,
+                                    onClick: () => void handleRssExportOpmlFile(),
+                                  },
+                                ]
+                              : []),
+                          ] as Array<{
+                            key: string;
+                            icon: ReactNode;
+                            label: string;
+                            disabled?: boolean;
+                            onClick: () => void;
+                          }>
+                        ).map((entry) => (
+                          <button
+                            key={entry.key}
+                            type="button"
+                            role="menuitem"
+                            disabled={entry.disabled}
+                            onClick={() => {
+                              setRssMoreOpen(false);
+                              entry.onClick();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 active:bg-sky-500/20 disabled:opacity-40"
+                          >
+                            {entry.icon}
+                            <span>{entry.label}</span>
+                          </button>
+                        ))}
+                        {isEinkTheme && (
+                          <div className="mt-1 flex items-center justify-between border-t border-slate-800 px-2.5 pt-2 pb-1 text-slate-400">
+                            <span>水墨浏览方式</span>
+                            <EinkNavModeToggle compact />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
+
+            {/* RSS Article Search Input (when feeds exist and not browsing presets) */}
+            {rssState.feeds.length > 0 && !rssShowPresets && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1">
+                <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                <input
+                  type="text"
+                  value={rssSearchQuery}
+                  onChange={(e) => setRssSearchQuery(e.target.value)}
+                  placeholder="搜索已订阅文章标题、摘要或来源..."
+                  className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                {rssSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setRssSearchQuery("")}
+                    className="rounded p-0.5 text-slate-400 hover:text-slate-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Subscribed Feed Filter Chips */}
             {rssState.feeds.length > 0 && (
@@ -2119,13 +2317,13 @@ const ReaderPane = memo(function ReaderPane({
                 rssPager.step(step);
               }
             }}
-            className={`flex-1 ${
+            className={`min-h-0 flex-1 ${
               isEink
                 ? `overflow-hidden py-3 ${
                     (rssState.feeds.length === 0 || rssShowPresets
-                      ? presetPager.paged
-                      : rssPager.paged)
-                      ? "px-10"
+                      ? filteredRssPresets.length > 1
+                      : visibleRssItems.length > 1)
+                      ? "px-3 sm:px-10"
                       : "px-3"
                   }`
                 : "overflow-y-auto p-3"
@@ -2136,10 +2334,10 @@ const ReaderPane = memo(function ReaderPane({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-semibold text-slate-200">
-                      热门中文 RSS 推荐列表（共 {CURATED_RSS_PRESETS.length} 个）
+                      精选 RSS 推荐目录（共 {CURATED_RSS_PRESETS.length} 个）
                     </h3>
                     <p className="mt-0.5 text-[11px] text-slate-400">
-                      收录 top-rss-list 热门源与精选技术博客，点击即可一键订阅，支持搜索与分类筛选。
+                      融合 awesome-rss-feeds-list 与 top-rss-list 中英文精选源，支持按语言、分类与关键词筛选一键订阅。
                     </p>
                   </div>
                   {rssState.feeds.length > 0 && (
@@ -2153,18 +2351,45 @@ const ReaderPane = memo(function ReaderPane({
                   )}
                 </div>
 
-                {/* Search + Category Filter */}
+                {/* Search + Language & Category Filter */}
                 <div className="space-y-2">
-                  <input
-                    type="text"
-                    value={rssPresetQuery}
-                    onChange={(e) => {
-                      setRssPresetQuery(e.target.value);
-                      setRssPresetLimit(40);
-                    }}
-                    placeholder={`搜索 ${CURATED_RSS_PRESETS.length} 个推荐订阅源（名称、分类或网址）...`}
-                    className="w-full rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={rssPresetQuery}
+                      onChange={(e) => {
+                        setRssPresetQuery(e.target.value);
+                        setRssPresetLimit(40);
+                      }}
+                      placeholder={`搜索 ${CURATED_RSS_PRESETS.length} 个中英文推荐源（名称、分类或网址）...`}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+                    />
+                    <div className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-900/70 p-0.5 text-[11px]">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["zh", "中文"],
+                          ["en", "EN"],
+                        ] as const
+                      ).map(([code, label]) => (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => {
+                            setRssPresetLang(code);
+                            setRssPresetLimit(40);
+                          }}
+                          className={`rounded-md px-2 py-1 transition ${
+                            rssPresetLang === code
+                              ? "bg-sky-500/20 font-medium text-sky-300"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-center gap-1 text-[11px]">
                     {RSS_PRESET_TAGS.map((tag) => (
                       <button
@@ -2211,8 +2436,13 @@ const ReaderPane = memo(function ReaderPane({
                           <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                             <span className="truncate">{preset.title}</span>
                             <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                              {preset.tag}
+                              {preset.subtag ?? preset.tag}
                             </span>
+                            {preset.lang === "en" && (
+                              <span className="shrink-0 rounded bg-slate-800 px-1 py-0.5 font-mono text-[9px] text-slate-400">
+                                EN
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
                             {preset.url}
@@ -2314,6 +2544,27 @@ const ReaderPane = memo(function ReaderPane({
                       )}
                     </button>
                     <div className="mt-2 flex items-center justify-end gap-2 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void rssSetStarred(item.id, !item.is_starred)
+                            .then(setRssState)
+                            .catch(() => {})
+                        }
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                          item.is_starred
+                            ? "text-amber-300 hover:bg-amber-500/15"
+                            : "text-slate-400 hover:bg-slate-800 hover:text-amber-300"
+                        }`}
+                        title={item.is_starred ? "取消星标收藏" : "星标收藏以便稍后阅读"}
+                      >
+                        <Star
+                          className={`h-3 w-3 ${
+                            item.is_starred ? "fill-amber-400 text-amber-400" : ""
+                          }`}
+                        />
+                        <span>{item.is_starred ? "已收藏" : "收藏"}</span>
+                      </button>
                       {item.link && (
                         <button
                           type="button"
@@ -2377,9 +2628,9 @@ const ReaderPane = memo(function ReaderPane({
           </div>
           {isEink &&
             (rssState.feeds.length === 0 || rssShowPresets
-              ? presetPager.paged
-              : rssPager.paged) && (
-              <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+              ? filteredRssPresets.length > 0
+              : visibleRssItems.length > 0) && (
+              <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
                 {rssState.feeds.length === 0 || rssShowPresets ? (
                   <>
                     <button
@@ -2600,7 +2851,7 @@ const ReaderPane = memo(function ReaderPane({
               einkWheelCooldownRef.current = now;
               libraryPager.step(e.deltaY > 0 ? 1 : -1);
             }}
-            className={`flex-1 p-4 ${
+            className={`min-h-0 flex-1 p-4 ${
               isEink ? "overflow-hidden" : "overflow-y-auto"
             }`}
           >
@@ -2656,8 +2907,8 @@ const ReaderPane = memo(function ReaderPane({
               </ul>
             )}
           </div>
-          {isEink && libraryPager.paged && (
-            <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+          {isEink && savedList.length > 0 && (
+            <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
               <button
                 type="button"
                 disabled={!libraryPager.canPrev}
@@ -3242,18 +3493,34 @@ const ReaderPane = memo(function ReaderPane({
         </div>
       )}
 
-      {/* Floating Highlight, Note & Quote-to-Note Selection Bar */}
-      {selectionPopup && (
+      {/* Floating Highlight, Note & Quote-to-Note Selection Bar (Bottom Dock on Phone, Clamped Floating on Desktop) */}
+      {selectionPopup && (() => {
+        const isNarrow =
+          typeof window !== "undefined" && window.innerWidth < 640;
+        const clampedX =
+          typeof window !== "undefined"
+            ? Math.max(168, Math.min(window.innerWidth - 168, selectionPopup.x))
+            : selectionPopup.x;
+        const clampedY =
+          typeof window !== "undefined"
+            ? Math.max(60, Math.min(window.innerHeight - 130, selectionPopup.y))
+            : selectionPopup.y;
+        return (
         <div
-          className="docrun-popover docrun-menu-pop fixed z-50 -translate-x-1/2 rounded-2xl border border-slate-700 px-2.5 py-1.5 backdrop-blur"
-          style={{ left: selectionPopup.x, top: selectionPopup.y }}
+          className={`docrun-popover docrun-menu-pop fixed z-50 rounded-2xl border border-slate-700 px-3 py-2 backdrop-blur ${
+            isNarrow
+              ? "inset-x-2 bottom-20 mx-auto max-w-lg shadow-xl"
+              : "-translate-x-1/2 px-2.5 py-1.5"
+          }`}
+          style={isNarrow ? undefined : { left: clampedX, top: clampedY }}
           onMouseDown={(e) => {
             if ((e.target as HTMLElement).tagName !== "INPUT") {
               e.preventDefault();
             }
           }}
         >
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-start">
+            <div className="flex items-center gap-2 sm:gap-1.5">
             {(
               [
                 ["amber", "bg-amber-400", "琥珀黄高亮"],
@@ -3266,16 +3533,18 @@ const ReaderPane = memo(function ReaderPane({
                 type="button"
                 onClick={() => void handleCreateHighlight(color, false)}
                 title={title}
-                className={`h-4 w-4 rounded-full ${dot} transition hover:scale-110`}
+                className={`h-5 w-5 rounded-full sm:h-4 sm:w-4 ${dot} transition hover:scale-110`}
               />
             ))}
+            </div>
 
-            <span className="mx-0.5 h-3.5 w-px bg-slate-700" />
+            <span className="mx-0.5 hidden h-3.5 w-px bg-slate-700 sm:inline-block" />
 
+            <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setPopupNoteMode((v) => !v)}
-              className="flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/25"
+              className="flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/25 sm:px-2 sm:py-0.5"
             >
               <MessageSquarePlus className="h-3 w-3" />
               <span>写批注</span>
@@ -3284,11 +3553,24 @@ const ReaderPane = memo(function ReaderPane({
             <button
               type="button"
               onClick={() => void handleCreateHighlight("amber", true)}
-              className="flex items-center gap-1 rounded-full bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/30"
+              className="flex items-center gap-1 rounded-full bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/30 sm:px-2 sm:py-0.5"
             >
               <Quote className="h-3 w-3" />
               <span>摘录进笔记</span>
             </button>
+            {isNarrow && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPopupNoteMode(false);
+                  setSelectionPopup(null);
+                }}
+                className="rounded-full p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            </div>
           </div>
 
           {popupNoteMode && (
@@ -3308,21 +3590,22 @@ const ReaderPane = memo(function ReaderPane({
                   }
                 }}
                 placeholder="输入批注想法，回车保存..."
-                className="w-52 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-52 sm:flex-none"
               />
               <button
                 type="button"
                 onClick={() =>
                   void handleCreateHighlight("amber", true, popupNoteDraft)
                 }
-                className="shrink-0 rounded bg-sky-500/25 px-2 py-1 text-[11px] text-sky-200 hover:bg-sky-500/35"
+                className="shrink-0 rounded bg-sky-500/25 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/35"
               >
                 保存并摘录
               </button>
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       <ContextMenu
         menu={readerCtxMenu}

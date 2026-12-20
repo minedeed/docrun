@@ -760,6 +760,37 @@ export async function vaultCreateFolder(relPath: string): Promise<string> {
   return invoke<string>("vault_create_folder", { relPath });
 }
 
+export async function vaultRenameFolder(
+  oldRelPath: string,
+  newRelPath: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ rel_path: string }>(
+        "/api/vault/folder-rename",
+        { old_rel_path: oldRelPath, new_rel_path: newRelPath }
+      );
+      if (res) return res.rel_path;
+    }
+    return newRelPath;
+  }
+  return invoke<string>("vault_rename_folder", { oldRelPath, newRelPath });
+}
+
+export async function vaultDeleteFolder(relPath: string): Promise<number> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ trashed: number }>(
+        "/api/vault/folder-delete",
+        { rel_path: relPath }
+      );
+      if (res) return res.trashed;
+    }
+    return 0;
+  }
+  return invoke<number>("vault_delete_folder", { relPath });
+}
+
 export async function vaultGetGraph(): Promise<VaultGraph> {
   if (!isTauriRuntime()) {
     if (getCompanionClientConfig()) {
@@ -865,6 +896,13 @@ export async function saveVaultImage(
   ext: string
 ): Promise<string> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ rel_path: string }>(
+        "/api/vault/save-image",
+        { bytes_base64: uint8ToBase64(bytes), ext }
+      );
+      if (res) return res.rel_path;
+    }
     return `assets/preview-${Date.now()}.${ext}`;
   }
   return invoke<string>("vault_save_image", {
@@ -876,22 +914,44 @@ export async function saveVaultImage(
 export async function loadVaultAssetBlobUrl(
   relPath: string
 ): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
+  const ext = relPath.split(".").pop()?.toLowerCase() ?? "png";
+  const mime =
+    ext === "jpg" || ext === "jpeg"
+      ? "image/jpeg"
+      : ext === "gif"
+        ? "image/gif"
+        : ext === "webp"
+          ? "image/webp"
+          : ext === "avif"
+            ? "image/avif"
+            : ext === "svg"
+              ? "image/svg+xml"
+              : "image/png";
+
+  if (!isTauriRuntime()) {
+    const companion = getCompanionClientConfig();
+    if (!companion) return null;
+    try {
+      const resp = await fetch(
+        `${companion.url.replace(/\/+$/, "")}/api/vault/read-asset`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-DocRun-Token": companion.token,
+          },
+          body: JSON.stringify({ rel_path: relPath }),
+        }
+      );
+      if (!resp.ok) return null;
+      const raw = await resp.arrayBuffer();
+      return URL.createObjectURL(new Blob([raw], { type: mime }));
+    } catch {
+      return null;
+    }
+  }
   try {
     const raw = await invoke<ArrayBuffer>("vault_read_asset_bytes", { relPath });
-    const ext = relPath.split(".").pop()?.toLowerCase() ?? "png";
-    const mime =
-      ext === "jpg" || ext === "jpeg"
-        ? "image/jpeg"
-        : ext === "gif"
-          ? "image/gif"
-          : ext === "webp"
-            ? "image/webp"
-            : ext === "avif"
-              ? "image/avif"
-              : ext === "svg"
-                ? "image/svg+xml"
-                : "image/png";
     const blob = new Blob([raw], { type: mime });
     return URL.createObjectURL(blob);
   } catch {
@@ -1491,6 +1551,208 @@ export async function ebookDeleteBook(bookId: string): Promise<void> {
   await invoke("ebook_delete_book", { bookId });
 }
 
+export interface EbookBookmark {
+  id: string;
+  book_id: string;
+  chapter_index: number;
+  chapter_title: string;
+  progress: number;
+  excerpt: string;
+  created_at_unix: number;
+}
+
+export interface EbookAnnotation {
+  id: string;
+  book_id: string;
+  chapter_index: number;
+  chapter_title: string;
+  quote: string;
+  note: string;
+  color: "amber" | "sky" | "emerald" | "rose" | string;
+  created_at_unix: number;
+}
+
+export interface EbookAnnotationsState {
+  bookmarks: EbookBookmark[];
+  annotations: EbookAnnotation[];
+}
+
+export interface EbookSearchHit {
+  chapter_index: number;
+  chapter_title: string;
+  snippet: string;
+  match_count: number;
+}
+
+export async function ebookListAnnotations(
+  bookId: string
+): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/annotations",
+        { book_id: bookId }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_list_annotations", { bookId });
+}
+
+export async function ebookAddBookmark(params: {
+  bookId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  progress: number;
+  excerpt: string;
+}): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/bookmark/add",
+        {
+          book_id: params.bookId,
+          chapter_index: params.chapterIndex,
+          chapter_title: params.chapterTitle,
+          progress: params.progress,
+          excerpt: params.excerpt,
+        }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_add_bookmark", {
+    bookId: params.bookId,
+    chapterIndex: params.chapterIndex,
+    chapterTitle: params.chapterTitle,
+    progress: params.progress,
+    excerpt: params.excerpt,
+  });
+}
+
+export async function ebookDeleteBookmark(
+  bookId: string,
+  bookmarkId: string
+): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/bookmark/delete",
+        { book_id: bookId, bookmark_id: bookmarkId }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_delete_bookmark", {
+    bookId,
+    bookmarkId,
+  });
+}
+
+export async function ebookAddAnnotation(params: {
+  bookId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  quote: string;
+  note: string;
+  color: string;
+}): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/annotation/add",
+        {
+          book_id: params.bookId,
+          chapter_index: params.chapterIndex,
+          chapter_title: params.chapterTitle,
+          quote: params.quote,
+          note: params.note,
+          color: params.color,
+        }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_add_annotation", {
+    bookId: params.bookId,
+    chapterIndex: params.chapterIndex,
+    chapterTitle: params.chapterTitle,
+    quote: params.quote,
+    note: params.note,
+    color: params.color,
+  });
+}
+
+export async function ebookUpdateAnnotationNote(
+  bookId: string,
+  annotationId: string,
+  note: string
+): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/annotation/note",
+        { book_id: bookId, annotation_id: annotationId, note }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_update_annotation_note", {
+    bookId,
+    annotationId,
+    note,
+  });
+}
+
+export async function ebookDeleteAnnotation(
+  bookId: string,
+  annotationId: string
+): Promise<EbookAnnotationsState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookAnnotationsState>(
+        "/api/ebook/annotation/delete",
+        { book_id: bookId, annotation_id: annotationId }
+      );
+      if (res) return res;
+    }
+    return { bookmarks: [], annotations: [] };
+  }
+  return invoke<EbookAnnotationsState>("ebook_delete_annotation", {
+    bookId,
+    annotationId,
+  });
+}
+
+export async function ebookSearchText(
+  bookId: string,
+  query: string,
+  maxHits = 80
+): Promise<EbookSearchHit[]> {
+  if (!query.trim()) return [];
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<EbookSearchHit[]>("/api/ebook/search", {
+        book_id: bookId,
+        query,
+        max_hits: maxHits,
+      });
+      if (res) return res;
+    }
+    return [];
+  }
+  return invoke<EbookSearchHit[]>("ebook_search_text", {
+    bookId,
+    query,
+    maxHits,
+  });
+}
+
 export async function pickAndImportBookToShelf(): Promise<EbookBookMeta | null> {
   if (isTauriRuntime() && !isMobilePlatform()) {
     const selected = await openDialog({
@@ -1509,22 +1771,32 @@ export async function pickAndImportBookToShelf(): Promise<EbookBookMeta | null> 
   }
 
   return new Promise<EbookBookMeta | null>((resolve, reject) => {
+    let settled = false;
+    const finish = (v: EbookBookMeta | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(v);
+    };
     const input = document.createElement("input");
     input.type = "file";
     input.accept =
       ".epub,.azw3,.mobi,.kf8,.azw,application/epub+zip,application/x-mobipocket-ebook,application/octet-stream";
+    input.oncancel = () => finish(null);
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) {
-        resolve(null);
+        finish(null);
         return;
       }
       try {
         const buf = await file.arrayBuffer();
         const meta = await ebookImportBytes(file.name, new Uint8Array(buf));
-        resolve(meta);
+        finish(meta);
       } catch (err) {
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       }
     };
     input.click();
@@ -1557,6 +1829,7 @@ export interface RssItem {
   summary: string;
   content_html: string | null;
   is_read: boolean;
+  is_starred?: boolean;
 }
 
 export interface RssState {
@@ -1655,6 +1928,23 @@ export async function rssMarkRead(params: {
   });
 }
 
+export async function rssSetStarred(
+  itemId: string,
+  starred: boolean
+): Promise<RssState> {
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<RssState>("/api/rss/star", {
+        item_id: itemId,
+        starred,
+      });
+      if (res) return res;
+    }
+    return { feeds: [], items: [] };
+  }
+  return invoke<RssState>("rss_set_starred", { itemId, starred });
+}
+
 export async function rssImportOpml(opmlXml: string): Promise<RssState> {
   if (!isTauriRuntime()) {
     if (getCompanionClientConfig()) {
@@ -1691,6 +1981,16 @@ export async function readerSaveArticle(params: {
   cleanedHtml: string;
 }): Promise<LoadedArticle> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<LoadedArticle>("/api/reader/save", {
+        url: params.sourceUrl,
+        title: params.title,
+        byline: params.byline,
+        site_name: params.siteName,
+        clean_html: params.cleanedHtml,
+      });
+      if (res) return res;
+    }
     const existing = Object.values(MOCK_ARTICLES).find(
       (a) => a.meta.source_url === params.sourceUrl
     );
@@ -1722,6 +2022,14 @@ export async function readerSaveArticle(params: {
 
 export async function readerListArticles(): Promise<SavedArticle[]> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      try {
+        const res = await companionApiFetch<SavedArticle[]>("/api/reader/articles");
+        if (res) return res;
+      } catch {
+        // fallback
+      }
+    }
     return Object.values(MOCK_ARTICLES)
       .map((a) => a.meta)
       .sort((a, b) => b.saved_at_unix - a.saved_at_unix);
@@ -1733,6 +2041,12 @@ export async function readerLoadArticle(
   articleId: string
 ): Promise<LoadedArticle> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<LoadedArticle>("/api/reader/load", {
+        article_id: articleId,
+      });
+      if (res) return res;
+    }
     const found = MOCK_ARTICLES[articleId];
     if (!found) throw new Error("文章未找到");
     return found;
@@ -1742,6 +2056,10 @@ export async function readerLoadArticle(
 
 export async function readerDeleteArticle(articleId: string): Promise<void> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      await companionApiFetch("/api/reader/delete", { article_id: articleId });
+      return;
+    }
     delete MOCK_ARTICLES[articleId];
     return;
   }
@@ -1757,6 +2075,20 @@ export async function readerAddHighlight(params: {
   note?: string | null;
 }): Promise<HighlightAnnotation> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<HighlightAnnotation>(
+        "/api/reader/highlight/add",
+        {
+          article_id: params.articleId,
+          quote: params.exactQuote,
+          prefix: params.prefix,
+          suffix: params.suffix,
+          color: params.color,
+          note: params.note ?? null,
+        }
+      );
+      if (res) return res;
+    }
     const hl: HighlightAnnotation = {
       id: crypto.randomUUID(),
       article_id: params.articleId,
@@ -1785,6 +2117,13 @@ export async function readerDeleteHighlight(
   highlightId: string
 ): Promise<void> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      await companionApiFetch("/api/reader/highlight/delete", {
+        article_id: articleId,
+        highlight_id: highlightId,
+      });
+      return;
+    }
     const art = MOCK_ARTICLES[articleId];
     if (art) {
       art.highlights = art.highlights.filter((h) => h.id !== highlightId);
@@ -1800,6 +2139,13 @@ export async function readerUpdateHighlightNote(
   note: string | null
 ): Promise<HighlightAnnotation> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<HighlightAnnotation>(
+        "/api/reader/highlight/note",
+        { article_id: articleId, highlight_id: highlightId, note }
+      );
+      if (res) return res;
+    }
     const art = MOCK_ARTICLES[articleId];
     const found = art?.highlights.find((h) => h.id === highlightId);
     if (!found) throw new Error("高亮未找到");
@@ -1893,31 +2239,66 @@ export async function vaultDeleteBackup(backupId: string): Promise<void> {
 }
 
 export async function vaultListTrash(): Promise<TrashItem[]> {
-  if (!isTauriRuntime()) return [];
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<TrashItem[]>("/api/vault/trash");
+      if (res) return res;
+    }
+    return [];
+  }
   return invoke<TrashItem[]>("vault_list_trash");
 }
 
 export async function vaultRestoreTrash(trashId: string): Promise<string> {
   if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ rel_path: string }>(
+        "/api/vault/trash/restore",
+        { trash_id: trashId }
+      );
+      if (res) return res.rel_path;
+    }
     throw new Error("浏览器预览模式不支持回收站还原");
   }
   return invoke<string>("vault_restore_trash", { trashId });
 }
 
 export async function vaultPurgeTrash(trashId: string): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      await companionApiFetch("/api/vault/trash/purge", { trash_id: trashId });
+    }
+    return;
+  }
   await invoke("vault_purge_trash", { trashId });
 }
 
 export async function vaultEmptyTrash(): Promise<number> {
-  if (!isTauriRuntime()) return 0;
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ count: number }>(
+        "/api/vault/trash/empty",
+        {}
+      );
+      if (res) return res.count;
+    }
+    return 0;
+  }
   return invoke<number>("vault_empty_trash");
 }
 
 export async function vaultListHistory(
   relPath: string
 ): Promise<NoteRevision[]> {
-  if (!isTauriRuntime()) return [];
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<NoteRevision[]>("/api/vault/history", {
+        rel_path: relPath,
+      });
+      if (res) return res;
+    }
+    return [];
+  }
   return invoke<NoteRevision[]>("vault_list_history", { relPath });
 }
 
@@ -1925,7 +2306,16 @@ export async function vaultReadRevision(
   relPath: string,
   revId: string
 ): Promise<string> {
-  if (!isTauriRuntime()) return "";
+  if (!isTauriRuntime()) {
+    if (getCompanionClientConfig()) {
+      const res = await companionApiFetch<{ content: string }>(
+        "/api/vault/revision",
+        { rel_path: relPath, rev_id: revId }
+      );
+      if (res) return res.content;
+    }
+    return "";
+  }
   return invoke<string>("vault_read_revision", { relPath, revId });
 }
 
@@ -1964,6 +2354,15 @@ export async function vaultGitSync(params: {
     doPull: params.doPull,
     doPush: params.doPush,
   });
+}
+
+export async function vaultGitSetRemote(
+  remoteUrl: string
+): Promise<GitSyncResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, summary: "仅桌面端支持 Git 远程配置", stdout: "", stderr: "" };
+  }
+  return invoke<GitSyncResult>("vault_git_set_remote", { remoteUrl });
 }
 
 export async function vaultFindReplaceAll(params: {

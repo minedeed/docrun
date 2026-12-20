@@ -760,6 +760,43 @@ pub fn git_vault_sync(
     })
 }
 
+pub fn git_vault_set_remote(vault_root: &Path, remote_url: &str) -> Result<GitSyncResult, String> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() {
+        return Err("远程仓库地址不能为空".to_string());
+    }
+    let valid_scheme = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@");
+    if !valid_scheme {
+        return Err(
+            "远程仓库地址格式无效（请使用 https://、ssh:// 或 git@... 格式）".to_string(),
+        );
+    }
+
+    let has_origin = run_git(vault_root, &["remote", "get-url", "origin"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let out = if has_origin {
+        run_git(vault_root, &["remote", "set-url", "origin", trimmed])?
+    } else {
+        run_git(vault_root, &["remote", "add", "origin", trimmed])?
+    };
+
+    Ok(GitSyncResult {
+        ok: out.status.success(),
+        summary: if out.status.success() {
+            format!("已配置远程仓库 origin: {trimmed}")
+        } else {
+            "配置远程仓库失败".to_string()
+        },
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
 // ============================================================================
 // 5. Vault-Wide Search & Replace (plain text or Regex)
 // ============================================================================

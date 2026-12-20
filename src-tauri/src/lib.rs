@@ -19,14 +19,16 @@ use updater::{
 };
 
 use docrun_reader::{
-    add_highlight, delete_book_from_shelf, delete_highlight, delete_saved_article,
+    add_book_annotation, add_book_bookmark, add_highlight, delete_book_annotation,
+    delete_book_bookmark, delete_book_from_shelf, delete_highlight, delete_saved_article,
     export_opml_feeds, fetch_and_cache_image, fetch_webpage, get_book_chapter,
     import_book_file_to_shelf, import_book_to_shelf, import_ebook_file_to_reader,
-    import_ebook_to_reader, import_opml_feeds, list_books_on_shelf, list_rss_state,
-    list_saved_articles, load_saved_article, mark_rss_read, refresh_all_rss_feeds,
-    refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir, subscribe_rss_feed,
-    unsubscribe_rss_feed, update_book_progress, update_highlight_note, CachedImage, EbookBookMeta,
-    EbookChapterPayload, EbookProgressState, FetchedPage, HighlightAnnotation,
+    import_ebook_to_reader, import_opml_feeds, list_book_annotations, list_books_on_shelf,
+    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, refresh_all_rss_feeds,
+    refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir, search_book_text,
+    set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed, update_book_annotation_note,
+    update_book_progress, update_highlight_note, CachedImage, EbookAnnotationsState, EbookBookMeta,
+    EbookChapterPayload, EbookProgressState, EbookSearchHit, FetchedPage, HighlightAnnotation,
     ImportedEbookResult, LoadedArticle, RssState, SavedArticle,
 };
 #[cfg(not(mobile))]
@@ -35,18 +37,19 @@ use docrun_runner::{execute_snippet, RunOptions, RunnerInfo, RunnerRegistry};
 use docrun_sandbox::{default_backend, RunEvent, SandboxCapability};
 use docrun_vault::{
     base64_to_binary_file, binary_file_to_base64, create_folder, create_note, create_vault_backup,
-    delete_vault_backup, empty_trash, ensure_starter_vault, get_note_backlinks, get_vault_graph,
-    git_vault_init, git_vault_status, git_vault_sync, index_single_note, inspect_base64_payload,
-    inspect_large_file, list_note_history, list_trash_items, list_vault_backups, list_vault_tags,
-    merge_large_files, move_to_trash, open_vault, purge_trash_item, read_large_file_chunk,
-    read_note, read_note_revision, rebuild_vault_index, record_note_revision,
-    remove_note_from_index, rename_note, resolve_vault_path, resolve_wikilink, restore_trash_item,
-    restore_vault_backup, save_image_asset, search_large_file, search_vault, split_large_file,
-    transform_large_file, vault_find_replace, write_note, BacklinkItem, BackupSnapshot,
-    Base64InspectResult, Base64ToBinaryResult, BinaryToBase64Result, GitSyncResult, GitVaultStatus,
-    LargeFileChunk, LargeFileInfo, LargeFileSearchResult, LargeFileSplitResult,
-    LargeFileTransformOp, LargeFileTransformResult, NoteEntry, NoteRevision, SearchHit, TagSummary,
-    TrashItem, VaultGraph, VaultReplaceReport, VaultSnapshot,
+    delete_folder, delete_vault_backup, empty_trash, ensure_starter_vault, get_note_backlinks,
+    get_vault_graph, git_vault_init, git_vault_set_remote, git_vault_status, git_vault_sync,
+    index_single_note, inspect_base64_payload, inspect_large_file, list_note_history,
+    list_trash_items, list_vault_backups, list_vault_tags, merge_large_files, move_to_trash,
+    open_vault, purge_trash_item, read_large_file_chunk, read_note, read_note_revision,
+    rebuild_vault_index, record_note_revision, remove_note_from_index, rename_folder, rename_note,
+    resolve_vault_path, resolve_wikilink, restore_trash_item, restore_vault_backup,
+    rewrite_wikilinks_on_rename, save_image_asset, search_large_file, search_vault,
+    split_large_file, transform_large_file, vault_find_replace, write_note, BacklinkItem,
+    BackupSnapshot, Base64InspectResult, Base64ToBinaryResult, BinaryToBase64Result,
+    GitSyncResult, GitVaultStatus, LargeFileChunk, LargeFileInfo, LargeFileSearchResult,
+    LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult, NoteEntry, NoteRevision,
+    SearchHit, TagSummary, TrashItem, VaultGraph, VaultReplaceReport, VaultSnapshot,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 #[cfg(not(mobile))]
@@ -533,6 +536,7 @@ fn vault_rename_note(
     if let Ok(content) = read_note(&root, &new_path) {
         let _ = index_single_note(&root, &new_path, &content);
     }
+    let _ = rewrite_wikilinks_on_rename(&root, &old_rel_path, &new_path);
     Ok(new_path)
 }
 
@@ -701,6 +705,18 @@ async fn vault_git_sync(
 }
 
 #[tauri::command]
+async fn vault_git_set_remote(
+    state: State<'_, AppState>,
+    remote_url: String,
+) -> Result<GitSyncResult, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || git_vault_set_remote(&root, &remote_url))
+        .await
+        .map_err(|e| format!("vault_git_set_remote failed: {e}"))?
+}
+
+#[tauri::command]
 async fn vault_find_replace_all(
     state: State<'_, AppState>,
     query: String,
@@ -778,7 +794,35 @@ async fn vault_resolve_wikilink(
 #[tauri::command]
 fn vault_create_folder(state: State<'_, AppState>, rel_path: String) -> Result<String, String> {
     let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
     create_folder(&root, &rel_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vault_rename_folder(
+    state: State<'_, AppState>,
+    old_rel_path: String,
+    new_rel_path: String,
+) -> Result<String, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || {
+        rename_folder(&root, &old_rel_path, &new_rel_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("vault_rename_folder task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn vault_delete_folder(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<usize, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || delete_folder(&root, &rel_path).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("vault_delete_folder task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1517,6 +1561,96 @@ fn ebook_delete_book(state: State<'_, AppState>, book_id: String) -> Result<(), 
     delete_book_from_shelf(&root, &book_id).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn ebook_list_annotations(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    list_book_annotations(&root, &book_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ebook_add_bookmark(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_index: usize,
+    chapter_title: String,
+    progress: f64,
+    excerpt: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    add_book_bookmark(&root, &book_id, chapter_index, &chapter_title, progress, &excerpt)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ebook_delete_bookmark(
+    state: State<'_, AppState>,
+    book_id: String,
+    bookmark_id: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    delete_book_bookmark(&root, &book_id, &bookmark_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ebook_add_annotation(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_index: usize,
+    chapter_title: String,
+    quote: String,
+    note: String,
+    color: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    add_book_annotation(&root, &book_id, chapter_index, &chapter_title, &quote, &note, &color)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ebook_update_annotation_note(
+    state: State<'_, AppState>,
+    book_id: String,
+    annotation_id: String,
+    note: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    update_book_annotation_note(&root, &book_id, &annotation_id, &note).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ebook_delete_annotation(
+    state: State<'_, AppState>,
+    book_id: String,
+    annotation_id: String,
+) -> Result<EbookAnnotationsState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    delete_book_annotation(&root, &book_id, &annotation_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ebook_search_text(
+    state: State<'_, AppState>,
+    book_id: String,
+    query: String,
+    max_hits: Option<usize>,
+) -> Result<Vec<EbookSearchHit>, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || {
+        search_book_text(&root, &book_id, &query, max_hits.unwrap_or(80))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("ebook_search_text failed: {e}"))?
+}
+
 // --- RSS / Atom Subscription Commands ---
 
 #[tauri::command]
@@ -1576,6 +1710,17 @@ fn rss_mark_read(
     let root = active_vault_root(&state)?;
     mark_internal_write(&state);
     mark_rss_read(&root, item_id.as_deref(), feed_id.as_deref(), read).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rss_set_starred(
+    state: State<'_, AppState>,
+    item_id: String,
+    starred: bool,
+) -> Result<RssState, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    set_rss_starred(&root, &item_id, starred).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2245,6 +2390,8 @@ pub fn run() {
             vault_get_backlinks,
             vault_resolve_wikilink,
             vault_create_folder,
+            vault_rename_folder,
+            vault_delete_folder,
             vault_get_graph,
             vault_create_backup,
             vault_list_backups,
@@ -2259,6 +2406,7 @@ pub fn run() {
             vault_git_status,
             vault_git_init,
             vault_git_sync,
+            vault_git_set_remote,
             vault_find_replace_all,
             export_write_file,
             open_external_url,
@@ -2285,12 +2433,20 @@ pub fn run() {
             ebook_get_chapter,
             ebook_update_progress,
             ebook_delete_book,
+            ebook_list_annotations,
+            ebook_add_bookmark,
+            ebook_delete_bookmark,
+            ebook_add_annotation,
+            ebook_update_annotation_note,
+            ebook_delete_annotation,
+            ebook_search_text,
             rss_list_state,
             rss_subscribe,
             rss_refresh_feed,
             rss_refresh_all,
             rss_unsubscribe,
             rss_mark_read,
+            rss_set_starred,
             rss_import_opml,
             rss_export_opml,
             run_code,

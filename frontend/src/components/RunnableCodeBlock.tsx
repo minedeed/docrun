@@ -11,6 +11,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Ellipsis,
   FileDown,
   FlaskConical,
   Globe,
@@ -90,6 +91,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
   const [stdin, setStdin] = useState("");
   const [showStdin, setShowStdin] = useState(false);
   const [showJudge, setShowJudge] = useState(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [judgeRunning, setJudgeRunning] = useState(false);
   const [judgeCases, setJudgeCases] = useState<JudgeCase[]>([
     { id: "case-1", input: "", expected: "" },
@@ -614,13 +616,13 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
       contentEditable={false}
       onContextMenu={handleCodeContextMenu}
     >
-      {/* Code block toolbar */}
-      <div className="docrun-code-header flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 px-3 py-1.5 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Code block toolbar (Single uncluttered row on phone with collapsible ⋯ tray, full inline on desktop) */}
+      <div className="docrun-code-header flex items-center justify-between gap-1.5 border-b border-slate-800/90 px-2.5 py-1.5 text-xs sm:flex-wrap sm:gap-2 sm:px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
           <select
             value={selectValue}
             onChange={(e) => updateAttributes({ language: e.target.value })}
-            className="rounded-md border border-slate-700/80 bg-slate-950 px-2 py-0.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+            className="max-w-[140px] truncate rounded-md border border-slate-700/80 bg-slate-950 px-2 py-0.5 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none sm:max-w-none"
           >
             {!matchedRunner && !isMermaid && (
               <option value={language}>{language || "text"}</option>
@@ -648,7 +650,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
                   key={modeId}
                   type="button"
                   onClick={() => setMermaidView(modeId)}
-                  className={`rounded px-2 py-0.5 transition ${
+                  className={`rounded px-1.5 py-0.5 transition sm:px-2 ${
                     mermaidView === modeId
                       ? "bg-sky-500/20 text-sky-300"
                       : "text-slate-400 hover:text-slate-200"
@@ -661,7 +663,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
           )}
 
           {matchedRunner && !isMermaid && matchedRunner.id !== "sql" && (
-            <>
+            <div className="hidden items-center gap-1.5 sm:flex">
               <button
                 type="button"
                 onClick={() => setAllowNetwork((v) => !v)}
@@ -705,22 +707,38 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
                 <FlaskConical className="h-3 w-3" />
                 <span>判题</span>
               </button>
-            </>
+            </div>
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           {isMermaid && (
-            <span className="mr-1 inline-flex items-center gap-1 text-[11px] text-sky-400/80">
+            <span className="mr-1 hidden items-center gap-1 text-[11px] text-sky-400/80 sm:inline-flex">
               <Workflow className="h-3.5 w-3.5" />
               <span>实时图表</span>
             </span>
           )}
 
+          {/* Mobile ⋯ toggle to keep code header single-row and thumb-friendly */}
+          {!isMermaid && (
+            <button
+              type="button"
+              onClick={() => setMobileToolsOpen((v) => !v)}
+              className={`rounded-md border p-1 sm:hidden ${
+                mobileToolsOpen
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-slate-700/70 text-slate-400"
+              }`}
+              title="更多选项（沙箱、stdin、判题、复制）"
+            >
+              <Ellipsis className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            className="hidden rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 sm:inline-flex"
             title="复制代码"
           >
             {copied ? (
@@ -734,7 +752,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
             <button
               type="button"
               onClick={handleInsertOutputToNote}
-              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+              className="hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-sky-300 sm:flex"
               title="将本次运行输出作为引用块插入到代码块下方"
             >
               {insertedOutput ? (
@@ -742,9 +760,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
               ) : (
                 <FileDown className="h-3 w-3" />
               )}
-              <span className="hidden sm:inline">
-                {insertedOutput ? "已写入" : "写入笔记"}
-              </span>
+              <span>{insertedOutput ? "已写入" : "写入笔记"}</span>
             </button>
           )}
 
@@ -759,7 +775,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
                 setContextCount(0);
                 setTruncated(false);
               }}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              className="hidden rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 sm:inline-flex"
               title="清空输出"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -772,7 +788,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
               <button
                 type="button"
                 onClick={() => void handleStop()}
-                className="flex items-center gap-1 rounded-md bg-rose-500/20 px-2.5 py-0.5 font-medium text-rose-300 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
+                className="flex items-center gap-1 rounded-md bg-rose-500/20 px-2.5 py-1 font-medium text-rose-300 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30 sm:py-0.5"
               >
                 <Square className="h-3 w-3" />
                 <span>停止</span>
@@ -781,7 +797,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
               <button
                 type="button"
                 onClick={() => void handleRun()}
-                className="flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-0.5 font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/30"
+                className="flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/30 sm:py-0.5"
                 title="运行代码块 (Ctrl+Enter)"
               >
                 <Play className="h-3 w-3" />
@@ -790,6 +806,94 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
             ))}
         </div>
       </div>
+
+      {/* Collapsible Mobile Secondary Code Actions Tray */}
+      {mobileToolsOpen && !isMermaid && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 bg-slate-950/70 px-2.5 py-1.5 text-[11px] sm:hidden">
+          {matchedRunner && matchedRunner.id !== "sql" && (
+            <>
+              <button
+                type="button"
+                onClick={() => setAllowNetwork((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 ${
+                  allowNetwork
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                    : "border-slate-700/70 text-slate-300"
+                }`}
+              >
+                {allowNetwork ? (
+                  <Globe className="h-3 w-3" />
+                ) : (
+                  <GlobeLock className="h-3 w-3" />
+                )}
+                <span>{allowNetwork ? "允许联网" : "断网沙箱"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowStdin((v) => !v)}
+                className={`rounded-md border px-2 py-1 ${
+                  showStdin
+                    ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                    : "border-slate-700/70 text-slate-300"
+                }`}
+              >
+                stdin
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowJudge((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 ${
+                  showJudge
+                    ? "border-violet-500/40 bg-violet-500/15 text-violet-300"
+                    : "border-slate-700/70 text-slate-300"
+                }`}
+              >
+                <FlaskConical className="h-3 w-3" />
+                <span>判题</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 px-2 py-1 text-slate-300"
+          >
+            {copied ? (
+              <Check className="h-3 w-3 text-emerald-400" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
+          {(stdout || stderr) && (
+            <button
+              type="button"
+              onClick={handleInsertOutputToNote}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 px-2 py-1 text-slate-300"
+            >
+              <FileDown className="h-3 w-3" />
+              <span>{insertedOutput ? "已写入" : "写入笔记"}</span>
+            </button>
+          )}
+          {(stdout || stderr || summary) && (
+            <button
+              type="button"
+              onClick={() => {
+                setStdout("");
+                setStderr("");
+                setSummary(null);
+                setWrapNote(null);
+                setContextCount(0);
+                setTruncated(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 px-2 py-1 text-slate-300"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>清空输出</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Missing Toolchain Beginner Guide */}
       {missingGuide && !isMermaid && (

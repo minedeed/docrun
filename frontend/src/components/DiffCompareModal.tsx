@@ -43,7 +43,9 @@ export default function DiffCompareModal({
   const [rightLabel, setRightLabel] = useState("右侧待对比文本（可选择笔记 / 本地文件 / 粘贴）");
   const [rightSource, setRightSource] = useState<"note" | "paste" | "file">("note");
   const [selectedNote, setSelectedNote] = useState<string>("");
-  const [viewMode, setViewMode] = useState<"split" | "unified">("split");
+  const [viewMode, setViewMode] = useState<"split" | "unified">(() =>
+    typeof window !== "undefined" && window.innerWidth < 768 ? "unified" : "split"
+  );
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [ignoreCase, setIgnoreCase] = useState(false);
   const [activeHunkIdx, setActiveHunkIdx] = useState(0);
@@ -143,11 +145,11 @@ export default function DiffCompareModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-3"
       onClick={onClose}
     >
       <div
-        className="flex h-[88vh] w-full max-w-[92vw] flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-2xl"
+        className="flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 bg-slate-900 shadow-2xl sm:h-[88vh] sm:max-w-[92vw] sm:rounded-xl sm:border sm:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

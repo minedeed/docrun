@@ -7,33 +7,53 @@ import {
   useRef,
   useState,
 } from "react";
+import DOMPurify from "dompurify";
 import {
   ArrowLeft,
+  ArrowUpDown,
+  Bookmark,
+  BookmarkCheck,
   BookOpen,
   BookPlus,
+  Check,
   ChevronLeft,
   ChevronRight,
   Columns2,
   Copy,
   ListTree,
   Loader2,
+  MessageSquarePlus,
   Pause,
+  Pencil,
   Play,
   Quote,
   ScrollText,
+  Search,
+  SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  ebookAddAnnotation,
+  ebookAddBookmark,
+  ebookDeleteAnnotation,
   ebookDeleteBook,
+  ebookDeleteBookmark,
   ebookGetChapter,
+  ebookListAnnotations,
+  ebookSearchText,
+  ebookUpdateAnnotationNote,
   ebookUpdateProgress,
   onAndroidHardwarePageTurn,
   openExternalUrl,
+  type EbookAnnotation,
+  type EbookAnnotationsState,
   type EbookBookMeta,
   type EbookChapterPayload,
   type EbookProgressState,
+  type EbookSearchHit,
 } from "../lib/ipc";
+import { resolveUiFontStack } from "../lib/settings";
 import {
   isEinkEdition,
   isNoMotionMode,
@@ -47,8 +67,125 @@ import ContextMenu, {
 import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 import { useDocRunStore } from "../store/docrunStore";
 import { useFitPager } from "../lib/useFitPager";
+import { BackPriority, useBackHandler } from "../lib/backStack";
 
 type EbookReadMode = "scroll" | "paginated";
+type EbookFontOverride = "global" | "serif" | "sans" | "kaiti";
+type EbookMarginPreset = "compact" | "normal" | "wide";
+type ShelfSortKey = "recent" | "title" | "progress";
+type BookDrawerTab = "toc" | "annotations" | "search";
+
+function sanitizeBookChapterHtml(rawHtml: string): string {
+  return DOMPurify.sanitize(rawHtml, {
+    ADD_TAGS: [
+      "svg",
+      "image",
+      "section",
+      "figure",
+      "figcaption",
+      "ruby",
+      "rt",
+      "rp",
+      "aside",
+      "mark",
+    ],
+    ADD_ATTR: [
+      "data-ebook-href",
+      "data-ebook-ann-id",
+      "xlink:href",
+      "viewBox",
+      "preserveAspectRatio",
+      "epub:type",
+    ],
+    FORBID_TAGS: [
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "applet",
+      "base",
+      "meta",
+      "form",
+    ],
+    ALLOW_DATA_ATTR: true,
+  });
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function applyBookHighlightsToElement(
+  container: HTMLElement,
+  annotations: EbookAnnotation[],
+  searchTerm?: string
+): void {
+  if (annotations.length === 0 && !searchTerm?.trim()) return;
+
+  const markQuote = (needle: string, className: string, attrId?: string) => {
+    const clean = needle.trim();
+    if (clean.length < 2) return;
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const re = new RegExp(escapeRegExp(clean), "i");
+    const textNodes: Text[] = [];
+    let cur = walker.nextNode();
+    while (cur) {
+      const parentTag = cur.parentElement?.tagName;
+      if (
+        parentTag !== "MARK" &&
+        parentTag !== "STYLE" &&
+        parentTag !== "SCRIPT" &&
+        cur.nodeValue &&
+        cur.nodeValue.trim().length > 0
+      ) {
+        textNodes.push(cur as Text);
+      }
+      cur = walker.nextNode();
+    }
+    for (const node of textNodes) {
+      const val = node.nodeValue ?? "";
+      const m = re.exec(val);
+      if (!m || m.index < 0) continue;
+      const before = val.slice(0, m.index);
+      const matched = val.slice(m.index, m.index + m[0].length);
+      const after = val.slice(m.index + m[0].length);
+      const frag = document.createDocumentFragment();
+      if (before) frag.appendChild(document.createTextNode(before));
+      const mark = document.createElement("mark");
+      mark.className = className;
+      if (attrId) mark.setAttribute("data-ebook-ann-id", attrId);
+      mark.textContent = matched;
+      frag.appendChild(mark);
+      if (after) frag.appendChild(document.createTextNode(after));
+      node.parentNode?.replaceChild(frag, node);
+      break;
+    }
+  };
+
+  for (const ann of annotations) {
+    markQuote(ann.quote, `docrun-book-hl docrun-book-hl-${ann.color || "amber"}`, ann.id);
+  }
+  if (searchTerm?.trim()) {
+    markQuote(searchTerm.trim(), "docrun-book-hl docrun-book-hl-search");
+  }
+}
+
+function resolveEbookFontFamily(
+  override: EbookFontOverride,
+  globalStack: string
+): string {
+  switch (override) {
+    case "serif":
+      return `"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, serif`;
+    case "sans":
+      return `"Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`;
+    case "kaiti":
+      return `"LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif`;
+    case "global":
+    default:
+      return globalStack;
+  }
+}
 
 interface EbookReaderViewProps {
   books: EbookBookMeta[];
@@ -147,6 +284,7 @@ function formatFileSize(bytes: number): string {
  */
 function scopeBookCssForShadow(rawCss: string): string {
   return rawCss
+    .replace(/<\/style/gi, "")
     .replace(/@page\b[^{]*\{[^}]*\}/gi, "")
     .replace(/@font-face\s*\{[^}]*res:\/\/\/[^}]*\}/gi, "")
     .replace(/(^|[},;\s])(html|body)(?=[\s.{:#,[])/gim, "$1.ebook-body")
@@ -159,6 +297,8 @@ function buildShadowBookStyles(params: {
   theme: AppTheme;
   fontSize: number;
   lineHeight: number;
+  fontFamily: string;
+  marginPreset: EbookMarginPreset;
   readMode: EbookReadMode;
   viewportWidth: number;
   viewportHeight: number;
@@ -168,6 +308,8 @@ function buildShadowBookStyles(params: {
     theme,
     fontSize,
     lineHeight,
+    fontFamily,
+    marginPreset,
     readMode,
     viewportWidth,
     viewportHeight,
@@ -177,15 +319,36 @@ function buildShadowBookStyles(params: {
   const noMotion = theme === "eink" || isEinkEdition();
   const origCss = chapter.styles.map(scopeBookCssForShadow).join("\n");
 
-  const padX = noMotion
-    ? viewportWidth < 480
-      ? 38
-      : 48
-    : viewportWidth < 480
-      ? 20
-      : 32;
-  const colW = Math.max(240, viewportWidth - padX * 2);
-  const colH = Math.max(240, viewportHeight - 40);
+  const isNarrowPhone = viewportWidth < 640;
+  const basePad =
+    marginPreset === "compact"
+      ? isNarrowPhone
+        ? 14
+        : 22
+      : marginPreset === "wide"
+        ? isNarrowPhone
+          ? 26
+          : 48
+        : isNarrowPhone
+          ? 18
+          : 34;
+  // Only reserve extra gutter for E-Ink side buttons on tablet/desktop (>= 640px)
+  const padX = noMotion && !isNarrowPhone ? Math.max(basePad, 44) : basePad;
+  const colW = Math.max(220, viewportWidth - padX * 2);
+  const colH = Math.max(220, viewportHeight - 36);
+
+  const highlightCss = `
+mark.docrun-book-hl {
+  border-radius: 3px;
+  padding: 0 2px;
+  color: inherit;
+}
+mark.docrun-book-hl-amber { background: ${isDark ? "rgba(251,191,36,0.28)" : "rgba(251,191,36,0.38)"}; }
+mark.docrun-book-hl-sky { background: ${isDark ? "rgba(56,189,248,0.28)" : "rgba(56,189,248,0.32)"}; }
+mark.docrun-book-hl-emerald { background: ${isDark ? "rgba(52,211,153,0.28)" : "rgba(52,211,153,0.32)"}; }
+mark.docrun-book-hl-rose { background: ${isDark ? "rgba(251,113,133,0.28)" : "rgba(251,113,133,0.32)"}; }
+mark.docrun-book-hl-search { background: #fde047; color: #0f172a !important; font-weight: 600; }
+`;
 
   const layoutCss =
     readMode === "paginated"
@@ -201,7 +364,7 @@ function buildShadowBookStyles(params: {
   display: block !important;
   position: static !important;
   height: ${colH}px !important;
-  margin: 20px 0 !important;
+  margin: 18px 0 !important;
   padding: 0 ${padX}px !important;
   box-sizing: border-box !important;
   column-width: ${colW}px !important;
@@ -213,7 +376,7 @@ function buildShadowBookStyles(params: {
   color: ${pal.fg} !important;
   font-size: ${fontSize / 16}rem !important;
   line-height: ${lineHeight} !important;
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Serif CJK SC", "Microsoft YaHei", serif;
+  font-family: ${fontFamily};
   -webkit-font-smoothing: antialiased;
   word-break: break-word;
   overflow-wrap: break-word;
@@ -239,15 +402,15 @@ function buildShadowBookStyles(params: {
   height: auto !important;
   max-height: none !important;
   overflow: visible !important;
-  max-width: 780px;
+  max-width: ${marginPreset === "wide" ? "660px" : marginPreset === "compact" ? "880px" : "780px"};
   margin: 0 auto !important;
-  padding: 20px 20px 28px !important;
+  padding: 18px ${padX}px 28px !important;
   box-sizing: border-box !important;
   background-color: transparent !important;
   color: ${pal.fg} !important;
   font-size: ${fontSize / 16}rem !important;
   line-height: ${lineHeight} !important;
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Serif CJK SC", "Microsoft YaHei", serif;
+  font-family: ${fontFamily};
   -webkit-font-smoothing: antialiased;
   word-break: break-word;
   overflow-wrap: break-word;
@@ -262,6 +425,7 @@ function buildShadowBookStyles(params: {
   return `
 ${origCss}
 ${layoutCss}
+${highlightCss}
 ${
   isDark
     ? `
@@ -349,6 +513,11 @@ interface EbookScrollChapterBlockProps {
   theme: AppTheme;
   fontSize: number;
   lineHeight: number;
+  fontFamily: string;
+  marginPreset: EbookMarginPreset;
+  viewportWidth: number;
+  chapterAnnotations: EbookAnnotation[];
+  searchHighlight?: string;
   showDivider: boolean;
   onRegisterBlock: (
     chapterIndex: number,
@@ -373,6 +542,11 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
   theme,
   fontSize,
   lineHeight,
+  fontFamily,
+  marginPreset,
+  viewportWidth,
+  chapterAnnotations,
+  searchHighlight,
   showDivider,
   onRegisterBlock,
   onInternalHref,
@@ -399,7 +573,13 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
     };
   }, [chapter.chapter_index, onRegisterBlock]);
 
-  // Mount chapter HTML once into its isolated ShadowRoot
+  const annSignature = useMemo(
+    () =>
+      chapterAnnotations.map((a) => `${a.id}:${a.color}:${a.quote}`).join("|"),
+    [chapterAnnotations]
+  );
+
+  // Mount chapter HTML into its isolated ShadowRoot (sanitized via DOMPurify + saved highlights)
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -412,13 +592,16 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
       theme,
       fontSize,
       lineHeight,
+      fontFamily,
+      marginPreset,
       readMode: "scroll",
-      viewportWidth: 780,
+      viewportWidth,
       viewportHeight: 800,
     });
     const bodyEl = document.createElement("div");
     bodyEl.className = "ebook-body";
-    bodyEl.innerHTML = chapter.html;
+    bodyEl.innerHTML = sanitizeBookChapterHtml(chapter.html);
+    applyBookHighlightsToElement(bodyEl, chapterAnnotations, searchHighlight);
 
     shadow.appendChild(styleEl);
     shadow.appendChild(bodyEl);
@@ -476,9 +659,8 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
       shadow.removeEventListener("contextmenu", onShadowContextMenu);
       styleElRef.current = null;
     };
-    // Intentionally rebuild HTML ONLY when the chapter content itself changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapter.book_id, chapter.chapter_index, chapter.html]);
+  }, [chapter.book_id, chapter.chapter_index, chapter.html, annSignature, searchHighlight]);
 
   // Patch ONLY the <style> element on theme/typography changes — zero scroll reset!
   useEffect(() => {
@@ -489,11 +671,13 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
       theme,
       fontSize,
       lineHeight,
+      fontFamily,
+      marginPreset,
       readMode: "scroll",
-      viewportWidth: 780,
+      viewportWidth,
       viewportHeight: 800,
     });
-  }, [chapter, theme, fontSize, lineHeight]);
+  }, [chapter, theme, fontSize, lineHeight, fontFamily, marginPreset, viewportWidth]);
 
   return (
     <section
@@ -548,10 +732,67 @@ export default function EbookReaderView({
   const [loadingMorePrev, setLoadingMorePrev] = useState(false);
   const [chapterError, setChapterError] = useState<string | null>(null);
   const [tocOpen, setTocOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<BookDrawerTab>("toc");
+  const [typoSheetOpen, setTypoSheetOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
+
+  // Bookshelf search & sort
+  const [shelfQuery, setShelfQuery] = useState("");
+  const [shelfSort, setShelfSort] = useState<ShelfSortKey>("recent");
+
+  // E-book typography preferences (linked to global font by default)
+  const appSettings = useDocRunStore((s) => s.settings);
+  const [bookFontOverride, setBookFontOverride] = useState<EbookFontOverride>(
+    () => {
+      if (typeof localStorage === "undefined") return "global";
+      const saved = localStorage.getItem("docrun_ebook_font_v1");
+      if (
+        saved === "global" ||
+        saved === "serif" ||
+        saved === "sans" ||
+        saved === "kaiti"
+      ) {
+        return saved;
+      }
+      return "global";
+    }
+  );
+  const [bookMargin, setBookMargin] = useState<EbookMarginPreset>(() => {
+    if (typeof localStorage === "undefined") return "normal";
+    const saved = localStorage.getItem("docrun_ebook_margin_v1");
+    if (saved === "compact" || saved === "normal" || saved === "wide") {
+      return saved;
+    }
+    return "normal";
+  });
+  const [bookLineHeight, setBookLineHeight] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return lineHeight;
+    const saved = Number(localStorage.getItem("docrun_ebook_lh_v1"));
+    return Number.isFinite(saved) && saved >= 1.3 && saved <= 2.4
+      ? saved
+      : lineHeight;
+  });
+
+  // In-book bookmarks, annotations & full-text search
+  const [annotationsState, setAnnotationsState] =
+    useState<EbookAnnotationsState>({ bookmarks: [], annotations: [] });
+  const [quoteNoteMode, setQuoteNoteMode] = useState(false);
+  const [quoteNoteDraft, setQuoteNoteDraft] = useState("");
+  const [editingAnnId, setEditingAnnId] = useState<string | null>(null);
+  const [editingAnnNote, setEditingAnnNote] = useState("");
+  const [bookSearchQuery, setBookSearchQuery] = useState("");
+  const [bookSearchHits, setBookSearchHits] = useState<EbookSearchHit[]>([]);
+  const [bookSearchBusy, setBookSearchBusy] = useState(false);
+  const [activeSearchHighlight, setActiveSearchHighlight] = useState("");
+
+  const resolvedBookFontFamily = useMemo(
+    () => resolveEbookFontFamily(bookFontOverride, resolveUiFontStack(appSettings)),
+    [bookFontOverride, appSettings]
+  );
+
   const isEink = theme === "eink" || isEinkEdition();
-  const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
-  const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
+  const einkNavMode = appSettings.einkNavMode;
+  const uiZoom = appSettings.uiZoom;
   const einkPaginated = isEink && einkNavMode === "paginated";
   const wheelCooldownRef = useRef<number>(0);
   const [readMode, setReadMode] = useState<EbookReadMode>(() => {
@@ -704,13 +945,87 @@ export default function EbookReaderView({
     }
   }, [readMode, isEink]);
 
+  // Persist ebook typography preferences
+  useEffect(() => {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("docrun_ebook_font_v1", bookFontOverride);
+      localStorage.setItem("docrun_ebook_margin_v1", bookMargin);
+      localStorage.setItem("docrun_ebook_lh_v1", String(bookLineHeight));
+    }
+  }, [bookFontOverride, bookMargin, bookLineHeight]);
+
+  // Load persisted bookmarks & annotations whenever a book opens
+  useEffect(() => {
+    if (!activeBookId) {
+      setAnnotationsState({ bookmarks: [], annotations: [] });
+      setBookSearchQuery("");
+      setBookSearchHits([]);
+      setActiveSearchHighlight("");
+      setTypoSheetOpen(false);
+      return;
+    }
+    let cancelled = false;
+    void ebookListAnnotations(activeBookId)
+      .then((st) => {
+        if (!cancelled) setAnnotationsState(st);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBookId]);
+
+  const filteredSortedBooks = useMemo(() => {
+    const q = shelfQuery.trim().toLowerCase();
+    const list = q
+      ? books.filter(
+          (b) =>
+            b.title.toLowerCase().includes(q) ||
+            (b.author?.toLowerCase().includes(q) ?? false) ||
+            b.format.toLowerCase().includes(q)
+        )
+      : [...books];
+    if (shelfSort === "title") {
+      list.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+    } else if (shelfSort === "progress") {
+      const pct = (b: EbookBookMeta) =>
+        b.chapter_count > 0
+          ? (b.current_chapter + b.current_progress) / b.chapter_count
+          : 0;
+      list.sort((a, b) => pct(b) - pct(a));
+    } else {
+      list.sort(
+        (a, b) =>
+          (b.last_read_unix || 0) - (a.last_read_unix || 0) ||
+          (b.added_at_unix || 0) - (a.added_at_unix || 0)
+      );
+    }
+    return list;
+  }, [books, shelfQuery, shelfSort]);
+
   // Content-aware E-Ink shelf pagination (grid columns, cover size, and UI zoom all vary).
   const shelfViewportRef = useRef<HTMLDivElement | null>(null);
   const shelfPager = useFitPager(
-    books.length,
+    filteredSortedBooks.length,
     einkPaginated,
     shelfViewportRef,
-    "shelf"
+    `shelf:${shelfQuery}:${shelfSort}`,
+    uiZoom
+  );
+
+  // Android back gesture: close typography sheet / drawer first, then return from the book to the shelf.
+  useBackHandler(
+    activeBook !== null && (tocOpen || typoSheetOpen),
+    () => {
+      setTocOpen(false);
+      setTypoSheetOpen(false);
+    },
+    BackPriority.Panel
+  );
+  useBackHandler(
+    activeBook !== null,
+    () => onSelectBook(null),
+    BackPriority.Content
   );
 
   useEffect(() => {
@@ -1208,12 +1523,25 @@ export default function EbookReaderView({
       chapter: activeChapter,
       theme,
       fontSize,
-      lineHeight,
+      lineHeight: bookLineHeight,
+      fontFamily: resolvedBookFontFamily,
+      marginPreset: bookMargin,
       readMode: "paginated",
       viewportWidth: viewportSize.w,
       viewportHeight: viewportSize.h,
     });
-    shadow.innerHTML = `<style>${css}</style><div class="ebook-body">${activeChapter.html}</div>`;
+    shadow.innerHTML = "";
+    const styleEl = document.createElement("style");
+    styleEl.textContent = css;
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "ebook-body";
+    bodyEl.innerHTML = sanitizeBookChapterHtml(activeChapter.html);
+    const chapAnns = annotationsState.annotations.filter(
+      (a) => a.chapter_index === activeChapter.chapter_index
+    );
+    applyBookHighlightsToElement(bodyEl, chapAnns, activeSearchHighlight);
+    shadow.appendChild(styleEl);
+    shadow.appendChild(bodyEl);
 
     const onShadowClick = (e: Event) => {
       const target = e.target as HTMLElement | null;
@@ -1290,7 +1618,11 @@ export default function EbookReaderView({
     activeChapter,
     theme,
     fontSize,
-    lineHeight,
+    bookLineHeight,
+    resolvedBookFontFamily,
+    bookMargin,
+    annotationsState.annotations,
+    activeSearchHighlight,
     uiZoom,
     viewportSize.w,
     viewportSize.h,
@@ -1592,15 +1924,26 @@ export default function EbookReaderView({
   // --- VIEW 1: BOOKSHELF ---
   if (!activeBook) {
     const displayedBooks = einkPaginated
-      ? books.slice(shelfPager.start, shelfPager.end)
-      : books;
+      ? filteredSortedBooks.slice(shelfPager.start, shelfPager.end)
+      : filteredSortedBooks;
+    const cycleShelfSort = () => {
+      setShelfSort((prev) =>
+        prev === "recent" ? "progress" : prev === "progress" ? "title" : "recent"
+      );
+    };
+    const shelfSortLabel =
+      shelfSort === "recent"
+        ? "最近阅读"
+        : shelfSort === "progress"
+          ? "按进度"
+          : "按书名";
     return (
       <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
-        <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/60 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/60 px-3 py-2.5 sm:px-3.5">
           <div className="flex min-w-0 items-center gap-2">
             <BookOpen className="h-4 w-4 shrink-0 text-emerald-400" />
             <span className="truncate text-xs font-semibold text-slate-200">
-              原生电子书架（{books.length} 本）
+              电子书架（{books.length} 本）
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -1609,17 +1952,51 @@ export default function EbookReaderView({
               type="button"
               disabled={loading}
               onClick={() => void onImportBook()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/30 disabled:opacity-40"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/30 disabled:opacity-40"
             >
               {loading ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <BookPlus className="h-3.5 w-3.5" />
               )}
-              <span>导入 EPUB / AZW3</span>
+              <span>导入图书</span>
             </button>
           </div>
         </div>
+
+        {/* Bookshelf Search & Sort Bar */}
+        {books.length > 0 && (
+          <div className="flex items-center gap-2 border-b border-slate-800/70 bg-slate-950/80 px-3 py-2 sm:px-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+              <input
+                type="text"
+                value={shelfQuery}
+                onChange={(e) => setShelfQuery(e.target.value)}
+                placeholder="搜索书名、作者或格式..."
+                className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              />
+              {shelfQuery && (
+                <button
+                  type="button"
+                  onClick={() => setShelfQuery("")}
+                  className="rounded p-0.5 text-slate-400 hover:text-slate-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={cycleShelfSort}
+              className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300"
+              title="切换书架排序方式"
+            >
+              <ArrowUpDown className="h-3 w-3" />
+              <span>{shelfSortLabel}</span>
+            </button>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
@@ -1632,10 +2009,10 @@ export default function EbookReaderView({
             wheelCooldownRef.current = now;
             shelfPager.step(e.deltaY > 0 ? 1 : -1);
           }}
-          className={`flex-1 ${
+          className={`min-h-0 flex-1 ${
             einkPaginated
-              ? `overflow-hidden py-3.5 ${shelfPager.paged ? "px-10" : "px-3.5"}`
-              : "overflow-y-auto p-3.5"
+              ? `overflow-hidden py-3 ${filteredSortedBooks.length > 1 ? "px-3 sm:px-10" : "px-3"}`
+              : "overflow-y-auto p-3 sm:p-3.5"
           }`}
         >
           {books.length === 0 ? (
@@ -1649,7 +2026,7 @@ export default function EbookReaderView({
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
                 {isEink
                   ? "水墨翻页模式：保留 EPUB / AZW3 / MOBI 原版排版，无动画、无滚动残影，支持点击边缘、音量键与方向键瞬时翻页。"
-                  : "直接保留 EPUB / AZW3 / MOBI 原文件与原书 CSS 排版，按章瞬间加载，支持跨章节无缝连续滚动、自动滚屏、左右翻页、进度续读和划词摘录到笔记。"}
+                  : "直接保留 EPUB / AZW3 / MOBI 原文件与原书 CSS 排版，按章瞬间加载，支持跨章节无缝连续滚动、书签批注、书内全文搜索和划词摘录到笔记。"}
               </p>
               <button
                 type="button"
@@ -1660,6 +2037,10 @@ export default function EbookReaderView({
                 <BookPlus className="h-4 w-4" />
                 <span>选择电子书导入</span>
               </button>
+            </div>
+          ) : filteredSortedBooks.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-500">
+              未找到匹配 “{shelfQuery}” 的图书
             </div>
           ) : (
             <div
@@ -1744,6 +2125,9 @@ export default function EbookReaderView({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (!window.confirm(`确定将《${book.title}》移出书架吗？`)) {
+                          return;
+                        }
                         for (const key of Array.from(chapterCacheRef.current.keys())) {
                           if (key.startsWith(`${book.id}:`)) {
                             chapterCacheRef.current.delete(key);
@@ -1753,7 +2137,7 @@ export default function EbookReaderView({
                           .then(() => onRefreshBooks())
                           .catch(() => {});
                       }}
-                      className="absolute right-1.5 top-1.5 rounded-md bg-black/60 p-1 text-slate-300 opacity-0 backdrop-blur-sm transition hover:bg-rose-500/80 hover:text-white group-hover:opacity-100"
+                      className="absolute right-1.5 top-1.5 rounded-md bg-black/60 p-1.5 text-slate-300 opacity-80 backdrop-blur-sm transition hover:bg-rose-500/80 hover:text-white sm:p-1 sm:opacity-0 sm:group-hover:opacity-100"
                       title="移出书架"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -1773,13 +2157,13 @@ export default function EbookReaderView({
           />
         )}
         </div>
-        {einkPaginated && shelfPager.paged && (
-          <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
+        {einkPaginated && filteredSortedBooks.length > 0 && (
+          <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-200">
             <button
               type="button"
               disabled={!shelfPager.canPrev}
               onClick={shelfPager.prev}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+              className="inline-flex min-h-[34px] items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
               <span>上一页</span>
@@ -1791,7 +2175,7 @@ export default function EbookReaderView({
               type="button"
               disabled={!shelfPager.canNext}
               onClick={shelfPager.next}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
+              className="inline-flex min-h-[34px] items-center gap-1 rounded border border-slate-700 px-3 py-1 font-medium disabled:opacity-35"
             >
               <span>下一页</span>
               <ChevronRight className="h-3.5 w-3.5" />
@@ -1809,28 +2193,130 @@ export default function EbookReaderView({
     loadedChapters[loadedChapters.length - 1]?.chapter_index ?? curIdx;
   const pal = THEME_BOOK_COLORS[theme] ?? THEME_BOOK_COLORS.light;
 
+  const currentProgressRatio =
+    readMode === "paginated"
+      ? pageInfo.total <= 1
+        ? 0
+        : (pageInfo.page - 1) / (pageInfo.total - 1)
+      : scrollPct / 100;
+
+  const existingBookmarkHere = annotationsState.bookmarks.find(
+    (b) =>
+      b.chapter_index === curIdx &&
+      Math.abs(b.progress - currentProgressRatio) < 0.05
+  );
+
+  const handleToggleCurrentBookmark = async () => {
+    if (!activeBook) return;
+    try {
+      if (existingBookmarkHere) {
+        const next = await ebookDeleteBookmark(
+          activeBook.id,
+          existingBookmarkHere.id
+        );
+        setAnnotationsState(next);
+      } else {
+        const excerpt =
+          selectedQuote ||
+          activeChapter?.title ||
+          `第 ${curIdx + 1} 章 (${Math.round(currentProgressRatio * 100)}%)`;
+        const next = await ebookAddBookmark({
+          bookId: activeBook.id,
+          chapterIndex: curIdx,
+          chapterTitle: activeChapter?.title || `第 ${curIdx + 1} 章`,
+          progress: currentProgressRatio,
+          excerpt,
+        });
+        setAnnotationsState(next);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSaveBookHighlight = async (
+    color: "amber" | "sky" | "emerald" | "rose",
+    noteText = "",
+    alsoQuoteToNote = false
+  ) => {
+    if (!activeBook || !selectedQuote.trim()) return;
+    const quote = selectedQuote.trim();
+    const chapTitle = activeChapter?.title || `第 ${curIdx + 1} 章`;
+    try {
+      const next = await ebookAddAnnotation({
+        bookId: activeBook.id,
+        chapterIndex: curIdx,
+        chapterTitle: chapTitle,
+        quote,
+        note: noteText.trim(),
+        color,
+      });
+      setAnnotationsState(next);
+    } catch {
+      // ignore
+    }
+    if (alsoQuoteToNote) {
+      const noteLine = noteText.trim() ? `\n> 批注：${noteText.trim()}` : "";
+      const citation = `\n> ${quote.replace(/\n+/g, "\n> ")}${noteLine}\n> —— 《${activeBook.title}》· ${chapTitle}\n`;
+      onAppendQuoteToNote(citation);
+    }
+    setSelectedQuote("");
+    setQuoteNoteMode(false);
+    setQuoteNoteDraft("");
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const handleRunBookSearch = async () => {
+    if (!activeBook || !bookSearchQuery.trim()) {
+      setBookSearchHits([]);
+      setActiveSearchHighlight("");
+      return;
+    }
+    setBookSearchBusy(true);
+    try {
+      const hits = await ebookSearchText(activeBook.id, bookSearchQuery.trim());
+      setBookSearchHits(hits);
+    } catch {
+      setBookSearchHits([]);
+    } finally {
+      setBookSearchBusy(false);
+    }
+  };
+
+  const openDrawer = (tab: BookDrawerTab) => {
+    setTypoSheetOpen(false);
+    setDrawerTab(tab);
+    setTocOpen(true);
+  };
+
+  const totalBookmarksAndNotes =
+    annotationsState.bookmarks.length + annotationsState.annotations.length;
+
   return (
     <div className="docrun-view-enter relative flex min-h-0 flex-1 flex-col bg-slate-950">
-      {/* Top Book Control Bar (Tap center on mobile/E-Ink to toggle 100% fullscreen immersive reading) */}
+      {/* Top Book Control Bar: Uncluttered on Mobile (Back + Full Title + Bookmark + Search + Aa), Rich on Desktop */}
       <div
         className={`${
           chromeHidden ? "hidden lg:flex" : "flex"
-        } items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px]`}
+        } items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/85 px-2.5 py-1.5 text-[11px]`}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <button
             type="button"
             onClick={() => onSelectBook(null)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300"
+            className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300 lg:min-h-0"
+            title="返回书架"
           >
-            <ArrowLeft className="h-3 w-3" />
-            <span>书架</span>
+            <ArrowLeft className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+            <span className="hidden sm:inline">书架</span>
           </button>
           <button
             type="button"
-            onClick={() => setTocOpen((v) => !v)}
-            className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 transition ${
-              tocOpen
+            onClick={() =>
+              tocOpen && drawerTab === "toc" ? setTocOpen(false) : openDrawer("toc")
+            }
+            className={`hidden shrink-0 items-center gap-1 rounded-md border px-2 py-1 transition lg:inline-flex ${
+              tocOpen && drawerTab === "toc"
                 ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
                 : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-sky-500/40"
             }`}
@@ -1840,7 +2326,7 @@ export default function EbookReaderView({
             <span>目录</span>
           </button>
           <span
-            className="min-w-0 truncate font-medium text-slate-200"
+            className="min-w-0 flex-1 truncate text-xs font-medium text-slate-200 lg:text-[11px]"
             title={`${activeBook.title} · ${activeChapter?.title ?? ""}`}
           >
             {activeChapter?.title || activeBook.title}
@@ -1848,23 +2334,78 @@ export default function EbookReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {selectedQuote && (
-            <button
-              type="button"
-              onClick={() => {
-                const citation = `\n> ${selectedQuote.replace(/\n+/g, "\n> ")}\n> —— 《${activeBook.title}》· ${activeChapter?.title ?? `第 ${curIdx + 1} 章`}\n`;
-                onAppendQuoteToNote(citation);
-                setSelectedQuote("");
-              }}
-              className="docrun-menu-pop inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-emerald-300 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500/30"
-              title="将当前选中的书摘插入正在编辑的笔记"
-            >
-              <Quote className="h-3 w-3" />
-              <span>摘录到笔记</span>
-            </button>
-          )}
+          {/* Quick Bookmark Toggle */}
+          <button
+            type="button"
+            onClick={() => void handleToggleCurrentBookmark()}
+            className={`inline-flex min-h-[32px] items-center justify-center rounded-md border px-2 py-1 transition lg:min-h-0 ${
+              existingBookmarkHere
+                ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-amber-500/40 hover:text-amber-300"
+            }`}
+            title={existingBookmarkHere ? "移除当前位置书签" : "在此位置添加书签"}
+          >
+            {existingBookmarkHere ? (
+              <BookmarkCheck className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+            ) : (
+              <Bookmark className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+            )}
+          </button>
+
+          {/* In-Book Search */}
+          <button
+            type="button"
+            onClick={() => openDrawer("search")}
+            className={`inline-flex min-h-[32px] items-center justify-center rounded-md border px-2 py-1 transition lg:min-h-0 ${
+              tocOpen && drawerTab === "search"
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+            }`}
+            title="书内全文搜索"
+          >
+            <Search className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+          </button>
+
+          {/* Desktop Annotations shortcut */}
+          <button
+            type="button"
+            onClick={() => openDrawer("annotations")}
+            className={`hidden shrink-0 items-center gap-1 rounded-md border px-2 py-1 transition lg:inline-flex ${
+              tocOpen && drawerTab === "annotations"
+                ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-amber-500/40"
+            }`}
+            title="书签与高亮批注"
+          >
+            <span>批注</span>
+            {totalBookmarksAndNotes > 0 && (
+              <span className="rounded-full bg-amber-500/25 px-1 font-mono text-[10px] text-amber-300">
+                {totalBookmarksAndNotes}
+              </span>
+            )}
+          </button>
+
+          {/* Typography & Reading Mode Sheet Trigger */}
+          <button
+            type="button"
+            onClick={() => {
+              setTocOpen(false);
+              setTypoSheetOpen((v) => !v);
+            }}
+            className={`inline-flex min-h-[32px] items-center gap-1 rounded-md border px-2 py-1 font-medium transition lg:min-h-0 ${
+              typoSheetOpen
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+            }`}
+            title="排版、字体、边距与阅读模式设置"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+            <span>Aa</span>
+          </button>
+
+          {/* Desktop Auto-scroll & Scroll/Paginated Direct Toggles */}
           {readMode === "scroll" && !isNoMotionMode() && (
-            <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
+            <div className="hidden items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 lg:flex">
               <button
                 type="button"
                 onClick={() => setAutoScrollOn((v) => !v)}
@@ -1906,58 +2447,41 @@ export default function EbookReaderView({
               )}
             </div>
           )}
-          {onFontSizeChange && (
-            <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 lg:hidden">
-              <button
-                type="button"
-                onClick={() => onFontSizeChange(Math.max(12, fontSize - 1))}
-                className="rounded px-1.5 py-0.5 text-slate-300"
-                title="减小字号"
-              >
-                A-
-              </button>
-              <button
-                type="button"
-                onClick={() => onFontSizeChange(Math.min(26, fontSize + 1))}
-                className="rounded px-1.5 py-0.5 text-slate-300"
-                title="增大字号"
-              >
-                A+
-              </button>
-            </div>
-          )}
-          {isEink ? (
-            <EinkNavModeToggle compact />
-          ) : (
-            <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
-              <button
-                type="button"
-                onClick={() => setReadMode("scroll")}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
-                  readMode === "scroll"
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-                title="跨章节上下无缝连续滚动阅读"
-              >
-                <ScrollText className="h-3 w-3" />
-                <span>滚动</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setReadMode("paginated")}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
-                  readMode === "paginated"
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-                title="左右分栏翻页阅读（支持点击边缘、滑动或方向键）"
-              >
-                <Columns2 className="h-3 w-3" />
-                <span>翻页</span>
-              </button>
-            </div>
-          )}
+
+          <div className="hidden lg:flex">
+            {isEink ? (
+              <EinkNavModeToggle compact />
+            ) : (
+              <div className="flex items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setReadMode("scroll")}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                    readMode === "scroll"
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="跨章节上下无缝连续滚动阅读"
+                >
+                  <ScrollText className="h-3 w-3" />
+                  <span>滚动</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReadMode("paginated")}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                    readMode === "paginated"
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="左右分栏翻页阅读（支持点击边缘、滑动或方向键）"
+                >
+                  <Columns2 className="h-3 w-3" />
+                  <span>翻页</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1994,7 +2518,6 @@ export default function EbookReaderView({
               handleTurnPage(delta > 0 ? 1 : -1);
               return;
             }
-            // Scrolling up right at top seamlessly pulls in the previous chapter
             if (e.deltaY < 0 && e.currentTarget.scrollTop <= 24) {
               void prependPrevChapter();
             }
@@ -2022,13 +2545,16 @@ export default function EbookReaderView({
                 handleTurnPage(dx < 0 ? 1 : -1);
               }
             } else if (dy > 48 && e.currentTarget.scrollTop <= 24) {
-              // Pull-down gesture at top of chapter seamlessly loads previous chapter
               void prependPrevChapter();
             }
           }}
           onClick={(e) => {
             if ((e.target as HTMLElement)?.closest?.("button, a")) return;
             if (selectedQuote) return;
+            if (typoSheetOpen) {
+              setTypoSheetOpen(false);
+              return;
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
             if (readMode === "paginated") {
@@ -2060,7 +2586,6 @@ export default function EbookReaderView({
         >
           {readMode === "scroll" ? (
             <>
-              {/* Subtle top pull-in trigger when started mid-book */}
               {firstLoadedIdx > 0 && (
                 <div className="mx-auto flex max-w-[780px] justify-center pt-3">
                   <button
@@ -2087,14 +2612,20 @@ export default function EbookReaderView({
                 </div>
               )}
 
-              {/* Seamless Multi-Chapter Continuous Stream */}
               {loadedChapters.map((chap, idx) => (
                 <EbookScrollChapterBlock
                   key={`${chap.book_id}:${chap.chapter_index}`}
                   chapter={chap}
                   theme={theme}
                   fontSize={fontSize}
-                  lineHeight={lineHeight}
+                  lineHeight={bookLineHeight}
+                  fontFamily={resolvedBookFontFamily}
+                  marginPreset={bookMargin}
+                  viewportWidth={viewportSize.w}
+                  chapterAnnotations={annotationsState.annotations.filter(
+                    (a) => a.chapter_index === chap.chapter_index
+                  )}
+                  searchHighlight={activeSearchHighlight}
                   showDivider={idx > 0}
                   onRegisterBlock={registerScrollBlock}
                   onInternalHref={handleInternalHref}
@@ -2102,7 +2633,6 @@ export default function EbookReaderView({
                 />
               ))}
 
-              {/* Seamless bottom status / auto-append footer */}
               {loadedChapters.length > 0 && (
                 <div
                   className="mx-auto flex max-w-[780px] items-center justify-center gap-2 px-5 pb-14 pt-4 text-xs"
@@ -2138,7 +2668,7 @@ export default function EbookReaderView({
           )}
         </div>
 
-        {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink Paginated Mode */}
+        {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink Paginated Mode (tablet/desktop only) */}
         {einkPaginated && (
           <EinkSidePageButtons
             canPrev={curIdx > 0 || pageInfo.page > 1}
@@ -2151,11 +2681,341 @@ export default function EbookReaderView({
           />
         )}
 
+        {/* Mobile-Safe Bottom Floating Selection Bar (In-Book Highlight / Note / Quote to Markdown) */}
+        {selectedQuote && (
+          <div className="docrun-popover absolute inset-x-2 bottom-2 z-30 mx-auto max-w-lg rounded-2xl border border-slate-700/90 p-2.5 shadow-xl backdrop-blur">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {(
+                  [
+                    ["amber", "bg-amber-400", "琥珀黄高亮"],
+                    ["sky", "bg-sky-400", "天空蓝高亮"],
+                    ["emerald", "bg-emerald-400", "翡翠绿高亮"],
+                    ["rose", "bg-rose-400", "玫瑰红高亮"],
+                  ] as const
+                ).map(([color, dot, label]) => (
+                  <button
+                    key={color}
+                    type="button"
+                    onClick={() => void handleSaveBookHighlight(color, "", false)}
+                    className={`h-6 w-6 rounded-full ${dot} ring-2 ring-transparent transition hover:scale-110 active:ring-white`}
+                    title={label}
+                  />
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setQuoteNoteMode((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 py-1.5 font-medium text-amber-300 ring-1 ring-amber-500/35 hover:bg-amber-500/25"
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                  <span>写批注</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveBookHighlight("amber", "", true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                >
+                  <Quote className="h-3.5 w-3.5" />
+                  <span>摘录笔记</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedQuote("");
+                    setQuoteNoteMode(false);
+                    setQuoteNoteDraft("");
+                  }}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                  title="取消选择"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            {quoteNoteMode && (
+              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800 pt-2">
+                <input
+                  type="text"
+                  autoFocus
+                  value={quoteNoteDraft}
+                  onChange={(e) => setQuoteNoteDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Enter") {
+                      void handleSaveBookHighlight("amber", quoteNoteDraft, false);
+                    } else if (e.key === "Escape") {
+                      setQuoteNoteMode(false);
+                    }
+                  }}
+                  placeholder="写下这段书摘的批注想法..."
+                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSaveBookHighlight("amber", quoteNoteDraft, false)
+                  }
+                  className="shrink-0 rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSaveBookHighlight("amber", quoteNoteDraft, true)
+                  }
+                  className="shrink-0 rounded-lg bg-emerald-500/20 px-2.5 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                >
+                  存并摘录
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Typography & Layout Bottom Sheet (Mobile-First, Zero Cramping) */}
+        {typoSheetOpen && (
+          <div
+            className={`absolute inset-0 z-30 flex items-end justify-center ${
+              isEink ? "bg-transparent" : "bg-black/40"
+            }`}
+            onClick={() => setTypoSheetOpen(false)}
+          >
+            <div
+              className="docrun-popover w-full max-w-lg rounded-t-2xl border-t border-slate-700/80 p-4 text-xs shadow-2xl sm:mb-4 sm:rounded-2xl sm:border"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <span className="font-semibold text-slate-100">
+                  电子书排版与阅读设置
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTypoSheetOpen(false)}
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                {/* Font size */}
+                {onFontSizeChange && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-400">字号大小</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onFontSizeChange(Math.max(12, fontSize - 1))}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+                      >
+                        A-
+                      </button>
+                      <span className="w-10 text-center font-mono text-slate-200">
+                        {fontSize}px
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onFontSizeChange(Math.min(28, fontSize + 1))}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+                      >
+                        A+
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Line height */}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">行距</span>
+                  <div className="flex items-center gap-1.5">
+                    {[1.5, 1.75, 2.0, 2.2].map((lh) => (
+                      <button
+                        key={lh}
+                        type="button"
+                        onClick={() => setBookLineHeight(lh)}
+                        className={`rounded-lg border px-2.5 py-1 font-mono transition ${
+                          Math.abs(bookLineHeight - lh) < 0.05
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {lh}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Page margins */}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">页边距</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ["compact", "紧凑"],
+                        ["normal", "适中"],
+                        ["wide", "宽留白"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setBookMargin(id)}
+                        className={`rounded-lg border px-2.5 py-1 transition ${
+                          bookMargin === id
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Font family (defaults to Global Font setting!) */}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">正文字体</span>
+                  <div className="grid grid-cols-4 gap-1">
+                    {(
+                      [
+                        ["global", "全局"],
+                        ["serif", "宋体"],
+                        ["sans", "黑体"],
+                        ["kaiti", "楷体"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setBookFontOverride(id)}
+                        className={`rounded-lg border px-2 py-1 transition ${
+                          bookFontOverride === id
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Reading Mode + Auto-scroll */}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">翻页方式</span>
+                  {isEink ? (
+                    <EinkNavModeToggle compact />
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setReadMode("scroll")}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 transition ${
+                          readMode === "scroll"
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400"
+                        }`}
+                      >
+                        <ScrollText className="h-3.5 w-3.5" />
+                        <span>连续滚动</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReadMode("paginated")}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 transition ${
+                          readMode === "paginated"
+                            ? "border-sky-500/60 bg-sky-500/20 text-sky-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400"
+                        }`}
+                      >
+                        <Columns2 className="h-3.5 w-3.5" />
+                        <span>左右翻页</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {readMode === "scroll" && !isNoMotionMode() && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-slate-400">自动滚屏</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setAutoScrollOn((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 ${
+                          autoScrollOn
+                            ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-300"
+                            : "border-slate-800 bg-slate-950/70 text-slate-300"
+                        }`}
+                      >
+                        {autoScrollOn ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                        <span>{autoScrollOn ? "暂停" : "开启"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAutoScrollSpeed((s) =>
+                            s >= 140 ? 28 : s >= 96 ? 140 : s >= 64 ? 96 : s >= 48 ? 64 : 48
+                          )
+                        }
+                        className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-slate-300"
+                      >
+                        {autoScrollSpeed <= 32
+                          ? "慢"
+                          : autoScrollSpeed <= 54
+                            ? "1x"
+                            : autoScrollSpeed <= 72
+                              ? "1.5x"
+                              : autoScrollSpeed <= 104
+                                ? "2x"
+                                : "3x"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Quick Jump Row */}
+                <div className="grid grid-cols-3 gap-2 border-t border-slate-800 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => openDrawer("toc")}
+                    className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 py-2 text-slate-200 hover:border-sky-500/40"
+                  >
+                    <ListTree className="h-3.5 w-3.5 text-sky-400" />
+                    <span>目录</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDrawer("annotations")}
+                    className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 py-2 text-slate-200 hover:border-amber-500/40"
+                  >
+                    <Bookmark className="h-3.5 w-3.5 text-amber-400" />
+                    <span>批注 ({totalBookmarksAndNotes})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDrawer("search")}
+                    className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 py-2 text-slate-200 hover:border-emerald-500/40"
+                  >
+                    <Search className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>书内搜索</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Non-destructive Loading Overlay */}
         {chapterLoading && (
           <div
-            className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center backdrop-blur-[1px]"
-            style={{ backgroundColor: `${pal.bg}cc` }}
+            className={`pointer-events-none absolute inset-0 z-20 flex items-center justify-center ${
+              isEink ? "" : "backdrop-blur-[1px]"
+            }`}
+            style={{ backgroundColor: isEink ? pal.bg : `${pal.bg}cc` }}
           >
             <div className="inline-flex items-center gap-2 rounded-xl border border-slate-700/60 bg-slate-900/90 px-3.5 py-2 text-xs text-slate-200 shadow-lg">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
@@ -2164,14 +3024,20 @@ export default function EbookReaderView({
           </div>
         )}
 
-        {/* Chapter TOC Slide-Over Drawer */}
+        {/* 3-Tab Book Drawer: TOC | Bookmarks & Highlights | In-Book Full-Text Search */}
         {tocOpen && (
           <div
-            className="absolute inset-0 z-30 flex bg-black/45 backdrop-blur-[1px]"
+            className={`absolute inset-0 z-30 flex ${
+              isEink ? "bg-transparent" : "bg-black/45 backdrop-blur-[1px]"
+            }`}
             onClick={() => setTocOpen(false)}
           >
             <div
-              className="docrun-popover flex h-full w-72 max-w-[82%] flex-col border-r border-slate-700/80 shadow-2xl"
+              className={`docrun-popover flex h-full w-80 max-w-[88%] flex-col ${
+                isEink
+                  ? "border-r-2 border-slate-700 bg-slate-950"
+                  : "border-r border-slate-700/80 shadow-2xl"
+              }`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2.5">
@@ -2188,34 +3054,352 @@ export default function EbookReaderView({
                   onClick={() => setTocOpen(false)}
                   className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="flex-1 overflow-y-auto p-1.5">
-                {activeBook.toc.map((entry) => {
-                  const active = entry.index === curIdx;
-                  return (
-                    <button
-                      key={`${entry.index}-${entry.href}`}
-                      type="button"
-                      onClick={() => {
-                        setTocOpen(false);
-                        void loadChapter(activeBook, entry.index, 0);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
-                        active
-                          ? "bg-sky-500/20 font-medium text-sky-300"
-                          : "text-slate-300 hover:bg-slate-800/70"
-                      }`}
-                    >
-                      <span className="truncate">{entry.title}</span>
-                      <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                        {entry.index + 1}
-                      </span>
-                    </button>
-                  );
-                })}
+
+              {/* Drawer Tab Switcher */}
+              <div className="grid grid-cols-3 gap-1 border-b border-slate-800 bg-slate-900/60 p-1.5 text-[11px]">
+                {(
+                  [
+                    ["toc", "目录"],
+                    ["annotations", `批注 (${totalBookmarksAndNotes})`],
+                    ["search", "搜索"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setDrawerTab(id)}
+                    className={`rounded-md py-1.5 font-medium transition ${
+                      drawerTab === id
+                        ? "bg-sky-500/20 text-sky-300"
+                        : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
+
+              {drawerTab === "toc" ? (
+                <div className="flex-1 overflow-y-auto p-1.5">
+                  {activeBook.toc.map((entry) => {
+                    const active = entry.index === curIdx;
+                    return (
+                      <button
+                        key={`${entry.index}-${entry.href}`}
+                        type="button"
+                        onClick={() => {
+                          setTocOpen(false);
+                          void loadChapter(activeBook, entry.index, 0);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                          active
+                            ? "bg-sky-500/20 font-medium text-sky-300"
+                            : "text-slate-300 hover:bg-slate-800/70"
+                        }`}
+                      >
+                        <span className="truncate">{entry.title}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                          {entry.index + 1}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : drawerTab === "annotations" ? (
+                <div className="flex-1 space-y-4 overflow-y-auto p-3 text-xs">
+                  {/* Bookmarks Section */}
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-slate-400">
+                      <span>书签 ({annotationsState.bookmarks.length})</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleCurrentBookmark()}
+                        className="text-amber-300 hover:underline"
+                      >
+                        {existingBookmarkHere ? "移除当前书签" : "+ 标记当前位置"}
+                      </button>
+                    </div>
+                    {annotationsState.bookmarks.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-slate-800 py-3 text-center text-[11px] text-slate-500">
+                        暂无书签，点右上角书签图标即可记录阅读位置
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {annotationsState.bookmarks.map((bm) => (
+                          <div
+                            key={bm.id}
+                            className="flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 p-2.5"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTocOpen(false);
+                                void loadChapter(
+                                  activeBook,
+                                  bm.chapter_index,
+                                  bm.progress
+                                );
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="truncate font-medium text-amber-200">
+                                {bm.chapter_title || `第 ${bm.chapter_index + 1} 章`}
+                              </div>
+                              <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">
+                                {bm.excerpt} · {Math.round(bm.progress * 100)}%
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void ebookDeleteBookmark(activeBook.id, bm.id)
+                                  .then(setAnnotationsState)
+                                  .catch(() => {})
+                              }
+                              className="shrink-0 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                              title="删除书签"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Highlights & Notes Section */}
+                  <div>
+                    <div className="mb-2 text-[11px] font-semibold text-slate-400">
+                      书内高亮与批注 ({annotationsState.annotations.length})
+                    </div>
+                    {annotationsState.annotations.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-slate-800 py-3 text-center text-[11px] text-slate-500">
+                        在正文中选中文字，即可一键划线、写批注或摘录到笔记
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {annotationsState.annotations.map((ann) => (
+                          <div
+                            key={ann.id}
+                            className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTocOpen(false);
+                                void loadChapter(activeBook, ann.chapter_index, 0);
+                              }}
+                              className="block w-full text-left"
+                            >
+                              <div className="mb-1 flex items-center gap-1.5 text-[10px] text-slate-500">
+                                <span
+                                  className={`h-2 w-2 rounded-full ${
+                                    ann.color === "sky"
+                                      ? "bg-sky-400"
+                                      : ann.color === "emerald"
+                                        ? "bg-emerald-400"
+                                        : ann.color === "rose"
+                                          ? "bg-rose-400"
+                                          : "bg-amber-400"
+                                  }`}
+                                />
+                                <span className="truncate">
+                                  {ann.chapter_title || `第 ${ann.chapter_index + 1} 章`}
+                                </span>
+                              </div>
+                              <div className="line-clamp-3 leading-relaxed text-slate-200">
+                                “{ann.quote}”
+                              </div>
+                            </button>
+
+                            {editingAnnId === ann.id ? (
+                              <div className="mt-2 flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingAnnNote}
+                                  onChange={(e) => setEditingAnnNote(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.nativeEvent.isComposing) return;
+                                    if (e.key === "Enter") {
+                                      void ebookUpdateAnnotationNote(
+                                        activeBook.id,
+                                        ann.id,
+                                        editingAnnNote
+                                      )
+                                        .then((st) => {
+                                          setAnnotationsState(st);
+                                          setEditingAnnId(null);
+                                        })
+                                        .catch(() => {});
+                                    } else if (e.key === "Escape") {
+                                      setEditingAnnId(null);
+                                    }
+                                  }}
+                                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 focus:border-sky-500 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void ebookUpdateAnnotationNote(
+                                      activeBook.id,
+                                      ann.id,
+                                      editingAnnNote
+                                    )
+                                      .then((st) => {
+                                        setAnnotationsState(st);
+                                        setEditingAnnId(null);
+                                      })
+                                      .catch(() => {})
+                                  }
+                                  className="rounded bg-sky-500/20 p-1 text-sky-300"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              ann.note && (
+                                <p className="mt-1.5 rounded bg-slate-950/70 px-2 py-1 text-[11px] text-amber-200/90">
+                                  {ann.note}
+                                </p>
+                              )
+                            )}
+
+                            <div className="mt-2 flex items-center justify-end gap-2 text-[10px] text-slate-400">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingAnnId(ann.id);
+                                  setEditingAnnNote(ann.note);
+                                }}
+                                className="inline-flex items-center gap-0.5 hover:text-sky-300"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>批注</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const noteLine = ann.note
+                                    ? `\n> 批注：${ann.note}`
+                                    : "";
+                                  onAppendQuoteToNote(
+                                    `\n> ${ann.quote.replace(/\n+/g, "\n> ")}${noteLine}\n> —— 《${activeBook.title}》· ${ann.chapter_title || `第 ${ann.chapter_index + 1} 章`}\n`
+                                  );
+                                }}
+                                className="inline-flex items-center gap-0.5 hover:text-emerald-300"
+                              >
+                                <Quote className="h-3 w-3" />
+                                <span>摘录</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void ebookDeleteAnnotation(activeBook.id, ann.id)
+                                    .then(setAnnotationsState)
+                                    .catch(() => {})
+                                }
+                                className="inline-flex items-center gap-0.5 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>删除</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                /* In-Book Full-Text Search Tab */
+                <div className="flex min-h-0 flex-1 flex-col">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleRunBookSearch();
+                    }}
+                    className="flex items-center gap-1.5 border-b border-slate-800 p-2.5"
+                  >
+                    <input
+                      type="text"
+                      value={bookSearchQuery}
+                      onChange={(e) => setBookSearchQuery(e.target.value)}
+                      placeholder="输入关键词检索全书章节..."
+                      className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={bookSearchBusy || !bookSearchQuery.trim()}
+                      className="shrink-0 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 disabled:opacity-40"
+                    >
+                      {bookSearchBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        "搜索"
+                      )}
+                    </button>
+                  </form>
+                  <div className="flex-1 overflow-y-auto p-2 text-xs">
+                    {activeSearchHighlight && (
+                      <div className="mb-2 flex items-center justify-between rounded-md bg-amber-500/15 px-2.5 py-1 text-[11px] text-amber-200">
+                        <span className="truncate">
+                          高亮关键词：{activeSearchHighlight}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveSearchHighlight("")}
+                          className="shrink-0 text-amber-300 underline"
+                        >
+                          清除
+                        </button>
+                      </div>
+                    )}
+                    {bookSearchHits.length === 0 ? (
+                      <div className="py-10 text-center text-[11px] text-slate-500">
+                        {bookSearchBusy
+                          ? "正在扫描全书章节..."
+                          : bookSearchQuery.trim()
+                            ? "未找到匹配的章节内容，点击「搜索」执行检索"
+                            : "支持中英文跨章节全文检索"}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="px-1 text-[10px] text-slate-500">
+                          共在 {bookSearchHits.length} 个章节中找到匹配
+                        </div>
+                        {bookSearchHits.map((hit) => (
+                          <button
+                            key={hit.chapter_index}
+                            type="button"
+                            onClick={() => {
+                              setActiveSearchHighlight(bookSearchQuery.trim());
+                              setTocOpen(false);
+                              void loadChapter(activeBook, hit.chapter_index, 0);
+                            }}
+                            className="block w-full rounded-lg border border-slate-800 bg-slate-900/70 p-2.5 text-left transition hover:border-sky-500/40"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-medium text-sky-300">
+                                {hit.chapter_title || `第 ${hit.chapter_index + 1} 章`}
+                              </span>
+                              <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                                {hit.match_count} 处
+                              </span>
+                            </div>
+                            <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                              {hit.snippet}
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2225,13 +3409,13 @@ export default function EbookReaderView({
       <div
         className={`${
           chromeHidden ? "hidden lg:flex" : "flex"
-        } items-center justify-between border-t border-slate-800/80 bg-slate-900/85 px-3 py-1.5 text-[11px] text-slate-400`}
+        } items-center justify-between border-t border-slate-800/80 bg-slate-900/85 px-2.5 py-1.5 text-[11px] text-slate-400`}
       >
         <button
           type="button"
           disabled={chapterLoading || (readMode === "scroll" && curIdx <= 0)}
           onClick={() => handleTurnPage(-1)}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35"
+          className="inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35 lg:min-h-0"
         >
           <ChevronLeft className="h-3.5 w-3.5" />
           <span>{readMode === "paginated" ? "上一页" : "上一章"}</span>
@@ -2239,15 +3423,19 @@ export default function EbookReaderView({
 
         <button
           type="button"
-          onClick={() => setTocOpen((v) => !v)}
-          className="rounded-md px-2 py-0.5 font-mono text-[11px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+          onClick={() => openDrawer("toc")}
+          className="inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 font-mono text-[11px] text-slate-300 transition hover:bg-slate-800 hover:text-slate-100 lg:min-h-0"
+          title="点击打开章节目录 / 书签 / 搜索"
         >
-          第 {curIdx + 1} / {activeBook.chapter_count} 章
-          {readMode === "paginated" && pageInfo.total > 1
-            ? ` · ${pageInfo.page}/${pageInfo.total} 页`
-            : readMode === "scroll"
-              ? ` · ${scrollPct}%`
-              : ""}
+          <ListTree className="h-3 w-3 text-sky-400 lg:hidden" />
+          <span>
+            {curIdx + 1}/{activeBook.chapter_count} 章
+            {readMode === "paginated" && pageInfo.total > 1
+              ? ` · ${pageInfo.page}/${pageInfo.total}`
+              : readMode === "scroll"
+                ? ` · ${scrollPct}%`
+                : ""}
+          </span>
         </button>
 
         <button
@@ -2257,7 +3445,7 @@ export default function EbookReaderView({
             (readMode === "scroll" && curIdx >= activeBook.chapter_count - 1)
           }
           onClick={() => handleTurnPage(1)}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35"
+          className="inline-flex min-h-[34px] items-center gap-1 rounded-md px-2.5 py-1 text-slate-300 transition hover:bg-slate-800 disabled:opacity-35 lg:min-h-0"
         >
           <span>{readMode === "paginated" ? "下一页" : "下一章"}</span>
           <ChevronRight className="h-3.5 w-3.5" />

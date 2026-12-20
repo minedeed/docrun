@@ -21,9 +21,9 @@ pub use large_file::{
     LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult,
 };
 pub use tools::{
-    create_vault_backup, delete_vault_backup, empty_trash, git_vault_init, git_vault_status,
-    git_vault_sync, list_note_history, list_trash_items, list_vault_backups, move_to_trash,
-    purge_trash_item, read_note_revision, record_note_revision, restore_trash_item,
+    create_vault_backup, delete_vault_backup, empty_trash, git_vault_init, git_vault_set_remote,
+    git_vault_status, git_vault_sync, list_note_history, list_trash_items, list_vault_backups,
+    move_to_trash, purge_trash_item, read_note_revision, record_note_revision, restore_trash_item,
     restore_vault_backup, vault_find_replace, BackupSnapshot, FileReplaceMatch, GitSyncResult,
     GitVaultStatus, NoteRevision, TrashItem, VaultReplaceReport,
 };
@@ -380,6 +380,237 @@ pub fn create_folder(vault_root: &Path, rel_path: &str) -> Result<String, VaultE
     Ok(normalized)
 }
 
+fn strip_md_ext(rel_path: &str) -> &str {
+    rel_path
+        .strip_suffix(".md")
+        .or_else(|| rel_path.strip_suffix(".MD"))
+        .or_else(|| rel_path.strip_suffix(".markdown"))
+        .unwrap_or(rel_path)
+}
+
+fn path_stem(rel_path: &str) -> &str {
+    let no_ext = strip_md_ext(rel_path);
+    no_ext.rsplit('/').next().unwrap_or(no_ext)
+}
+
+/// Rewrite `[[wikilinks]]` inside a single Markdown string when a note moves from `old_rel_path`
+/// to `new_rel_path`, preserving `#heading` / `^block` anchors and `|alias` labels while skipping
+/// fenced code blocks. Returns `(updated_markdown, replacements_count)`.
+pub fn rewrite_wikilinks_in_markdown(
+    markdown: &str,
+    old_rel_path: &str,
+    new_rel_path: &str,
+) -> (String, usize) {
+    let old_no_ext = strip_md_ext(old_rel_path);
+    let new_no_ext = strip_md_ext(new_rel_path);
+    let old_stem = path_stem(old_rel_path);
+    let new_stem = path_stem(new_rel_path);
+
+    if old_no_ext.eq_ignore_ascii_case(new_no_ext) {
+        return (markdown.to_string(), 0);
+    }
+
+    let old_no_ext_norm = index::normalize_link_target(old_no_ext);
+    let old_stem_norm = index::normalize_link_target(old_stem);
+
+    static WIKI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = WIKI_RE.get_or_init(|| regex::Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap());
+
+    let mut out = String::with_capacity(markdown.len());
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut replaced_count = 0usize;
+
+    for segment in markdown.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+            out.push_str(segment);
+            continue;
+        }
+        if in_fence {
+            out.push_str(segment);
+            continue;
+        }
+
+        let replaced_line = re.replace_all(segment, |caps: &regex::Captures<'_>| {
+            let inner = &caps[1];
+            let (before_alias, alias_part) = match inner.split_once('|') {
+                Some((left, right)) => (left, Some(right)),
+                None => (inner, None),
+            };
+            let (raw_target, anchor_part) = match before_alias.find(['#', '^']) {
+                Some(idx) => (&before_alias[..idx], Some(&before_alias[idx..])),
+                None => (before_alias, None),
+            };
+
+            let target_trimmed = raw_target.trim();
+            let norm = index::normalize_link_target(target_trimmed);
+            let has_slash = target_trimmed.contains('/') || target_trimmed.contains('\\');
+
+            let replacement_target = if has_slash && norm == old_no_ext_norm {
+                Some(new_no_ext)
+            } else if !has_slash && norm == old_stem_norm {
+                if old_stem.eq_ignore_ascii_case(new_stem) {
+                    None
+                } else {
+                    Some(new_stem)
+                }
+            } else {
+                None
+            };
+
+            if let Some(new_target) = replacement_target {
+                replaced_count += 1;
+                let mut rebuilt = String::from("[[");
+                rebuilt.push_str(new_target);
+                if let Some(anchor) = anchor_part {
+                    rebuilt.push_str(anchor);
+                }
+                if let Some(alias) = alias_part {
+                    rebuilt.push('|');
+                    rebuilt.push_str(alias);
+                }
+                rebuilt.push_str("]]");
+                rebuilt
+            } else {
+                caps[0].to_string()
+            }
+        });
+        out.push_str(&replaced_line);
+    }
+
+    (out, replaced_count)
+}
+
+fn collect_all_md_paths(entries: &[NoteEntry], out: &mut Vec<String>) {
+    for entry in entries {
+        if entry.is_dir {
+            collect_all_md_paths(&entry.children, out);
+        } else {
+            out.push(entry.rel_path.clone());
+        }
+    }
+}
+
+/// Update incoming `[[wikilinks]]` across the entire vault when a note is renamed or moved.
+/// Returns the number of note files updated.
+pub fn rewrite_wikilinks_on_rename(
+    vault_root: &Path,
+    old_rel_path: &str,
+    new_rel_path: &str,
+) -> Result<usize, VaultError> {
+    let entries = scan_vault(vault_root)?;
+    let mut md_paths = Vec::new();
+    collect_all_md_paths(&entries, &mut md_paths);
+
+    let mut updated_files = 0usize;
+    for rel in md_paths {
+        let Ok(content) = read_note(vault_root, &rel) else {
+            continue;
+        };
+        let (next, count) = rewrite_wikilinks_in_markdown(&content, old_rel_path, new_rel_path);
+        if count > 0 && next != content {
+            write_note(vault_root, &rel, &next)?;
+            let _ = index_single_note(vault_root, &rel, &next);
+            updated_files += 1;
+        }
+    }
+    Ok(updated_files)
+}
+
+/// Rename or move a folder inside the vault, updating any path-qualified `[[wikilinks]]`
+/// referencing notes inside it and rebuilding the SQLite index.
+pub fn rename_folder(
+    vault_root: &Path,
+    old_rel_path: &str,
+    new_rel_path: &str,
+) -> Result<String, VaultError> {
+    let normalized_old = normalize_rel_path(Path::new(old_rel_path))?;
+    let normalized_new = normalize_rel_path(Path::new(new_rel_path))?;
+    if normalized_old == normalized_new {
+        return Ok(normalized_new);
+    }
+    if normalized_new.starts_with(&format!("{normalized_old}/")) {
+        return Err(VaultError::PathEscape(
+            "不能将文件夹移动到自身子目录中".to_string(),
+        ));
+    }
+
+    let old_full = resolve_vault_path(vault_root, &normalized_old)?;
+    if !old_full.is_dir() {
+        return Err(VaultError::NotFound(normalized_old));
+    }
+    let new_full = resolve_vault_path(vault_root, &normalized_new)?;
+    if new_full.exists() {
+        return Err(VaultError::AlreadyExists(normalized_new));
+    }
+
+    // Collect note paths before rename so we can rewrite path-qualified wikilinks afterwards
+    let entries_before = scan_vault(vault_root)?;
+    let mut all_before = Vec::new();
+    collect_all_md_paths(&entries_before, &mut all_before);
+    let prefix = format!("{normalized_old}/");
+    let moved_pairs: Vec<(String, String)> = all_before
+        .into_iter()
+        .filter(|p| p.starts_with(&prefix))
+        .map(|old_p| {
+            let suffix = &old_p[prefix.len()..];
+            (old_p.clone(), format!("{normalized_new}/{suffix}"))
+        })
+        .collect();
+
+    if let Some(parent) = new_full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&old_full, &new_full)?;
+
+    for (old_note, new_note) in &moved_pairs {
+        let _ = rewrite_wikilinks_on_rename(vault_root, old_note, new_note);
+    }
+    let _ = rebuild_vault_index(vault_root);
+
+    Ok(normalized_new)
+}
+
+/// Safely delete a folder by moving all Markdown notes inside it into `.docrun/trash` first,
+/// then removing the directory tree. Returns the number of notes moved to trash.
+pub fn delete_folder(vault_root: &Path, rel_path: &str) -> Result<usize, VaultError> {
+    let normalized = normalize_rel_path(Path::new(rel_path))?;
+    let full = resolve_vault_path(vault_root, &normalized)?;
+    if !full.is_dir() {
+        return Err(VaultError::NotFound(normalized));
+    }
+
+    let entries = scan_vault(vault_root)?;
+    let mut all_notes = Vec::new();
+    collect_all_md_paths(&entries, &mut all_notes);
+    let prefix = format!("{normalized}/");
+    let target_notes: Vec<String> = all_notes
+        .into_iter()
+        .filter(|p| p.starts_with(&prefix))
+        .collect();
+
+    let mut trashed = 0usize;
+    for note_path in target_notes {
+        if move_to_trash(vault_root, &note_path).is_ok() {
+            let _ = remove_note_from_index(vault_root, &note_path);
+            trashed += 1;
+        }
+    }
+
+    if full.exists() {
+        fs::remove_dir_all(&full)?;
+    }
+    Ok(trashed)
+}
+
 /// Save a pasted image into `<vault>/assets/<uuid>.<ext>` and return its POSIX relative path (`assets/...`).
 pub fn save_image_asset(
     vault_root: &Path,
@@ -408,6 +639,20 @@ pub fn save_image_asset(
     fs::write(full, bytes)?;
 
     Ok(format!("{VAULT_ASSETS_DIR}/{filename}"))
+}
+
+/// Decode base64 image bytes and persist them under `<vault>/assets/<uuid>.<ext>`.
+pub fn save_image_asset_base64(
+    vault_root: &Path,
+    bytes_base64: &str,
+    ext: &str,
+) -> Result<String, VaultError> {
+    use base64::Engine as _;
+    let cleaned: String = bytes_base64.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .map_err(|e| VaultError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    save_image_asset(vault_root, &bytes, ext)
 }
 
 #[cfg(test)]
@@ -441,5 +686,41 @@ mod tests {
         // Path traversal must always be rejected
         assert!(read_note(dir.path(), "../etc/passwd").is_err());
         assert!(write_note(dir.path(), "/tmp/escape.md", "bad").is_err());
+    }
+
+    #[test]
+    fn test_rewrite_wikilinks_on_rename_and_folder_ops() {
+        let dir = TempDir::new().unwrap();
+        create_note(dir.path(), "notes/RustOld", "# Rust Old\n").unwrap();
+        create_note(
+            dir.path(),
+            "Index",
+            "See [[RustOld]], [[notes/RustOld#async|异步章节]], and keep code:\n```md\n[[RustOld]]\n```\n",
+        )
+        .unwrap();
+
+        let renamed = rename_note(dir.path(), "notes/RustOld.md", "notes/RustNew").unwrap();
+        assert_eq!(renamed, "notes/RustNew.md");
+        let updated_count =
+            rewrite_wikilinks_on_rename(dir.path(), "notes/RustOld.md", &renamed).unwrap();
+        assert_eq!(updated_count, 1);
+
+        let idx = read_note(dir.path(), "Index.md").unwrap();
+        assert!(idx.contains("[[RustNew]]"));
+        assert!(idx.contains("[[notes/RustNew#async|异步章节]]"));
+        // Inside fenced code block must remain untouched
+        assert!(idx.contains("```md\n[[RustOld]]\n```"));
+
+        // Folder rename rewrites path-qualified links
+        let new_folder = rename_folder(dir.path(), "notes", "guides").unwrap();
+        assert_eq!(new_folder, "guides");
+        let idx2 = read_note(dir.path(), "Index.md").unwrap();
+        assert!(idx2.contains("[[guides/RustNew#async|异步章节]]"));
+
+        // Folder delete safely trashes notes first
+        let trashed = delete_folder(dir.path(), "guides").unwrap();
+        assert_eq!(trashed, 1);
+        assert!(!dir.path().join("guides").exists());
+        assert_eq!(list_trash_items(dir.path()).unwrap().len(), 1);
     }
 }

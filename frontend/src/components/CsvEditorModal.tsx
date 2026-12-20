@@ -146,11 +146,11 @@ export default function CsvEditorModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-3"
       onClick={onClose}
     >
       <div
-        className="flex h-[88vh] w-full max-w-[92vw] flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-2xl"
+        className="flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 bg-slate-900 shadow-2xl sm:h-[88vh] sm:max-w-[92vw] sm:rounded-xl sm:border sm:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

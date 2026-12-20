@@ -24,6 +24,7 @@ import {
   vaultCreateBackup,
   vaultDeleteBackup,
   vaultGitInit,
+  vaultGitSetRemote,
   vaultGitStatus,
   vaultGitSync,
   vaultListBackups,
@@ -131,6 +132,7 @@ export default function SettingsModal({
 
   const [gitStatus, setGitStatus] = useState<GitVaultStatus | null>(null);
   const [gitCommitMsg, setGitCommitMsg] = useState("docs: sync notes from DocRun");
+  const [gitRemoteDraft, setGitRemoteDraft] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [gitLog, setGitLog] = useState<string | null>(null);
 
@@ -314,6 +316,23 @@ export default function SettingsModal({
     }
   };
 
+  const handleGitSetRemote = async () => {
+    const url = gitRemoteDraft.trim();
+    if (!url) return;
+    setGitBusy(true);
+    setGitLog(null);
+    try {
+      const res = await vaultGitSetRemote(url);
+      setGitLog(`${res.summary}\n${res.stdout}\n${res.stderr}`.trim());
+      await refreshSyncInfo();
+      onShowToast(res.summary);
+    } catch (err) {
+      setGitLog(String(err));
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
   const handleGitSync = async (doPull: boolean, doPush: boolean) => {
     setGitBusy(true);
     setGitLog(null);
@@ -371,11 +390,11 @@ export default function SettingsModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-2 backdrop-blur-sm sm:p-4"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex h-[88vh] max-h-[680px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 sm:h-[82vh]"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-[82vh] sm:max-h-[680px] sm:max-w-4xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -727,8 +746,8 @@ export default function SettingsModal({
                       : "可从推荐预设或自动扫描的本机系统字体中直接选择，实时生效。"
                   }
                 >
-                  <div className="flex flex-col items-end gap-1.5">
-                    <div className="flex items-center gap-1.5">
+                  <div className="flex w-full flex-col items-stretch gap-1.5 sm:w-auto sm:items-end">
+                    <div className="flex w-full items-center gap-1.5 sm:w-auto">
                       <select
                         value={
                           settings.uiFontFamily === "custom" &&
@@ -750,7 +769,7 @@ export default function SettingsModal({
                             });
                           }
                         }}
-                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56 sm:flex-none"
                       >
                         <optgroup label={isEn ? "Presets" : "推荐预设"}>
                           {UI_FONT_OPTIONS.map((opt) => (
@@ -824,11 +843,11 @@ export default function SettingsModal({
                             ? "e.g. HarmonyOS Sans SC, MiSans"
                             : "输入或从上方选择本机字体名，如 MiSans"
                         }
-                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56"
                       />
                     )}
                     <div
-                      className="max-w-[290px] truncate text-[11px] text-slate-400"
+                      className="max-w-full truncate text-[11px] text-slate-400 sm:max-w-[290px]"
                       style={{ fontFamily: resolveUiFontStack(settings) }}
                     >
                       {isEn
@@ -846,8 +865,8 @@ export default function SettingsModal({
                       : "作用于纯源码模式、可运行代码块、行内代码及文本工具区。"
                   }
                 >
-                  <div className="flex flex-col items-end gap-1.5">
-                    <div className="flex items-center gap-1.5">
+                  <div className="flex w-full flex-col items-stretch gap-1.5 sm:w-auto sm:items-end">
+                    <div className="flex w-full items-center gap-1.5 sm:w-auto">
                       <select
                         value={
                           settings.codeFontFamily === "custom" &&
@@ -869,7 +888,7 @@ export default function SettingsModal({
                             });
                           }
                         }}
-                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56 sm:flex-none"
                       >
                         <optgroup label={isEn ? "Presets" : "推荐等宽预设"}>
                           {CODE_FONT_OPTIONS.map((opt) => (
@@ -928,11 +947,11 @@ export default function SettingsModal({
                             ? "e.g. Maple Mono, Iosevka"
                             : "输入或从上方选择等宽字体名，如 Ubuntu Sans Mono"
                         }
-                        className="w-56 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56"
                       />
                     )}
                     <div
-                      className="max-w-[290px] truncate text-[11px] text-sky-300/90"
+                      className="max-w-full truncate text-[11px] text-sky-300/90 sm:max-w-[290px]"
                       style={{ fontFamily: resolveCodeFontStack(settings) }}
                     >
                       fn main() =&gt; 0x2A != 42
@@ -1460,13 +1479,35 @@ export default function SettingsModal({
                         )}
                       </div>
 
+                      {/* Remote origin configuration */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={gitRemoteDraft}
+                          onChange={(e) => setGitRemoteDraft(e.target.value)}
+                          placeholder={
+                            gitStatus.remote_url ||
+                            "配置远程仓库 origin（https://... 或 git@...）"
+                          }
+                          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[200px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={gitBusy || !gitRemoteDraft.trim()}
+                          onClick={() => void handleGitSetRemote()}
+                          className="shrink-0 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                        >
+                          保存远程
+                        </button>
+                      </div>
+
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
                           value={gitCommitMsg}
                           onChange={(e) => setGitCommitMsg(e.target.value)}
                           placeholder="Commit 提交说明..."
-                          className="min-w-[180px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[180px]"
                         />
                         <button
                           type="button"
@@ -1685,12 +1726,12 @@ function SettingRow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 pb-4 last:border-b-0">
-      <div className="min-w-[200px] flex-1">
+    <div className="flex flex-col gap-2.5 border-b border-slate-800/70 pb-4 last:border-b-0 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+      <div className="min-w-0 flex-1">
         <div className="font-medium text-slate-100">{title}</div>
         <div className="mt-0.5 text-[11px] text-slate-400">{desc}</div>
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="w-full sm:w-auto sm:shrink-0">{children}</div>
     </div>
   );
 }

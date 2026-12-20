@@ -13,16 +13,19 @@ use uuid::Uuid;
 pub mod ebook;
 pub mod rss;
 pub use ebook::{
+    add_book_annotation, add_book_bookmark, delete_book_annotation, delete_book_bookmark,
     delete_book_from_shelf, get_book_chapter, import_book_base64_to_shelf,
     import_book_file_to_shelf, import_book_to_shelf, import_ebook_base64_to_reader,
-    import_ebook_file_to_reader, import_ebook_to_reader, list_books_on_shelf, parse_ebook_bytes,
-    update_book_progress, EbookBookMeta, EbookChapter, EbookChapterPayload, EbookProgressState,
-    EbookTocEntry, ImportedEbookResult, ParsedEbook,
+    import_ebook_file_to_reader, import_ebook_to_reader, list_book_annotations,
+    list_books_on_shelf, parse_ebook_bytes, search_book_text, update_book_annotation_note,
+    update_book_progress, EbookAnnotation, EbookAnnotationsState, EbookBookMeta, EbookBookmark,
+    EbookChapter, EbookChapterPayload, EbookProgressState, EbookSearchHit, EbookTocEntry,
+    ImportedEbookResult, ParsedEbook,
 };
 pub use rss::{
     discover_feed_url_from_html, export_opml_feeds, import_opml_feeds, list_rss_state,
-    mark_rss_read, parse_feed_xml, refresh_all_rss_feeds, refresh_rss_feed, subscribe_rss_feed,
-    unsubscribe_rss_feed, RssFeed, RssItem, RssState,
+    mark_rss_read, parse_feed_xml, refresh_all_rss_feeds, refresh_rss_feed, set_rss_starred,
+    subscribe_rss_feed, unsubscribe_rss_feed, RssFeed, RssItem, RssState,
 };
 
 pub const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";

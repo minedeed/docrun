@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   FileText,
   History,
   RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
+import { BackPriority, useBackHandler } from "../lib/backStack";
 import {
   vaultEmptyTrash,
   vaultListHistory,
@@ -53,6 +55,13 @@ export default function HistoryTrashModal({
   const [selectedRevId, setSelectedRevId] = useState<string | null>(null);
   const [selectedRevContent, setSelectedRevContent] = useState<string>("");
   const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
+  const [mobileShowDetail, setMobileShowDetail] = useState(false);
+
+  useBackHandler(
+    open && tab === "history" && mobileShowDetail,
+    () => setMobileShowDetail(false),
+    BackPriority.Overlay + 1
+  );
 
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
 
@@ -127,21 +136,24 @@ export default function HistoryTrashModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex h-[80vh] max-h-[650px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-[80vh] sm:max-h-[650px] sm:max-w-4xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
-          <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-3">
             <div className="flex rounded-lg border border-slate-800 bg-slate-900/70 p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setTab("history")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 transition ${
+                onClick={() => {
+                  setTab("history");
+                  setMobileShowDetail(false);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition sm:px-3 sm:py-1 ${
                   tab === "history"
                     ? "bg-sky-500/20 font-medium text-sky-300"
                     : "text-slate-400 hover:text-slate-100"
@@ -153,7 +165,7 @@ export default function HistoryTrashModal({
               <button
                 type="button"
                 onClick={() => setTab("trash")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 transition ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition sm:px-3 sm:py-1 ${
                   tab === "trash"
                     ? "bg-sky-500/20 font-medium text-sky-300"
                     : "text-slate-400 hover:text-slate-100"
@@ -172,7 +184,7 @@ export default function HistoryTrashModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -180,9 +192,13 @@ export default function HistoryTrashModal({
 
         {/* Body */}
         {tab === "history" ? (
-          <div className="flex min-h-0 flex-1">
+          <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
             {/* Revision List */}
-            <div className="w-64 shrink-0 space-y-1.5 overflow-y-auto border-r border-slate-800 bg-slate-900/40 p-2.5">
+            <div
+              className={`${
+                mobileShowDetail ? "hidden sm:block" : "block"
+              } min-h-0 flex-1 space-y-1.5 overflow-y-auto bg-slate-900/40 p-2.5 sm:w-64 sm:flex-none sm:shrink-0 sm:border-r sm:border-slate-800`}
+            >
               {revisions.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-500">
                   {activeNotePath
@@ -196,8 +212,11 @@ export default function HistoryTrashModal({
                     <button
                       key={rev.id}
                       type="button"
-                      onClick={() => void handleSelectRev(rev.id)}
-                      className={`block w-full rounded-lg border p-2.5 text-left transition ${
+                      onClick={() => {
+                        void handleSelectRev(rev.id);
+                        setMobileShowDetail(true);
+                      }}
+                      className={`block w-full rounded-lg border p-3 text-left transition sm:p-2.5 ${
                         active
                           ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                           : "border-transparent text-slate-300 hover:bg-slate-800/70"
@@ -219,7 +238,19 @@ export default function HistoryTrashModal({
             </div>
 
             {/* Diff / Content View */}
-            <div className="flex min-w-0 flex-1 flex-col p-4">
+            <div
+              className={`${
+                mobileShowDetail ? "flex" : "hidden sm:flex"
+              } min-h-0 min-w-0 flex-1 flex-col p-3.5 sm:p-4`}
+            >
+              <button
+                type="button"
+                onClick={() => setMobileShowDetail(false)}
+                className="mb-2.5 inline-flex items-center gap-1 self-start rounded-md border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300 sm:hidden"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>返回版本列表</span>
+              </button>
               {selectedRevId ? (
                 <>
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

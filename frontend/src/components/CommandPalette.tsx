@@ -196,11 +196,11 @@ export default function CommandPalette({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh] backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-start justify-center p-0 backdrop-blur-sm sm:px-4 sm:pt-[12vh]"
       onClick={onClose}
     >
       <div
-        className="docrun-popover w-full max-w-xl overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:block sm:h-auto sm:max-w-xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input */}
@@ -220,13 +220,20 @@ export default function CommandPalette({
           {searching && (
             <span className="text-[11px] text-sky-400">检索中...</span>
           )}
-          <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700 sm:hidden"
+          >
+            关闭
+          </button>
+          <kbd className="hidden rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
             ESC
           </kbd>
         </div>
 
         {/* Results */}
-        <div className="max-h-[55vh] overflow-y-auto p-2">
+        <div className="min-h-0 flex-1 overflow-y-auto p-2 sm:max-h-[55vh] sm:flex-none">
           {entries.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-500">
               {query.trim()

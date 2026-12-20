@@ -433,11 +433,11 @@ export default function EncodeDecodeModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 shadow-2xl"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 shadow-2xl sm:h-auto sm:max-h-[86vh] sm:max-w-3xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

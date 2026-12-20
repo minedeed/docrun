@@ -1,26 +1,31 @@
 # DocRun (`docrun.ink`)
 
-本地优先的跨端编程学习与技术写作软件：**标准 Markdown 双模笔记 × 类简悦专注阅读器 × 不限制语言的本地隔离沙箱**。
+本地优先的跨端编程学习、技术写作与沉浸阅读软件：**标准 Markdown 双模笔记 × 网页/RSS/原生电子书阅读空间 × 不限制语言的本地隔离沙箱 × 墨水屏（E-Ink）与移动端适配**。
 
-> **核心闭环**：在类简悦阅读器里干净地读网页教程 → 原地修改并安全试跑教程里的代码 → 划词高亮/一键摘录或克隆代码进左侧笔记 → 在本地沙箱中继续实验、用双链与全文检索沉淀知识。
+> **核心闭环**：在沉浸阅读器里读网页教程、RSS 订阅或原版 EPUB/AZW3 电子书 → 原地修改并安全试跑教程里的代码 → 划词多色高亮、写批注或一键摘录进左侧笔记 → 在本地沙箱中继续实验、用双链图谱与全文检索沉淀知识。
 
 ---
 
 ## 核心特性
 
-- **100% 本地标准 `.md` 文件**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，随时可用 Git / VSCode / Obsidian 协同管理。
-- **双模编辑器**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图实时预览、粘贴截图自动落盘 `assets/`。
-- **类简悦阅读器**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持暗夜 / 护眼羊皮纸 / 明亮主题、划词多色高亮、摘录回链卡片，以及**教程代码块原地断网沙箱试运行**。
+- **100% 本地标准 `.md` 文件**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，支持重命名笔记/文件夹自动同步重写全库 `[[wikilinks]]`、目录树拖拽移动、笔记置顶、历史快照与回收站，并内置 Git 初始化/远程配置/一键同步。
+- **双模编辑器**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图实时预览、YAML Frontmatter、折叠块、Callout、脚注、文档内正则查找跳转、以及粘贴截图自动落盘 `assets/`。
+- **三合一沉浸阅读空间**：
+  - **类简悦网页阅读器**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持 9 套浅色/护眼/深色/E-Ink 主题、划词多色高亮与批注、摘录回链卡片，以及**教程代码块原地断网沙箱试运行**；
+  - **原生电子书直读（EPUB / AZW3 / MOBI）**：保留原书排版与图片，支持跨章无缝连续滚动、左右翻页、书架检索排序、联动全局字体与页边距/行距排版、**书签/书内高亮批注与跨章节全文搜索**；
+  - **RSS / Atom 订阅阅读**：内置精选推荐目录、OPML 分类导入导出、未读/星标收藏与站内搜索、自动抓取全文。
+- **移动端与墨水屏（DocRun Ink）深度适配**：
+  - 提供独立共存的 Android 标准版与 **DocRun Ink 墨水屏版** APK：零动画无残影、纯白高对比、音量键翻页、内容感知自适应分页、系统「打开方式」与「分享到 DocRun」、Android 预测性返回手势栈及移动端全屏单栏弹窗布局。
 - **不限制语言的本地沙箱引擎**：
   - **Linux**：优先使用 **Bubblewrap (`bwrap`)** 无特权命名空间（只读宿主机、隔离 `$HOME`、默认断网、临时 `/workspace` 可写、超时自动强杀），无 `bwrap` 或受 AppArmor 限制时自动降级为纯 Rust **Landlock + `rlimit`**；
   - **macOS**：`sandbox-exec`（Apple Seatbelt 策略）+ `setrlimit` + 进程组清理；
   - **Windows**：Win32 **Job Objects**（强制进程树销毁 + 进程数上限 + 隔离环境）；
-  - **移动端 / 浏览器**：内置离线 **Web Worker** 本地运行 JavaScript，并可一键配对同 Wi-Fi 下的 **局域网桌面伴侣** 远程调用桌面端本地沙箱运行 Python/C/C++/Rust/Go/Bash；
-  - 内置 Python / JavaScript (Node.js) / C / C++ / Rust / Go / Bash，并支持在 `<Vault>/.docrun/runners/*.toml` 中声明式扩展任意语言（详见 [docs/RUNNERS.md](docs/RUNNERS.md)）。
-- **知识管理与初学者辅助**：
-  - SQLite FTS5 本地全文索引（`Ctrl+K` / `Ctrl+P` 命令面板）、`#tag` 标签聚合筛选、笔记底部反向链接面板；
-  - 编译/运行报错行号自动解析、CodeMirror 红色出错行高亮与中文排错建议、缺失编译器按发行版给出安装命令；
-  - 支持一键导出独立离线 HTML、附带最新运行输出的 Markdown，以及打印/导出 PDF。
+  - **移动端 / 浏览器**：内置离线 **Web Worker** 本地运行 JavaScript，并可一键配对同 Wi-Fi 下的 **局域网桌面伴侣** 远程读写笔记/图片/书架/文章库并调用桌面沙箱执行多语言代码；
+  - 内置 **12 种语言模板**（Python / JavaScript / TypeScript / SQL(内置SQLite) / C / C++ / Rust / Go / Java / Ruby / Zig / Bash），并支持在 `<Vault>/.docrun/runners/*.toml` 中声明式扩展任意语言（详见 [docs/RUNNERS.md](docs/RUNNERS.md)）。
+- **知识管理与专业效率工具箱**：
+  - SQLite FTS5 + 中文子串全文检索（`Ctrl+K` / `Ctrl+P`）、`#tag` 标签聚合、双向链接知识图谱、跨文档正则批量替换；
+  - EmEditor 风格工具套件：文本清洗与批量替换、CSV/TSV 表格编辑器、超大文件流式查看与拆分合并、文档差异对比与合并、二进制/十六进制 Base64 检视器、JavaScript 自动化宏脚本；
+  - 编译/运行报错行号自动解析、CodeMirror 红色出错行高亮与中文排错建议；支持导出独立离线 HTML、附带最新运行输出的 Markdown 与打印/PDF。
 
 ---
 

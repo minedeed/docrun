@@ -181,11 +181,11 @@ export default function TextWorkbenchModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-3"
       onClick={onClose}
     >
       <div
-        className="flex h-[86vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-2xl"
+        className="flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 bg-slate-900 shadow-2xl sm:h-[86vh] sm:max-w-6xl sm:rounded-xl sm:border sm:border-slate-800"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -478,7 +478,7 @@ export default function TextWorkbenchModal({
                     <ListOrdered className="h-3.5 w-3.5 text-sky-400" />
                     <span>批量插入行号</span>
                   </div>
-                  <div className="grid grid-cols-4 gap-2">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <label className="text-[11px] text-slate-400">
                       起始
                       <input
@@ -756,7 +756,7 @@ export default function TextWorkbenchModal({
               <div className="space-y-4 text-xs">
                 <section className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
                   <div className="mb-2 font-semibold text-slate-200">大小写与命名风格</div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     {(
                       [
                         ["upper", "全部大写"],

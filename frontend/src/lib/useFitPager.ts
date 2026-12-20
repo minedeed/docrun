@@ -8,7 +8,7 @@ import {
 } from "react";
 
 /** Upper bound of candidate items rendered per page while measuring. */
-const MAX_CANDIDATES = 40;
+const MAX_CANDIDATES = 24;
 
 export interface FitPager {
   /** Attach as `ref` to the element whose direct children are the paged items. */
@@ -66,14 +66,21 @@ export function useFitPager(
   total: number,
   enabled: boolean,
   viewportRef: RefObject<HTMLElement | null>,
-  resetKey: string
+  resetKey: string,
+  measureKey: string | number = 0
 ): FitPager {
   const listRef = useRef<HTMLElement | null>(null);
+  const [listMountedNonce, setListMountedNonce] = useState(0);
   const setListRef = useCallback((el: HTMLElement | null) => {
+    const changed = listRef.current !== el;
     listRef.current = el;
+    if (changed && el) {
+      setListMountedNonce((n) => n + 1);
+    }
   }, []);
   const [starts, setStarts] = useState<number[]>([0]);
   const [fit, setFit] = useState<number>(MAX_CANDIDATES);
+  const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   // Back to the first page whenever the underlying list identity changes (filters, feed).
   useEffect(() => {
@@ -99,8 +106,26 @@ export function useFitPager(
   const effectiveFit =
     renderCount === 0 ? 0 : Math.max(1, Math.min(fit, renderCount));
 
-  const measureRef = useRef<() => void>(() => {});
-  measureRef.current = () => {
+  // Observe ONLY the viewport container (never the list itself, avoiding resize feedback loops).
+  // Re-attaches automatically whenever the list mounts (e.g. switching tabs into RSS/books).
+  useEffect(() => {
+    if (!enabled || typeof ResizeObserver === "undefined") return;
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const syncSize = () => {
+      const w = Math.round(vp.clientWidth);
+      const h = Math.round(vp.clientHeight);
+      if (w <= 0 || h <= 0) return;
+      setVpSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [enabled, viewportRef, listMountedNonce, measureKey]);
+
+  // Measure synchronously before paint ONLY when inputs that can affect card layout change.
+  useLayoutEffect(() => {
     if (!enabled) return;
     const vp = viewportRef.current;
     const list = listRef.current;
@@ -118,22 +143,7 @@ export function useFitPager(
     if (itemBottoms.length === 0) return;
     const next = countFittingItems({ limit, itemBottoms });
     setFit((prev) => (prev === next ? prev : next));
-  };
-
-  // Measure synchronously after every render, before paint (no flash of clipped cards).
-  // Hidden overflow candidates keep their layout box, so the result is stable.
-  useLayoutEffect(() => {
-    measureRef.current();
-  });
-
-  // Re-measure when the viewport or content size changes (window resize, UI zoom, fonts).
-  useEffect(() => {
-    if (!enabled || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => measureRef.current());
-    if (viewportRef.current) ro.observe(viewportRef.current);
-    if (listRef.current) ro.observe(listRef.current);
-    return () => ro.disconnect();
-  }, [enabled, viewportRef, start, total]);
+  }, [enabled, viewportRef, start, renderCount, resetKey, measureKey, listMountedNonce, vpSize.w, vpSize.h]);
 
   const canPrev = enabled && starts.length > 1;
   const canNext = enabled && start + effectiveFit < total;

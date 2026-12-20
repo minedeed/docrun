@@ -477,6 +477,9 @@ const MarkdownEditor = memo(function MarkdownEditor({
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [replaceText, setReplaceText] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findActiveIdx, setFindActiveIdx] = useState(0);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
   const notebookContextMode = useDocRunStore((s) => s.notebookContextMode);
@@ -734,29 +737,129 @@ const MarkdownEditor = memo(function MarkdownEditor({
     },
   });
 
-  // Register imperative flush handle so Ctrl+S / tab switch / window close always capture latest edits immediately
-  const findMatchCount = useMemo(() => {
-    if (!findOpen) return 0;
-    const q = findQuery.trim();
-    if (!q) return 0;
+  // Compute match ranges for enhanced Find & Replace (case-sensitive + regex + prev/next jump)
+  const findResult = useMemo(() => {
+    if (!findOpen) {
+      return {
+        matches: [] as Array<{ start: number; end: number }>,
+        error: null as string | null,
+      };
+    }
+    const q = findQuery;
+    if (!q) {
+      return { matches: [] as Array<{ start: number; end: number }>, error: null as string | null };
+    }
     const source =
       mode === "wysiwyg" && editor && !editor.isDestroyed
         ? tiptapJsonToMarkdown(editor.getJSON())
         : markdown;
-    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return (source.match(new RegExp(escaped, "gi")) ?? []).length;
-  }, [editor, findOpen, findQuery, markdown, mode]);
+    try {
+      const pattern = findRegex
+        ? q
+        : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(pattern, findCaseSensitive ? "g" : "gi");
+      const matches: Array<{ start: number; end: number }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(source)) !== null) {
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          continue;
+        }
+        matches.push({ start: m.index, end: m.index + m[0].length });
+        if (matches.length >= 2000) break;
+      }
+      return { matches, error: null as string | null };
+    } catch (err) {
+      return {
+        matches: [] as Array<{ start: number; end: number }>,
+        error: err instanceof Error ? err.message : "无效正则表达式",
+      };
+    }
+  }, [editor, findOpen, findQuery, findCaseSensitive, findRegex, markdown, mode]);
+
+  const findMatchCount = findResult.matches.length;
+
+  useEffect(() => {
+    if (findMatchCount === 0) {
+      setFindActiveIdx(0);
+    } else if (findActiveIdx >= findMatchCount) {
+      setFindActiveIdx(0);
+    }
+  }, [findMatchCount, findActiveIdx]);
+
+  const jumpToFindMatch = useCallback(
+    (targetIdx: number) => {
+      if (findMatchCount === 0 || !findQuery) return;
+      const wrapped =
+        ((targetIdx % findMatchCount) + findMatchCount) % findMatchCount;
+      setFindActiveIdx(wrapped);
+
+      if (mode === "source") {
+        const hit = findResult.matches[wrapped];
+        if (hit && sourceCmRef.current) {
+          sourceCmRef.current.selectRange(hit.start, hit.end);
+        }
+        return;
+      }
+
+      if (editor && !editor.isDestroyed) {
+        try {
+          const pattern = findRegex
+            ? findQuery
+            : findQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(pattern, findCaseSensitive ? "g" : "gi");
+          const pmMatches: Array<{ from: number; to: number }> = [];
+          editor.state.doc.descendants((node, pos) => {
+            if (!node.isText || !node.text) return;
+            re.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            while ((m = re.exec(node.text)) !== null) {
+              if (m[0].length === 0) {
+                re.lastIndex += 1;
+                continue;
+              }
+              pmMatches.push({
+                from: pos + m.index,
+                to: pos + m.index + m[0].length,
+              });
+              if (pmMatches.length >= 2000) return false;
+            }
+          });
+          if (pmMatches.length > 0) {
+            const target = pmMatches[wrapped % pmMatches.length];
+            editor
+              .chain()
+              .setTextSelection({ from: target.from, to: target.to })
+              .scrollIntoView()
+              .run();
+          }
+        } catch {
+          // ignore invalid regex
+        }
+      }
+    },
+    [editor, findCaseSensitive, findMatchCount, findQuery, findRegex, findResult.matches, mode]
+  );
 
   const handleReplaceOne = () => {
-    const q = findQuery;
-    if (!q) return;
+    if (!findQuery || findMatchCount === 0) return;
     const currentMd =
       mode === "wysiwyg" && editor && !editor.isDestroyed
         ? tiptapJsonToMarkdown(editor.getJSON())
         : markdown;
-    const idx = currentMd.toLowerCase().indexOf(q.toLowerCase());
-    if (idx < 0) return;
-    const next = currentMd.slice(0, idx) + replaceText + currentMd.slice(idx + q.length);
+    const target = findResult.matches[findActiveIdx % findMatchCount];
+    if (!target) return;
+    let rep = replaceText;
+    if (findRegex) {
+      try {
+        const re = new RegExp(findQuery, findCaseSensitive ? "" : "i");
+        rep = currentMd.slice(target.start, target.end).replace(re, replaceText);
+      } catch {
+        return;
+      }
+    }
+    const next =
+      currentMd.slice(0, target.start) + rep + currentMd.slice(target.end);
     if (mode === "wysiwyg" && editor && !editor.isDestroyed) {
       lastEmittedMdRef.current = next;
       editor.commands.setContent(markdownToHtml(next), false);
@@ -765,20 +868,28 @@ const MarkdownEditor = memo(function MarkdownEditor({
   };
 
   const handleReplaceAll = () => {
-    const q = findQuery;
-    if (!q) return;
+    if (!findQuery || findMatchCount === 0) return;
     const currentMd =
       mode === "wysiwyg" && editor && !editor.isDestroyed
         ? tiptapJsonToMarkdown(editor.getJSON())
         : markdown;
-    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const next = currentMd.replace(new RegExp(escaped, "gi"), () => replaceText);
-    if (next !== currentMd) {
-      if (mode === "wysiwyg" && editor && !editor.isDestroyed) {
-        lastEmittedMdRef.current = next;
-        editor.commands.setContent(markdownToHtml(next), false);
+    try {
+      const pattern = findRegex
+        ? findQuery
+        : findQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(pattern, findCaseSensitive ? "g" : "gi");
+      const next = findRegex
+        ? currentMd.replace(re, replaceText)
+        : currentMd.replace(re, () => replaceText);
+      if (next !== currentMd) {
+        if (mode === "wysiwyg" && editor && !editor.isDestroyed) {
+          lastEmittedMdRef.current = next;
+          editor.commands.setContent(markdownToHtml(next), false);
+        }
+        onChange(next);
       }
-      onChange(next);
+    } catch {
+      // ignore invalid regex
     }
   };
 
@@ -1993,6 +2104,128 @@ const MarkdownEditor = memo(function MarkdownEditor({
     ]
   );
 
+  const findBarNode = findOpen ? (
+    <div className="docrun-no-print space-y-1.5 border-b border-slate-800/80 bg-slate-900/95 px-2.5 py-2 text-xs sm:px-4">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-[160px] flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 sm:max-w-xs">
+          <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setFindActiveIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                jumpToFindMatch(findActiveIdx + (e.shiftKey ? -1 : 1));
+              }
+            }}
+            placeholder="查找内容..."
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 focus:outline-none"
+          />
+          <span className="shrink-0 font-mono text-[10px] text-slate-400">
+            {findQuery
+              ? findMatchCount > 0
+                ? `${findActiveIdx + 1}/${findMatchCount}`
+                : "0"
+              : ""}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setFindCaseSensitive((v) => !v)}
+            className={`rounded border px-1.5 py-1 font-mono text-[11px] transition ${
+              findCaseSensitive
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                : "border-slate-700 text-slate-400 hover:bg-slate-800"
+            }`}
+            title="区分大小写"
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            onClick={() => setFindRegex((v) => !v)}
+            className={`rounded border px-1.5 py-1 font-mono text-[11px] transition ${
+              findRegex
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
+                : "border-slate-700 text-slate-400 hover:bg-slate-800"
+            }`}
+            title="正则表达式"
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            disabled={findMatchCount === 0}
+            onClick={() => jumpToFindMatch(findActiveIdx - 1)}
+            className="rounded border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+            title="上一处 (Shift+Enter)"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={findMatchCount === 0}
+            onClick={() => jumpToFindMatch(findActiveIdx + 1)}
+            className="rounded border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+            title="下一处 (Enter)"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFindOpen(false)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title="关闭查找 (Esc)"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-[160px] flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 sm:max-w-xs">
+          <Replace className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+          <input
+            type="text"
+            value={replaceText}
+            onChange={(e) => setReplaceText(e.target.value)}
+            placeholder="替换为..."
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 focus:outline-none"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={!findQuery || findMatchCount === 0}
+          onClick={handleReplaceOne}
+          className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+        >
+          替换当前
+        </button>
+        <button
+          type="button"
+          disabled={!findQuery || findMatchCount === 0}
+          onClick={handleReplaceAll}
+          className="rounded bg-sky-500/20 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-500/30 disabled:opacity-40"
+        >
+          全部替换
+        </button>
+        {findResult.error && (
+          <span className="text-[11px] text-rose-300">
+            正则错误：{findResult.error}
+          </span>
+        )}
+      </div>
+    </div>
+  ) : null;
+
   if (mode === "source") {
     return (
       <div
@@ -2002,13 +2235,27 @@ const MarkdownEditor = memo(function MarkdownEditor({
           openSourceContextMenu({ clientX: x, clientY: y })
         )}
       >
-        <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-4 py-1.5 text-xs text-slate-400">
+        <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-xs text-slate-400 sm:px-4">
           <span>纯源码编辑模式</span>
           <div className="flex items-center gap-2">
             {isEinkTheme && <EinkNavModeToggle compact />}
+            <button
+              type="button"
+              onClick={handleToggleFind}
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition ${
+                findOpen
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-slate-800 text-slate-400 hover:text-slate-200"
+              }`}
+              title="查找与替换 (Ctrl+F)"
+            >
+              <Search className="h-3 w-3" />
+              <span>查找</span>
+            </button>
             <span>{markdown.length} 字符</span>
           </div>
         </div>
+        {findBarNode}
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={mdScrollRef}
@@ -2043,8 +2290,8 @@ const MarkdownEditor = memo(function MarkdownEditor({
           style={isEink ? { touchAction: "manipulation" } : undefined}
           className={`flex-1 ${
             isEink
-              ? `overflow-hidden py-3 ${mdPageInfo.total > 1 ? "px-11" : "px-3"}`
-              : "overflow-y-auto p-3"
+              ? `overflow-hidden py-3 ${mdPageInfo.total > 1 ? "px-3 sm:px-11" : "px-3"}`
+              : "overflow-y-auto p-2.5 sm:p-3"
           }`}
         >
           <div className="docrun-code-surface mx-auto max-w-4xl overflow-hidden rounded-xl border border-slate-800/80 py-2">
@@ -2121,59 +2368,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
         />
       )}
 
-      {/* Floating In-Document Find & Replace Bar */}
-      {findOpen && (
-        <div className="docrun-no-print flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-slate-900/90 px-4 py-2 text-xs">
-          <div className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1">
-            <Search className="h-3.5 w-3.5 text-slate-500" />
-            <input
-              ref={findInputRef}
-              type="text"
-              value={findQuery}
-              onChange={(e) => setFindQuery(e.target.value)}
-              placeholder="查找内容..."
-              className="w-40 bg-transparent text-xs text-slate-100 focus:outline-none"
-            />
-            <span className="font-mono text-[10px] text-slate-400">
-              {findQuery ? `${findMatchCount} 处` : ""}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1">
-            <Replace className="h-3.5 w-3.5 text-slate-500" />
-            <input
-              type="text"
-              value={replaceText}
-              onChange={(e) => setReplaceText(e.target.value)}
-              placeholder="替换为..."
-              className="w-36 bg-transparent text-xs text-slate-100 focus:outline-none"
-            />
-          </div>
-          <button
-            type="button"
-            disabled={!findQuery || findMatchCount === 0}
-            onClick={handleReplaceOne}
-            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
-          >
-            替换一处
-          </button>
-          <button
-            type="button"
-            disabled={!findQuery || findMatchCount === 0}
-            onClick={handleReplaceAll}
-            className="rounded bg-sky-500/20 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/30 disabled:opacity-40"
-          >
-            全部替换
-          </button>
-          <button
-            type="button"
-            onClick={() => setFindOpen(false)}
-            className="ml-auto rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-            title="关闭查找 (Esc)"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      {findBarNode}
 
       {/* TipTap WYSIWYG Canvas + Backlinks Footer */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -2209,10 +2404,10 @@ const MarkdownEditor = memo(function MarkdownEditor({
           }
         }}
         style={isEink ? { touchAction: "manipulation" } : undefined}
-        className={`docrun-scroll-canvas flex-1 py-6 ${
+        className={`docrun-scroll-canvas flex-1 py-4 sm:py-6 ${
           isEink
-            ? `overflow-hidden ${mdPageInfo.total > 1 ? "px-11 lg:px-14" : "px-5 lg:px-10"}`
-            : "overflow-y-auto px-5 lg:px-10"
+            ? `overflow-hidden ${mdPageInfo.total > 1 ? "px-3.5 sm:px-11 lg:px-14" : "px-4 sm:px-5 lg:px-10"}`
+            : "overflow-y-auto px-4 sm:px-5 lg:px-10"
         }`}
         onContextMenu={openWysiwygContextMenu}
         {...createLongPressHandlers((x, y) =>
@@ -2308,13 +2503,13 @@ const MarkdownEditor = memo(function MarkdownEditor({
         </div>
       )}
 
-      {/* Floating Slash `/` Command Menu */}
+      {/* Floating Slash `/` Command Menu (Viewport-clamped for mobile) */}
       {slash?.open && filteredSlashItems.length > 0 && (
         <div
-          className="docrun-popover fixed z-50 w-64 overflow-hidden rounded-xl border border-slate-700/80 p-1.5 backdrop-blur"
+          className="docrun-popover fixed z-50 w-64 max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-slate-700/80 p-1.5 backdrop-blur"
           style={{
-            left: Math.min(slash.x, window.innerWidth - 272),
-            top: Math.min(slash.y, window.innerHeight - 280),
+            left: Math.max(8, Math.min(slash.x, window.innerWidth - 264)),
+            top: Math.max(8, Math.min(slash.y, window.innerHeight - 280)),
           }}
         >
           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -2345,13 +2540,13 @@ const MarkdownEditor = memo(function MarkdownEditor({
         </div>
       )}
 
-      {/* Floating `[[` WikiLink Autocomplete Menu */}
+      {/* Floating `[[` WikiLink Autocomplete Menu (Viewport-clamped for mobile) */}
       {wikilinkPopup?.open && (
         <div
-          className="docrun-popover fixed z-50 w-72 overflow-hidden rounded-xl border border-sky-500/40 p-1.5 backdrop-blur"
+          className="docrun-popover fixed z-50 w-72 max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-sky-500/40 p-1.5 backdrop-blur"
           style={{
-            left: Math.min(wikilinkPopup.x, window.innerWidth - 300),
-            top: Math.min(wikilinkPopup.y, window.innerHeight - 260),
+            left: Math.max(8, Math.min(wikilinkPopup.x, window.innerWidth - 296)),
+            top: Math.max(8, Math.min(wikilinkPopup.y, window.innerHeight - 260)),
           }}
         >
           <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-sky-400">

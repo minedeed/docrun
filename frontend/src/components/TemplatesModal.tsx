@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { FilePlus2, FileText, LayoutTemplate, PlusCircle, Sparkles, X } from "lucide-react";
+import { ArrowLeft, FilePlus2, FileText, LayoutTemplate, PlusCircle, Sparkles, X } from "lucide-react";
 import { readVaultNote, type NoteEntry } from "../lib/ipc";
+import { BackPriority, useBackHandler } from "../lib/backStack";
 import {
   BUILTIN_TEMPLATES,
   renderTemplateVariables,
@@ -43,6 +44,13 @@ export default function TemplatesModal({
   const [customTemplates, setCustomTemplates] = useState<NoteTemplate[]>([]);
   const [selectedId, setSelectedId] = useState<string>(BUILTIN_TEMPLATES[0].id);
   const [noteTitle, setNoteTitle] = useState("");
+  const [mobileShowPreview, setMobileShowPreview] = useState(false);
+
+  useBackHandler(
+    open && mobileShowPreview,
+    () => setMobileShowPreview(false),
+    BackPriority.Overlay + 1
+  );
   const [savingTemplate, setSavingTemplate] = useState(false);
 
   const allTemplates = useMemo(
@@ -101,22 +109,25 @@ export default function TemplatesModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex h-[78vh] max-h-[620px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-[78vh] sm:max-h-[620px] sm:max-w-4xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
-          <div className="flex items-center gap-2">
-            <LayoutTemplate className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              笔记模板库（支持 {"{{date}}"} / {"{{datetime}}"} / {"{{title}}"}）
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <LayoutTemplate className="h-4 w-4 shrink-0 text-sky-400" />
+            <h2 className="truncate text-sm font-semibold text-slate-100">
+              笔记模板库
+              <span className="hidden font-normal text-slate-400 sm:inline">
+                （支持 {"{{date}}"} / {"{{datetime}}"} / {"{{title}}"}）
+              </span>
             </h2>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {activeNoteTitle && activeMarkdown.trim() && (
               <button
                 type="button"
@@ -129,35 +140,42 @@ export default function TemplatesModal({
                     setSavingTemplate(false);
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50 sm:px-2.5"
                 title="把当前正在编辑的笔记保存到 templates/ 目录作为复用模板"
               >
                 <PlusCircle className="h-3.5 w-3.5 text-sky-400" />
-                <span>当前笔记存为模板</span>
+                <span>存为模板</span>
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Body */}
-        <div className="flex min-h-0 flex-1">
+        {/* Body: Master-Detail on Mobile (< sm), Side-by-Side on Desktop (sm:) */}
+        <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
           {/* Left Template List */}
-          <div className="w-60 shrink-0 space-y-1.5 overflow-y-auto border-r border-slate-800 bg-slate-900/40 p-2.5">
+          <div
+            className={`${
+              mobileShowPreview ? "hidden sm:block" : "block"
+            } min-h-0 flex-1 space-y-1.5 overflow-y-auto bg-slate-900/40 p-2.5 sm:w-60 sm:flex-none sm:shrink-0 sm:border-r sm:border-slate-800`}
+          >
             {allTemplates.map((tpl) => {
               const active = tpl.id === activeTemplate.id;
               return (
                 <button
                   key={tpl.id}
                   type="button"
-                  onClick={() => setSelectedId(tpl.id)}
-                  className={`block w-full rounded-lg border p-2.5 text-left transition ${
+                  onClick={() => {
+                    setSelectedId(tpl.id);
+                    setMobileShowPreview(true);
+                  }}
+                  className={`block w-full rounded-lg border p-3 text-left transition sm:p-2.5 ${
                     active
                       ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
                       : "border-transparent bg-transparent text-slate-300 hover:bg-slate-800/70"
@@ -180,21 +198,33 @@ export default function TemplatesModal({
           </div>
 
           {/* Right Preview & Actions */}
-          <div className="flex min-w-0 flex-1 flex-col p-4">
-            <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div
+            className={`${
+              mobileShowPreview ? "flex" : "hidden sm:flex"
+            } min-h-0 min-w-0 flex-1 flex-col p-3.5 sm:p-4`}
+          >
+            <button
+              type="button"
+              onClick={() => setMobileShowPreview(false)}
+              className="mb-2.5 inline-flex items-center gap-1 self-start rounded-md border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300 sm:hidden"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>返回模板列表</span>
+            </button>
+            <div className="mb-3 flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
               <input
                 type="text"
                 value={noteTitle}
                 onChange={(e) => setNoteTitle(e.target.value)}
                 placeholder={`输入标题（默认：${activeTemplate.name}）...`}
-                className="min-w-[180px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                className="w-full min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[180px] sm:py-1.5"
               />
               <span className="truncate font-mono text-[11px] text-slate-500">
                 → {renderedPath}
               </span>
             </div>
 
-            <pre className="docrun-code-surface min-h-0 flex-1 overflow-auto rounded-xl border border-slate-800 p-3.5 font-mono text-xs leading-relaxed text-slate-200">
+            <pre className="docrun-code-surface min-h-0 flex-1 overflow-auto rounded-xl border border-slate-800 p-3 font-mono text-xs leading-relaxed text-slate-200 sm:p-3.5">
               {renderedContent}
             </pre>
 
@@ -205,10 +235,10 @@ export default function TemplatesModal({
                   onInsertIntoActive(renderedContent);
                   onClose();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 sm:py-1.5"
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>插入到当前笔记末尾</span>
+                <span>插入到当前笔记</span>
               </button>
               <button
                 type="button"
@@ -216,10 +246,10 @@ export default function TemplatesModal({
                   await onCreateFromTemplate(renderedPath, renderedContent);
                   onClose();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3.5 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3.5 py-2 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 sm:py-1.5"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
-                <span>从模板新建笔记</span>
+                <span>从模板新建</span>
                 <Sparkles className="h-3 w-3" />
               </button>
             </div>

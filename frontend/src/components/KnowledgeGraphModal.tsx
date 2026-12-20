@@ -187,15 +187,15 @@ export default function KnowledgeGraphModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover flex w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-auto sm:max-h-[88vh] sm:max-w-4xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-3 sm:px-4">
           <div className="flex items-center gap-2">
             <Network className="h-4 w-4 text-sky-400" />
             <h3 className="text-sm font-semibold text-slate-100">
@@ -206,35 +206,35 @@ export default function KnowledgeGraphModal({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1">
-              <Search className="h-3 w-3 text-slate-500" />
+          <div className="flex w-full items-center gap-2 sm:w-auto">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 sm:flex-none">
+              <Search className="h-3 w-3 shrink-0 text-slate-500" />
               <input
                 type="text"
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder="高亮节点..."
-                className="w-32 bg-transparent text-xs text-slate-200 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-xs text-slate-200 focus:outline-none sm:w-32 sm:flex-none"
               />
             </div>
 
             <button
               type="button"
               onClick={() => setShowTags((v) => !v)}
-              className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
+              className={`flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
                 showTags
                   ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
                   : "border-slate-700 bg-slate-950 text-slate-400"
               }`}
             >
               <Hash className="h-3 w-3" />
-              <span>显示标签</span>
+              <span>标签</span>
             </button>
 
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
             >
               <X className="h-4 w-4" />
             </button>
@@ -242,16 +242,16 @@ export default function KnowledgeGraphModal({
         </div>
 
         {/* Interactive SVG Force Graph */}
-        <div className="relative bg-slate-950/90 p-2">
+        <div className="relative flex min-h-0 flex-1 flex-col bg-slate-950/90 p-2">
           {nodesWithDrag.length === 0 ? (
-            <div className="flex h-[460px] items-center justify-center text-xs text-slate-500">
+            <div className="flex flex-1 items-center justify-center px-4 text-center text-xs text-slate-500 sm:h-[460px] sm:flex-none">
               当前 Vault 暂无可展示的笔记节点。使用 `[[笔记名]]` 和 `#标签` 连接你的知识网络吧！
             </div>
           ) : (
             <svg
               ref={svgRef}
               viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-              className="h-[460px] w-full select-none"
+              className="h-full min-h-[320px] w-full flex-1 select-none sm:h-[460px] sm:flex-none"
               onPointerMove={handleSvgPointerMove}
               onPointerUp={() => {
                 draggingIdRef.current = null;

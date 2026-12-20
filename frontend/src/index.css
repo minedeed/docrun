@@ -172,11 +172,15 @@ kbd,
   contain: layout style paint;
 }
 
-/* Read-only Reader pane benefits cleanly from content-visibility skipping off-screen blocks */
+/* Keep layout/style isolated on read-only reader prose WITHOUT content-visibility: auto,
+   which skips off-screen columns in E-Ink multi-column pagination (causing blank pages and
+   violent scrollWidth jumps) and triggers WebKitGTK height thrashing. */
 .docrun-reader-prose > * {
   contain: layout style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 64px;
+}
+
+.docrun-eink-paginated-article .docrun-reader-prose > * {
+  contain: none;
 }
 
 .docrun-scroll-canvas {
@@ -1323,7 +1327,7 @@ html[data-theme="eink"] {
   --color-rose-400: #111111;
   --color-rose-500: #111111;
 
-  --docrun-backdrop: rgba(0, 0, 0, 0.28);
+  --docrun-backdrop: transparent;
   --docrun-popover-bg: #ffffff;
   --docrun-popover-shadow: none;
   --docrun-code-bg: #f6f6f6;
@@ -1426,6 +1430,27 @@ html[data-theme="eink"] .ProseMirror-gapcursor::after {
 html[data-theme="eink"] .docrun-popover {
   border: 2px solid #000000 !important;
   background-color: #ffffff !important;
+}
+
+/* Eliminate all frosted-glass blur, dim washes, and drawer/modal animations in Ink edition & E-Ink theme */
+html[data-eink="true"] .docrun-drawer-backdrop,
+html[data-theme="eink"] .docrun-drawer-backdrop,
+html[data-eink="true"] .docrun-modal-backdrop,
+html[data-theme="eink"] .docrun-modal-backdrop {
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition: none !important;
+  animation: none !important;
+}
+
+html[data-eink="true"] .docrun-drawer-panel,
+html[data-theme="eink"] .docrun-drawer-panel {
+  transition: none !important;
+  animation: none !important;
+  transform: none !important;
+  box-shadow: none !important;
+  will-change: auto !important;
 }
 
 /* E-Ink maps slate-800/700/600 to near-black so they read as crisp BORDERS, but the same

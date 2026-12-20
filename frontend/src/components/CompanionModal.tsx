@@ -144,26 +144,26 @@ export default function CompanionModal({
 
   return (
     <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-0 backdrop-blur-sm sm:p-4"
       onClick={onClose}
     >
       <div
-        className="docrun-popover w-full max-w-xl overflow-hidden rounded-2xl border border-slate-700/80"
+        className="docrun-popover flex h-[100dvh] w-full flex-col overflow-hidden rounded-none border-0 sm:h-auto sm:max-h-[88vh] sm:max-w-xl sm:rounded-2xl sm:border sm:border-slate-700/80"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+        <div className="flex flex-col gap-2.5 border-b border-slate-800 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-2">
-            <Wifi className="h-4 w-4 text-sky-400" />
+            <Wifi className="h-4 w-4 shrink-0 text-sky-400" />
             <h3 className="text-sm font-semibold text-slate-100">
-              跨端协同：局域网桌面伴侣 & 同步指南
+              跨端协同：桌面伴侣与同步
             </h3>
           </div>
-          <div className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+          <div className="grid grid-cols-3 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5 text-[11px] sm:flex">
             <button
               type="button"
               onClick={() => setTab("host")}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
                 tab === "host"
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
@@ -175,19 +175,19 @@ export default function CompanionModal({
             <button
               type="button"
               onClick={() => setTab("client")}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
                 tab === "client"
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
               <Smartphone className="h-3 w-3" />
-              <span>移动/远程连接</span>
+              <span>移动连接</span>
             </button>
             <button
               type="button"
               onClick={() => setTab("sync")}
-              className={`flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
                 tab === "sync"
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
@@ -200,7 +200,7 @@ export default function CompanionModal({
         </div>
 
         {/* Body */}
-        <div className="p-5 text-xs text-slate-300">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs text-slate-300 sm:p-5">
           {tab === "host" ? (
             <div className="space-y-4">
               <p className="leading-relaxed text-slate-400">
@@ -217,7 +217,7 @@ export default function CompanionModal({
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                  <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 sm:flex-row sm:items-center sm:justify-between">
                     <div className="flex items-center gap-2.5">
                       <span
                         className={`h-2.5 w-2.5 rounded-full ${
