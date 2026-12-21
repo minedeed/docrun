@@ -158,7 +158,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
-          - platform: macos-14
+          - platform: macos-latest
             args: "--target aarch64-apple-darwin --bundles dmg"
             extra_args: "--target x86_64-apple-darwin --bundles dmg"
           - platform: windows-latest
