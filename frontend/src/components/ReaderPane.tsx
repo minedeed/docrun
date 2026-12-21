@@ -20,6 +20,7 @@ import {
   CheckCheck,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   Ellipsis,
@@ -271,10 +272,17 @@ const ReaderPane = memo(function ReaderPane({
   }, [themeMenuOpen]);
   const [fontSize, setFontSize] = useState(15);
   const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
+  const rssAutoRefreshOnOpen = useDocRunStore(
+    (s) => s.settings.rssAutoRefreshOnOpen
+  );
   const rssAutoRefreshMins = useDocRunStore((s) => s.settings.rssAutoRefreshMins);
+  const updateSettings = useDocRunStore((s) => s.updateSettings);
   const [editingFeedId, setEditingFeedId] = useState<string | null>(null);
   const [editFeedTitle, setEditFeedTitle] = useState("");
   const [editFeedCategory, setEditFeedCategory] = useState("");
+  const rssRefreshInFlightRef = useRef(false);
+  const lastRssAutoRefreshAtRef = useRef(0);
+  const didStartupRssRefreshVaultRef = useRef<string | null>(null);
   const isEinkTheme = theme === "eink" || isEinkEdition();
   const einkNavMode = useDocRunStore((s) => s.settings.einkNavMode);
   const isEink = isEinkTheme && einkNavMode === "paginated";
@@ -343,8 +351,26 @@ const ReaderPane = memo(function ReaderPane({
     try {
       const st = await rssListState();
       setRssState(st);
+      return st;
     } catch {
       // ignore before vault opens
+      return null;
+    }
+  }, []);
+
+  const runBackgroundRssRefresh = useCallback(async () => {
+    if (rssRefreshInFlightRef.current) return;
+    rssRefreshInFlightRef.current = true;
+    lastRssAutoRefreshAtRef.current = Date.now();
+    setRssBusy(true);
+    try {
+      const next = await rssRefreshAll();
+      setRssState(next);
+    } catch {
+      // Silent failure on background/startup refresh so offline reading is never disrupted
+    } finally {
+      rssRefreshInFlightRef.current = false;
+      setRssBusy(false);
     }
   }, []);
 
@@ -353,8 +379,32 @@ const ReaderPane = memo(function ReaderPane({
     setActiveBook(null);
     void refreshSavedList();
     void refreshBooksList();
-    void refreshRssList();
-  }, [vaultRoot, refreshSavedList, refreshBooksList, refreshRssList]);
+    let startupTimer: number | null = null;
+    let cancelled = false;
+    void refreshRssList().then((st) => {
+      if (cancelled || !st || st.feeds.length === 0) return;
+      if (
+        rssAutoRefreshOnOpen &&
+        didStartupRssRefreshVaultRef.current !== vaultRoot
+      ) {
+        didStartupRssRefreshVaultRef.current = vaultRoot;
+        startupTimer = window.setTimeout(() => {
+          void runBackgroundRssRefresh();
+        }, 600);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+    };
+  }, [
+    vaultRoot,
+    rssAutoRefreshOnOpen,
+    refreshSavedList,
+    refreshBooksList,
+    refreshRssList,
+    runBackgroundRssRefresh,
+  ]);
 
   useEffect(() => {
     if (!vaultRoot || booksRefreshNonce <= 0) return;
@@ -366,20 +416,55 @@ const ReaderPane = memo(function ReaderPane({
     void refreshRssList();
   }, [vaultRoot, rssRefreshNonce, refreshRssList]);
 
-  // Background RSS auto-refresh interval driven by Settings -> rssAutoRefreshMins
+  // Scheduled background RSS auto-refresh + resume/foreground catch-up
   useEffect(() => {
     if (!vaultRoot || rssAutoRefreshMins <= 0 || rssState.feeds.length === 0) {
       return;
     }
     const intervalMs = Math.max(5, rssAutoRefreshMins) * 60 * 1000;
-    const timer = window.setInterval(() => {
+    const maybeRefreshIfDue = () => {
       if (document.visibilityState !== "visible") return;
-      void rssRefreshAll()
-        .then((next) => setRssState(next))
-        .catch(() => {});
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [vaultRoot, rssAutoRefreshMins, rssState.feeds.length]);
+      if (Date.now() - lastRssAutoRefreshAtRef.current >= intervalMs) {
+        void runBackgroundRssRefresh();
+      }
+    };
+    const timer = window.setInterval(maybeRefreshIfDue, Math.min(intervalMs, 60_000));
+    document.addEventListener("visibilitychange", maybeRefreshIfDue);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", maybeRefreshIfDue);
+    };
+  }, [
+    vaultRoot,
+    rssAutoRefreshMins,
+    rssState.feeds.length,
+    runBackgroundRssRefresh,
+  ]);
+
+  // Catch-up refresh when user switches to the RSS panel after the interval has elapsed
+  useEffect(() => {
+    if (
+      panelView !== "rss" ||
+      !vaultRoot ||
+      rssAutoRefreshMins <= 0 ||
+      rssState.feeds.length === 0
+    ) {
+      return;
+    }
+    const intervalMs = Math.max(5, rssAutoRefreshMins) * 60 * 1000;
+    if (
+      lastRssAutoRefreshAtRef.current > 0 &&
+      Date.now() - lastRssAutoRefreshAtRef.current >= intervalMs
+    ) {
+      void runBackgroundRssRefresh();
+    }
+  }, [
+    panelView,
+    vaultRoot,
+    rssAutoRefreshMins,
+    rssState.feeds.length,
+    runBackgroundRssRefresh,
+  ]);
 
   const onBooksChangeRef = useRef(onBooksChange);
   onBooksChangeRef.current = onBooksChange;
@@ -1421,6 +1506,9 @@ const ReaderPane = memo(function ReaderPane({
   };
 
   const handleRssRefresh = async () => {
+    if (rssRefreshInFlightRef.current) return;
+    rssRefreshInFlightRef.current = true;
+    lastRssAutoRefreshAtRef.current = Date.now();
     setRssBusy(true);
     setError(null);
     try {
@@ -1432,8 +1520,32 @@ const ReaderPane = memo(function ReaderPane({
     } catch (err) {
       setError(`刷新订阅失败: ${String(err)}`);
     } finally {
+      rssRefreshInFlightRef.current = false;
       setRssBusy(false);
     }
+  };
+
+  const rssScheduleLabel =
+    rssAutoRefreshMins <= 0
+      ? "手动"
+      : rssAutoRefreshMins >= 60 && rssAutoRefreshMins % 60 === 0
+        ? `每${rssAutoRefreshMins / 60}小时`
+        : `每${rssAutoRefreshMins}分`;
+
+  const handleCycleRssSchedule = () => {
+    const steps = [15, 30, 60, 180, 0];
+    const idx = steps.indexOf(rssAutoRefreshMins);
+    const next = steps[(idx + 1) % steps.length];
+    updateSettings({ rssAutoRefreshMins: next });
+    const label =
+      next === 0
+        ? "关闭定时（仅手动）"
+        : next >= 60 && next % 60 === 0
+          ? `每 ${next / 60} 小时`
+          : `每 ${next} 分钟`;
+    onNotify?.(
+      `RSS 定时刷新计划：${label}${rssAutoRefreshOnOpen ? " · 打开时自动刷新" : ""}`
+    );
   };
 
   const handleRssUnsubscribe = async (feedId: string) => {
@@ -2057,7 +2169,20 @@ const ReaderPane = memo(function ReaderPane({
                   className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300 disabled:opacity-40"
                 >
                   <RefreshCw className={`h-3 w-3 ${rssBusy ? "animate-spin" : ""}`} />
-                  <span>刷新</span>
+                  <span>{rssBusy ? "刷新中" : "刷新"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCycleRssSchedule}
+                  className={`hidden items-center gap-1 rounded-md border px-2 py-1 transition lg:inline-flex ${
+                    rssAutoRefreshMins > 0
+                      ? "border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                      : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                  }`}
+                  title={`点击切换 RSS 定时刷新频率（当前：${rssScheduleLabel}${rssAutoRefreshOnOpen ? "，打开应用时自动刷新" : ""}）`}
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>{rssScheduleLabel}</span>
                 </button>
                 <button
                   type="button"
@@ -2196,6 +2321,26 @@ const ReaderPane = memo(function ReaderPane({
                                 })
                                   .then(setRssState)
                                   .catch((e) => setError(String(e))),
+                            },
+                            {
+                              key: "schedule",
+                              icon: <Clock className="h-3.5 w-3.5 text-sky-400" />,
+                              label: `定时刷新：${rssScheduleLabel}（点此切换）`,
+                              onClick: handleCycleRssSchedule,
+                            },
+                            {
+                              key: "startup-refresh",
+                              icon: <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />,
+                              label: `打开时自动刷新：${rssAutoRefreshOnOpen ? "已开启" : "已关闭"}`,
+                              onClick: () => {
+                                const next = !rssAutoRefreshOnOpen;
+                                updateSettings({ rssAutoRefreshOnOpen: next });
+                                onNotify?.(
+                                  next
+                                    ? "已开启：打开软件时自动刷新 RSS"
+                                    : "已关闭：打开软件时不自动刷新 RSS"
+                                );
+                              },
                             },
                             {
                               key: "import",

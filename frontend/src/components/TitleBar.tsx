@@ -1434,8 +1434,8 @@ export default function TitleBar({
               <div className="mt-2.5 border-t border-slate-800/80 pt-2 text-[10px] text-slate-500">
                 {isDesktopTauri
                   ? isEn
-                    ? "Shortcuts: Ctrl+= / Ctrl+- / Ctrl+0 · Saved automatically"
-                    : "快捷键 Ctrl+= 放大 · Ctrl+- 缩小 · Ctrl+0 还原"
+                    ? "Shortcuts: Ctrl+Wheel / Ctrl+= / - / 0 · Saved automatically"
+                    : "快捷键 Ctrl+滚轮 或 Ctrl+= / - / 0 缩放还原"
                   : isEn
                     ? "Scales entire UI, notes & reader · Saved automatically"
                     : "同步放大菜单、笔记与阅读界面，自动保存生效"}

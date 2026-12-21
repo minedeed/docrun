@@ -1705,6 +1705,66 @@ export default function App() {
     handleImportMarkdownFiles,
   ]);
 
+  // Global Ctrl/Cmd + Mouse Wheel (and trackpad pinch) interface zoom
+  useEffect(() => {
+    let accum = 0;
+    let lastTs = 0;
+
+    const onWheelZoom = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.deltaY === 0) return;
+
+      // Prevent browser/WebView untracked zoom and block child E-Ink wheel page-turn handlers
+      e.preventDefault();
+      e.stopPropagation();
+
+      const now = Date.now();
+      const rawDelta =
+        e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? e.deltaY * 32
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? e.deltaY * 400
+            : e.deltaY;
+
+      // Reset fine accumulator on pause or direction reversal
+      if (now - lastTs > 300 || (accum !== 0 && Math.sign(rawDelta) !== Math.sign(accum))) {
+        accum = 0;
+      }
+      lastTs = now;
+
+      let stepDelta = 0;
+      if (Math.abs(rawDelta) >= 40) {
+        // Discrete mouse wheel notch -> immediate 5% step
+        stepDelta = rawDelta < 0 ? 5 : -5;
+        accum = 0;
+      } else {
+        // Smooth trackpad pinch -> step every 24px accumulated
+        accum += rawDelta;
+        if (Math.abs(accum) >= 24) {
+          stepDelta = accum < 0 ? 5 : -5;
+          accum = accum - Math.sign(accum) * 24;
+        }
+      }
+
+      if (stepDelta !== 0) {
+        const cur = useDocRunStore.getState().settings.uiZoom;
+        const next = stepUiZoom(cur, stepDelta);
+        if (next !== cur) {
+          useDocRunStore.getState().updateSettings({ uiZoom: next });
+          showToast(`界面缩放：${next}%`);
+        }
+      }
+    };
+
+    window.addEventListener("wheel", onWheelZoom, {
+      passive: false,
+      capture: true,
+    });
+    return () => {
+      window.removeEventListener("wheel", onWheelZoom, { capture: true });
+    };
+  }, [showToast]);
+
   const handleEditorChange = useCallback(
     (nextMd: string) => {
       latestMarkdownRef.current = nextMd;
@@ -4808,7 +4868,7 @@ export default function App() {
                     ["Ctrl+Shift+M", "自动化宏脚本工作室"],
                     ["Alt+拖动 / Ctrl+D", "源码区列块选择与多光标编辑"],
                     ["Ctrl+F2 / F2", "源码区切换行书签 / 跳转下一书签"],
-                    ["Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 重置全局界面缩放"],
+                    ["Ctrl+滚轮 / Ctrl+= / - / 0", "放大 / 缩小 / 重置全局界面缩放"],
                     ["/", "在正文唤起快捷插入块菜单"],
                     ["[[", "在正文唤起双向链接自动补全"],
                   ].map(([k, desc]) => (

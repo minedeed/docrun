@@ -64,14 +64,20 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     expect(root.style.getPropertyValue("--docrun-font-size")).toBe("0.9375rem");
   });
 
-  it("persists RSS auto-refresh interval, GitHub mirror URL, and translates i18n keys", () => {
+  it("defaults RSS auto-refresh on open (true) and every 30 min, persists overrides, and translates i18n keys", () => {
+    const defaults = loadInitialSettings();
+    expect(defaults.rssAutoRefreshOnOpen).toBe(true);
+    expect(defaults.rssAutoRefreshMins).toBe(30);
+
     persistSettings({
       ...DEFAULT_APP_SETTINGS,
-      rssAutoRefreshMins: 30,
+      rssAutoRefreshOnOpen: false,
+      rssAutoRefreshMins: 60,
       githubMirrorUrl: "https://ghfast.top",
     });
     const loaded = loadInitialSettings();
-    expect(loaded.rssAutoRefreshMins).toBe(30);
+    expect(loaded.rssAutoRefreshOnOpen).toBe(false);
+    expect(loaded.rssAutoRefreshMins).toBe(60);
     expect(loaded.githubMirrorUrl).toBe("https://ghfast.top");
 
     expect(translate("zh-CN", "mobile.books")).toBe("书架");

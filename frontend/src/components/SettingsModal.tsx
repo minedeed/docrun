@@ -2144,11 +2144,25 @@ export default function SettingsModal({
                 </SettingRow>
 
                 <SettingRow
-                  title={isEn ? "RSS Background Auto-Refresh" : "RSS 订阅后台定时自动刷新"}
+                  title={isEn ? "Refresh RSS Feeds on Startup" : "打开软件时自动刷新 RSS 订阅"}
                   desc={
                     isEn
-                      ? "Automatically refresh subscribed feeds while DocRun is active."
-                      : "定时在后台拉取所有 RSS 订阅更新（0 表示仅手动刷新）。"
+                      ? "Silently fetch latest articles once whenever you open a Vault."
+                      : "启动 DocRun 或打开笔记库时在后台自动拉取一次最新订阅内容。"
+                  }
+                >
+                  <ToggleSwitch
+                    checked={settings.rssAutoRefreshOnOpen}
+                    onChange={(v) => updateSettings({ rssAutoRefreshOnOpen: v })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title={isEn ? "RSS Scheduled Auto-Refresh" : "RSS 订阅定时自动刷新计划"}
+                  desc={
+                    isEn
+                      ? "Automatically refresh subscribed feeds on a schedule and when resuming."
+                      : "按计划定时在后台拉取所有 RSS 更新，从后台切回超时时也会自动补刷。"
                   }
                 >
                   <select
@@ -2160,7 +2174,7 @@ export default function SettingsModal({
                     }
                     className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
                   >
-                    <option value={0}>{isEn ? "Manual only" : "仅手动刷新"}</option>
+                    <option value={0}>{isEn ? "Manual only" : "关闭定时（仅手动）"}</option>
                     <option value={15}>{isEn ? "Every 15 min" : "每 15 分钟"}</option>
                     <option value={30}>{isEn ? "Every 30 min" : "每 30 分钟"}</option>
                     <option value={60}>{isEn ? "Every 1 hour" : "每 1 小时"}</option>
