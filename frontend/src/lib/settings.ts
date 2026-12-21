@@ -17,7 +17,9 @@ export function stepUiZoom(current: number, delta: number): number {
 
 export type AppLanguage = "zh-CN" | "en";
 export type EinkNavMode = "paginated" | "scroll";
-export type SyncProviderId = "none" | "baidu" | "webdav" | "git";
+export type SyncProviderId = "none" | "baidu" | "webdav" | "s3" | "git";
+export type SyncConflictStrategy = "newest_wins" | "keep_conflict";
+export type BackupTargetId = "local" | "baidu" | "webdav" | "s3" | "git";
 export type ContentWidthMode = "narrow" | "standard" | "wide" | "full";
 export type ProseFontFamily = "sans" | "serif" | "mono";
 export type UiFontPreset =
@@ -94,6 +96,12 @@ export interface AppSettings {
   rssAutoRefreshOnOpen: boolean;
   rssAutoRefreshMins: number;
   syncProvider: SyncProviderId;
+  syncConflictStrategy: SyncConflictStrategy;
+  s3SyncPrefix: string;
+  backupTargets: BackupTargetId[];
+  baiduBackupRoot: string;
+  webdavBackupRoot: string;
+  cloudBackupTimestamped: boolean;
   githubMirrorUrl: string;
   keybindings: Record<ShortcutActionId, string>;
 }
@@ -126,6 +134,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   rssAutoRefreshOnOpen: true,
   rssAutoRefreshMins: 30,
   syncProvider: "none",
+  syncConflictStrategy: "newest_wins",
+  s3SyncPrefix: "DocRunVault",
+  backupTargets: ["local"],
+  baiduBackupRoot: "/apps/docrun/Backups",
+  webdavBackupRoot: "DocRunBackups",
+  cloudBackupTimestamped: false,
   githubMirrorUrl: "",
   keybindings: { ...DEFAULT_KEYBINDINGS },
 };
@@ -276,10 +290,38 @@ function detectLegacySyncProvider(): SyncProviderId {
 }
 
 function normalizeSyncProvider(raw: unknown): SyncProviderId {
-  if (raw === "none" || raw === "baidu" || raw === "webdav" || raw === "git") {
+  if (
+    raw === "none" ||
+    raw === "baidu" ||
+    raw === "webdav" ||
+    raw === "s3" ||
+    raw === "git"
+  ) {
     return raw;
   }
   return detectLegacySyncProvider();
+}
+
+function normalizeSyncConflictStrategy(raw: unknown): SyncConflictStrategy {
+  return raw === "keep_conflict" ? "keep_conflict" : "newest_wins";
+}
+
+function normalizeBackupTargets(raw: unknown): BackupTargetId[] {
+  if (!Array.isArray(raw)) return ["local"];
+  const valid: BackupTargetId[] = [];
+  for (const item of raw) {
+    if (
+      (item === "local" ||
+        item === "baidu" ||
+        item === "webdav" ||
+        item === "s3" ||
+        item === "git") &&
+      !valid.includes(item)
+    ) {
+      valid.push(item);
+    }
+  }
+  return valid;
 }
 
 export function loadInitialSettings(): AppSettings {
@@ -334,6 +376,28 @@ export function loadInitialSettings(): AppSettings {
         1440
       ),
       syncProvider: normalizeSyncProvider(parsed.syncProvider),
+      syncConflictStrategy: normalizeSyncConflictStrategy(
+        parsed.syncConflictStrategy
+      ),
+      s3SyncPrefix:
+        typeof parsed.s3SyncPrefix === "string" && parsed.s3SyncPrefix.trim()
+          ? parsed.s3SyncPrefix.trim()
+          : DEFAULT_APP_SETTINGS.s3SyncPrefix,
+      backupTargets: normalizeBackupTargets(parsed.backupTargets),
+      baiduBackupRoot:
+        typeof parsed.baiduBackupRoot === "string" &&
+        parsed.baiduBackupRoot.trim()
+          ? parsed.baiduBackupRoot.trim()
+          : DEFAULT_APP_SETTINGS.baiduBackupRoot,
+      webdavBackupRoot:
+        typeof parsed.webdavBackupRoot === "string" &&
+        parsed.webdavBackupRoot.trim()
+          ? parsed.webdavBackupRoot.trim()
+          : DEFAULT_APP_SETTINGS.webdavBackupRoot,
+      cloudBackupTimestamped:
+        typeof parsed.cloudBackupTimestamped === "boolean"
+          ? parsed.cloudBackupTimestamped
+          : DEFAULT_APP_SETTINGS.cloudBackupTimestamped,
       githubMirrorUrl:
         typeof parsed.githubMirrorUrl === "string"
           ? parsed.githubMirrorUrl.trim()

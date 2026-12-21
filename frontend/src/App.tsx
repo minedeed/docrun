@@ -146,6 +146,7 @@ import {
   vaultListTags,
   vaultRenameFolder,
   vaultResolveWikilink,
+  vaultS3Sync,
   vaultWebdavSync,
   writeLocalTextFile,
   writeVaultNote,
@@ -157,6 +158,7 @@ import {
   type NoteEntry,
   type RssItem,
   type RssState,
+  type S3BackupConfig,
   type TagSummary,
   type WebDavConfig,
 } from "./lib/ipc";
@@ -649,7 +651,9 @@ export default function App() {
   const [companionOpen, setCompanionOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<"general" | "sync">("general");
+  const [settingsInitialTab, setSettingsInitialTab] = useState<
+    "general" | "sync" | "backup"
+  >("general");
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
   const [cloudSyncCheckNonce, setCloudSyncCheckNonce] = useState(0);
   const [templatesOpen, setTemplatesOpen] = useState(false);
@@ -3104,9 +3108,11 @@ export default function App() {
       ? "百度网盘"
       : cloudSyncProvider === "webdav"
         ? "WebDAV"
-        : cloudSyncProvider === "git"
-          ? "Git 仓库"
-          : undefined;
+        : cloudSyncProvider === "s3"
+          ? "S3 / R2"
+          : cloudSyncProvider === "git"
+            ? "Git 仓库"
+            : undefined;
 
   const cloudSyncConfigured = useMemo(() => {
     void cloudSyncCheckNonce;
@@ -3127,6 +3133,19 @@ export default function App() {
         if (webdavRaw) {
           const w = JSON.parse(webdavRaw) as Partial<WebDavConfig>;
           return Boolean(w.endpoint_url?.trim());
+        }
+        return false;
+      }
+      if (cloudSyncProvider === "s3") {
+        const s3Raw = localStorage.getItem("docrun_s3_backup_config_v1");
+        if (s3Raw) {
+          const s = JSON.parse(s3Raw) as Partial<S3BackupConfig>;
+          return Boolean(
+            s.endpoint_url?.trim() &&
+              s.bucket?.trim() &&
+              s.access_key_id?.trim() &&
+              s.secret_access_key?.trim()
+          );
         }
         return false;
       }
@@ -3175,6 +3194,7 @@ export default function App() {
               expires_at_unix: parsed.expires_at_unix ?? 0,
               remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
               sync_ebook_files: Boolean(parsed.sync_ebook_files),
+              conflict_strategy: settings.syncConflictStrategy,
             };
           }
         }
@@ -3224,6 +3244,7 @@ export default function App() {
               username: parsed.username ?? "",
               password: parsed.password ?? "",
               remote_root: parsed.remote_root?.trim() || "DocRunVault",
+              conflict_strategy: settings.syncConflictStrategy,
             };
           }
         }
@@ -3245,6 +3266,61 @@ export default function App() {
         showToast(report.summary);
       } catch (err) {
         setErrorBanner(`WebDAV 同步失败：${String(err)}`);
+      } finally {
+        setCloudSyncBusy(false);
+      }
+      return;
+    }
+
+    if (cloudSyncProvider === "s3") {
+      let s3Cfg: S3BackupConfig | null = null;
+      try {
+        const sRaw = localStorage.getItem("docrun_s3_backup_config_v1");
+        if (sRaw) {
+          const parsed = JSON.parse(sRaw) as Partial<S3BackupConfig>;
+          if (
+            parsed.endpoint_url?.trim() &&
+            parsed.bucket?.trim() &&
+            parsed.access_key_id?.trim() &&
+            parsed.secret_access_key?.trim()
+          ) {
+            s3Cfg = {
+              endpoint_url: parsed.endpoint_url.trim(),
+              region: parsed.region?.trim() || "auto",
+              bucket: parsed.bucket.trim(),
+              access_key_id: parsed.access_key_id.trim(),
+              secret_access_key: parsed.secret_access_key.trim(),
+              prefix: parsed.prefix ?? "DocRunBackups",
+              force_path_style:
+                typeof parsed.force_path_style === "boolean"
+                  ? parsed.force_path_style
+                  : true,
+              sync_ebook_files: Boolean(parsed.sync_ebook_files),
+              conflict_strategy: settings.syncConflictStrategy,
+            };
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (!s3Cfg) {
+        setSettingsInitialTab("sync");
+        setSettingsOpen(true);
+        return;
+      }
+      setCloudSyncBusy(true);
+      try {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const report = await vaultS3Sync(
+          s3Cfg,
+          settings.s3SyncPrefix || "DocRunVault"
+        );
+        if (report.downloaded > 0 || report.conflicts > 0) {
+          await reloadVaultAfterSync();
+        }
+        showToast(report.summary);
+      } catch (err) {
+        setErrorBanner(`S3 同步失败：${String(err)}`);
       } finally {
         setCloudSyncBusy(false);
       }
@@ -3279,6 +3355,8 @@ export default function App() {
   }, [
     cloudSyncBusy,
     cloudSyncProvider,
+    settings.syncConflictStrategy,
+    settings.s3SyncPrefix,
     flushSave,
     setVault,
     refreshKnowledgeMeta,

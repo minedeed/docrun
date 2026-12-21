@@ -7,6 +7,12 @@ use docrun_vault::{normalize_rel_path, rebuild_vault_index};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
+use crate::sync_common::{
+    archive_overwritten_markdown, decide_timestamp_winner, format_utc_backup_stamp,
+    is_auto_merge_metadata_path, is_conflict_copy_path, parse_http_date_unix, set_file_mtime_unix,
+    SyncConflictStrategy, TimestampWinner,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebDavConfig {
     pub endpoint_url: String,
@@ -15,6 +21,9 @@ pub struct WebDavConfig {
     /// Optional sub-folder under the WebDAV endpoint, e.g. `DocRunVault`
     #[serde(default)]
     pub remote_root: String,
+    /// Conflict resolution strategy (`newest_wins` by default; `keep_conflict` preserves conflict files)
+    #[serde(default)]
+    pub conflict_strategy: SyncConflictStrategy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +61,7 @@ struct SyncFileRecord {
 struct RemoteFileInfo {
     rel_path: String,
     etag: String,
+    last_modified_unix: u64,
     is_collection: bool,
 }
 
@@ -289,8 +299,13 @@ fn parse_propfind_xml(xml: &str, base_path_prefix: &str) -> Vec<RemoteFileInfo> 
             continue;
         };
 
+        let last_modified_raw = extract_xml_tag_text(block, "getlastmodified");
+        let last_modified_unix = last_modified_raw
+            .as_deref()
+            .and_then(parse_http_date_unix)
+            .unwrap_or(0);
         let etag = extract_xml_tag_text(block, "getetag")
-            .or_else(|| extract_xml_tag_text(block, "getlastmodified"))
+            .or(last_modified_raw)
             .unwrap_or_default()
             .trim_matches('"')
             .to_string();
@@ -298,6 +313,7 @@ fn parse_propfind_xml(xml: &str, base_path_prefix: &str) -> Vec<RemoteFileInfo> 
         items.push(RemoteFileInfo {
             rel_path: rel_norm,
             etag,
+            last_modified_unix,
             is_collection,
         });
     }
@@ -305,6 +321,9 @@ fn parse_propfind_xml(xml: &str, base_path_prefix: &str) -> Vec<RemoteFileInfo> 
 }
 
 fn is_syncable_rel_path(rel_path: &str) -> bool {
+    if is_conflict_copy_path(rel_path) {
+        return false;
+    }
     if rel_path.starts_with(".docrun/") {
         return rel_path == ".docrun/reader/rss_feeds.json"
             || (rel_path.starts_with(".docrun/reader/articles/") && rel_path.ends_with(".json"))
@@ -596,6 +615,7 @@ pub async fn sync_vault_webdav(
     let mut uploaded = 0usize;
     let mut downloaded = 0usize;
     let mut conflicts = 0usize;
+    let mut archived_history = 0usize;
     let mut skipped = 0usize;
     let mut details = Vec::new();
 
@@ -617,6 +637,7 @@ pub async fn sync_vault_webdav(
                 let resp = client
                     .put(&put_url)
                     .basic_auth(&config.username, Some(&config.password))
+                    .header("X-OC-Mtime", mtime.to_string())
                     .body(bytes)
                     .send()
                     .await
@@ -663,18 +684,24 @@ pub async fn sync_vault_webdav(
                     .map(|s| s.trim_matches('"').to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| rem.etag.clone());
+                let header_ts = resp
+                    .headers()
+                    .get("last-modified")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_http_date_unix)
+                    .unwrap_or(0);
+                let remote_ts = if rem.last_modified_unix > 0 {
+                    rem.last_modified_unix
+                } else {
+                    header_ts
+                };
                 let bytes = resp.bytes().await.map_err(|e| format!("读取下载内容失败: {e}"))?;
                 let dest = vault_root.join(&rel);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 fs::write(&dest, &bytes).map_err(|e| format!("写入本地文件 {rel} 失败: {e}"))?;
-                let meta = fs::metadata(&dest).ok();
-                let mtime = meta
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+                let mtime = set_file_mtime_unix(&dest, remote_ts);
                 state.entries.insert(
                     rel.clone(),
                     SyncFileRecord {
@@ -709,6 +736,7 @@ pub async fn sync_vault_webdav(
                     let resp = client
                         .put(&put_url)
                         .basic_auth(&config.username, Some(&config.password))
+                        .header("X-OC-Mtime", mtime.to_string())
                         .body(bytes)
                         .send()
                         .await
@@ -746,14 +774,20 @@ pub async fn sync_vault_webdav(
                     if !resp.status().is_success() {
                         return Err(format!("拉取更新 {rel} 失败 (HTTP {})", resp.status().as_u16()));
                     }
+                    let header_ts = resp
+                        .headers()
+                        .get("last-modified")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_http_date_unix)
+                        .unwrap_or(0);
+                    let remote_ts = if rem.last_modified_unix > 0 {
+                        rem.last_modified_unix
+                    } else {
+                        header_ts
+                    };
                     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
                     fs::write(local_path, &bytes).map_err(|e| e.to_string())?;
-                    let new_mtime = fs::metadata(local_path)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(*mtime);
+                    let new_mtime = set_file_mtime_unix(local_path, remote_ts);
                     state.entries.insert(
                         rel.clone(),
                         SyncFileRecord {
@@ -780,6 +814,17 @@ pub async fn sync_vault_webdav(
                     if !resp.status().is_success() {
                         return Err(format!("冲突检查失败 {rel} (HTTP {})", resp.status().as_u16()));
                     }
+                    let header_ts = resp
+                        .headers()
+                        .get("last-modified")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_http_date_unix)
+                        .unwrap_or(0);
+                    let remote_ts = if rem.last_modified_unix > 0 {
+                        rem.last_modified_unix
+                    } else {
+                        header_ts
+                    };
                     let remote_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
                     if local_bytes == remote_bytes.as_ref() {
                         state.entries.insert(
@@ -792,24 +837,121 @@ pub async fn sync_vault_webdav(
                         );
                         skipped += 1;
                     } else {
-                        // Keep local file intact, save remote copy as `.conflict-<ts>` so zero data is ever lost
-                        let conflict_rel = make_conflict_rel_path(&rel);
-                        let conflict_full = vault_root.join(&conflict_rel);
-                        if let Some(parent) = conflict_full.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        fs::write(&conflict_full, &remote_bytes).map_err(|e| e.to_string())?;
-                        state.entries.insert(
-                            rel.clone(),
-                            SyncFileRecord {
-                                local_mtime: *mtime,
-                                local_size: *size,
-                                remote_etag: rem.etag.clone(),
-                            },
-                        );
-                        conflicts += 1;
-                        if details.len() < 40 {
-                            details.push(format!("⚠ 冲突副本 {conflict_rel}"));
+                        let effective_strategy = if is_auto_merge_metadata_path(&rel) {
+                            SyncConflictStrategy::NewestWins
+                        } else {
+                            config.conflict_strategy
+                        };
+
+                        match effective_strategy {
+                            SyncConflictStrategy::NewestWins => {
+                                match decide_timestamp_winner(*mtime, remote_ts) {
+                                    TimestampWinner::Remote => {
+                                        let archived = archive_overwritten_markdown(
+                                            vault_root,
+                                            &rel,
+                                            &local_bytes,
+                                        );
+                                        if archived {
+                                            archived_history += 1;
+                                        }
+                                        fs::write(local_path, &remote_bytes)
+                                            .map_err(|e| e.to_string())?;
+                                        let new_mtime = set_file_mtime_unix(local_path, remote_ts);
+                                        state.entries.insert(
+                                            rel.clone(),
+                                            SyncFileRecord {
+                                                local_mtime: new_mtime,
+                                                local_size: remote_bytes.len() as u64,
+                                                remote_etag: rem.etag.clone(),
+                                            },
+                                        );
+                                        downloaded += 1;
+                                        if details.len() < 40 {
+                                            details.push(if archived {
+                                                format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
+                                            } else {
+                                                format!("↓ 云端较新，已更新本地 {rel}")
+                                            });
+                                        }
+                                    }
+                                    TimestampWinner::Local => {
+                                        let archived = archive_overwritten_markdown(
+                                            vault_root,
+                                            &rel,
+                                            &remote_bytes,
+                                        );
+                                        if archived {
+                                            archived_history += 1;
+                                        }
+                                        let put_url = join_dav_url(
+                                            &config.endpoint_url,
+                                            &config.remote_root,
+                                            Some(&rel),
+                                            false,
+                                        );
+                                        let put_resp = client
+                                            .put(&put_url)
+                                            .basic_auth(&config.username, Some(&config.password))
+                                            .header("X-OC-Mtime", mtime.to_string())
+                                            .body(local_bytes)
+                                            .send()
+                                            .await
+                                            .map_err(|e| format!("上传较新版本 {rel} 失败: {e}"))?;
+                                        if !put_resp.status().is_success() {
+                                            return Err(format!(
+                                                "上传较新版本 {rel} 失败 (HTTP {})",
+                                                put_resp.status().as_u16()
+                                            ));
+                                        }
+                                        let new_etag = put_resp
+                                            .headers()
+                                            .get("etag")
+                                            .and_then(|v| v.to_str().ok())
+                                            .map(|s| s.trim_matches('"').to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| rem.etag.clone());
+                                        state.entries.insert(
+                                            rel.clone(),
+                                            SyncFileRecord {
+                                                local_mtime: *mtime,
+                                                local_size: *size,
+                                                remote_etag: new_etag,
+                                            },
+                                        );
+                                        uploaded += 1;
+                                        if details.len() < 40 {
+                                            details.push(if archived {
+                                                format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
+                                            } else {
+                                                format!("↑ 本地较新，已更新云端 {rel}")
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            SyncConflictStrategy::KeepConflict => {
+                                // Keep local file intact, save remote copy as `.conflict-<ts>` so zero data is ever lost
+                                let conflict_rel = make_conflict_rel_path(&rel);
+                                let conflict_full = vault_root.join(&conflict_rel);
+                                if let Some(parent) = conflict_full.parent() {
+                                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                                }
+                                fs::write(&conflict_full, &remote_bytes)
+                                    .map_err(|e| e.to_string())?;
+                                state.entries.insert(
+                                    rel.clone(),
+                                    SyncFileRecord {
+                                        local_mtime: *mtime,
+                                        local_size: *size,
+                                        remote_etag: rem.etag.clone(),
+                                    },
+                                );
+                                conflicts += 1;
+                                if details.len() < 40 {
+                                    details.push(format!("⚠ 冲突副本 {conflict_rel}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -823,14 +965,194 @@ pub async fn sync_vault_webdav(
         let _ = rebuild_vault_index(vault_root);
     }
 
-    let summary = format!(
-        "WebDAV 同步完成：上传 {uploaded}，下载 {downloaded}，冲突副本 {conflicts}，跳过 {skipped}"
-    );
+    let mut summary = format!("WebDAV 同步完成：上传 {uploaded}，下载 {downloaded}");
+    if archived_history > 0 {
+        summary.push_str(&format!("，旧版入历史 {archived_history}"));
+    }
+    if conflicts > 0 {
+        summary.push_str(&format!("，冲突副本 {conflicts}"));
+    }
+    summary.push_str(&format!("，跳过 {skipped}"));
     Ok(WebDavSyncReport {
         ok: true,
         uploaded,
         downloaded,
         conflicts,
+        skipped,
+        summary,
+        details,
+    })
+}
+
+fn load_backup_state(vault_root: &Path) -> SyncStateFile {
+    let path = vault_root.join(".docrun").join("webdav_backup_state.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_backup_state(vault_root: &Path, state: &SyncStateFile) -> Result<(), String> {
+    let dir = vault_root.join(".docrun");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("webdav_backup_state.json");
+    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+/// Strictly one-way cloud backup (local Vault -> WebDAV backup folder).
+/// Never downloads, never modifies local files, and never interferes with bidirectional sync state.
+pub async fn backup_vault_webdav(
+    vault_root: &Path,
+    config: &WebDavConfig,
+    backup_root: &str,
+    timestamped_subfolder: bool,
+) -> Result<WebDavSyncReport, String> {
+    let parsed = validate_endpoint_url(&config.endpoint_url)?;
+    let client = build_client()?;
+
+    let raw_root = if backup_root.trim().is_empty() {
+        "DocRunBackups"
+    } else {
+        backup_root.trim()
+    };
+    let clean_base = normalize_remote_root(raw_root);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let target_root = if timestamped_subfolder {
+        let stamp = format_utc_backup_stamp(now_secs);
+        if clean_base.is_empty() {
+            stamp
+        } else {
+            format!("{clean_base}/{stamp}")
+        }
+    } else {
+        clean_base
+    };
+
+    let backup_cfg = WebDavConfig {
+        endpoint_url: config.endpoint_url.clone(),
+        username: config.username.clone(),
+        password: config.password.clone(),
+        remote_root: target_root.clone(),
+        conflict_strategy: config.conflict_strategy,
+    };
+
+    let base_path_prefix = {
+        let ep = parsed.path().trim_matches('/');
+        match (ep.is_empty(), target_root.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => ep.to_string(),
+            (true, false) => target_root.clone(),
+            (false, false) => format!("{ep}/{target_root}"),
+        }
+    };
+
+    let mut created_dirs = HashSet::new();
+    ensure_remote_dir(&client, &backup_cfg, "", &mut created_dirs).await?;
+
+    let local_files = collect_local_sync_files(vault_root);
+    let mut state = if timestamped_subfolder {
+        SyncStateFile::default()
+    } else {
+        load_backup_state(vault_root)
+    };
+    let remote_files = if timestamped_subfolder {
+        BTreeMap::new()
+    } else {
+        list_remote_tree(&client, &backup_cfg, &base_path_prefix)
+            .await
+            .unwrap_or_default()
+    };
+
+    let mut uploaded = 0usize;
+    let mut skipped = 0usize;
+    let mut details = Vec::new();
+
+    for (rel, (local_path, mtime, size)) in local_files {
+        let state_key = format!("{target_root}::{rel}");
+        if !timestamped_subfolder {
+            if let Some(rem) = remote_files.get(&rel) {
+                if let Some(prev) = state.entries.get(&state_key) {
+                    if prev.local_mtime == mtime
+                        && prev.local_size == size
+                        && (prev.remote_etag.is_empty()
+                            || rem.etag.is_empty()
+                            || prev.remote_etag == rem.etag)
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = Path::new(&rel).parent().and_then(|p| p.to_str()) {
+            if !parent.is_empty() {
+                ensure_remote_dir(&client, &backup_cfg, parent, &mut created_dirs).await?;
+            }
+        }
+        let bytes = fs::read(&local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
+        let put_url = join_dav_url(
+            &backup_cfg.endpoint_url,
+            &backup_cfg.remote_root,
+            Some(&rel),
+            false,
+        );
+        let resp = client
+            .put(&put_url)
+            .basic_auth(&backup_cfg.username, Some(&backup_cfg.password))
+            .header("X-OC-Mtime", mtime.to_string())
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| format!("备份上传 {rel} 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "备份上传 {rel} 失败 (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+        let new_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string();
+        if !timestamped_subfolder {
+            state.entries.insert(
+                state_key,
+                SyncFileRecord {
+                    local_mtime: mtime,
+                    local_size: size,
+                    remote_etag: new_etag,
+                },
+            );
+        }
+        uploaded += 1;
+        if details.len() < 40 {
+            details.push(format!("↑ 备份 {rel}"));
+        }
+    }
+
+    if !timestamped_subfolder {
+        let _ = save_backup_state(vault_root, &state);
+    }
+
+    let label = if target_root.is_empty() {
+        "/"
+    } else {
+        target_root.as_str()
+    };
+    let summary = format!("WebDAV 备份完成（{label}）：上传 {uploaded}，跳过 {skipped}");
+    Ok(WebDavSyncReport {
+        ok: true,
+        uploaded,
+        downloaded: 0,
+        conflicts: 0,
         skipped,
         summary,
         details,
@@ -851,7 +1173,7 @@ mod tests {
   </d:response>
   <d:response>
     <d:href>/dav/DocRunVault/Welcome.md</d:href>
-    <d:propstat><d:prop><d:resourcetype/><d:getetag>"abc-123"</d:getetag></d:prop></d:propstat>
+    <d:propstat><d:prop><d:resourcetype/><d:getetag>"abc-123"</d:getetag><d:getlastmodified>Mon, 21 Dec 2026 14:30:00 GMT</d:getlastmodified></d:prop></d:propstat>
   </d:response>
   <d:response>
     <d:href>/dav/DocRunVault/notes/%E6%B5%8B%E8%AF%95.md</d:href>
@@ -863,10 +1185,13 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel_path, "Welcome.md");
         assert_eq!(items[0].etag, "abc-123");
+        assert!(items[0].last_modified_unix > 1_790_000_000);
         assert_eq!(items[1].rel_path, "notes/测试.md");
         assert_eq!(items[1].etag, "def-456");
 
         assert!(is_syncable_rel_path("notes/测试.md"));
+        assert!(!is_syncable_rel_path("notes/测试.conflict-1797850000.md"));
+        assert!(!is_syncable_rel_path("notes/测试.baidu-conflict-1797850000.md"));
         assert!(is_syncable_rel_path("assets/img.png"));
         assert!(is_syncable_rel_path(".docrun/reader/rss_feeds.json"));
         assert!(!is_syncable_rel_path(".docrun/index.db"));

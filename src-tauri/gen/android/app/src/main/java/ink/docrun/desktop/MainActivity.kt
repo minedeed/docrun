@@ -73,6 +73,8 @@ class MainActivity : TauriActivity() {
   private var readerOverlay: LinearLayout? = null
   private var readerToolbar: LinearLayout? = null
   private var readerBackBtn: TextView? = null
+  private var readerRefreshBtn: TextView? = null
+  private var readerExternalBtn: TextView? = null
   private var readerTitleView: TextView? = null
   private var readerExtractBtn: TextView? = null
   private var readerWebView: WebView? = null
@@ -414,6 +416,8 @@ class MainActivity : TauriActivity() {
       val muted = if (isLight) Color.parseColor("#475569") else Color.parseColor("#94a3b8")
       readerTitleView?.setTextColor(fg)
       readerBackBtn?.setTextColor(muted)
+      readerRefreshBtn?.setTextColor(muted)
+      readerExternalBtn?.setTextColor(muted)
     } catch (_: Throwable) {
       // Ignore malformed color input
     }
@@ -469,6 +473,34 @@ class MainActivity : TauriActivity() {
       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
     }
 
+    val refreshBtn = TextView(this).apply {
+      text = "刷新"
+      setTextColor(muted)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      setOnClickListener {
+        readerWebView?.reload()
+      }
+    }
+
+    val externalBtn = TextView(this).apply {
+      text = "浏览器"
+      setTextColor(muted)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      setOnClickListener {
+        val u = readerWebView?.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+          ?: pendingFetchUrl
+        if (!u.isNullOrBlank()) {
+          try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(u))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+          } catch (_: Throwable) {}
+        }
+      }
+    }
+
     val pillBg = GradientDrawable().apply {
       setColor(Color.parseColor("#0284c7"))
       cornerRadius = dp(8).toFloat()
@@ -490,6 +522,8 @@ class MainActivity : TauriActivity() {
 
     toolbar.addView(backBtn)
     toolbar.addView(titleView)
+    toolbar.addView(refreshBtn)
+    toolbar.addView(externalBtn)
     toolbar.addView(extractBtn)
 
     val divider = View(this).apply {
@@ -510,6 +544,7 @@ class MainActivity : TauriActivity() {
         isScrollbarFadingEnabled = false
       }
       settings.javaScriptEnabled = true
+      settings.javaScriptCanOpenWindowsAutomatically = true
       settings.domStorageEnabled = true
       @Suppress("DEPRECATION")
       settings.databaseEnabled = true
@@ -518,11 +553,8 @@ class MainActivity : TauriActivity() {
       settings.builtInZoomControls = true
       settings.displayZoomControls = false
       settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-      // Present as standard mobile Chrome rather than stripped WebView
-      val cleanUa = settings.userAgentString
-        .replace("; wv", "")
-        .replace("Version/4.0 ", "")
-      settings.userAgentString = cleanUa
+      // Keep Android System WebView's authentic default User-Agent so it stays consistent
+      // with Chromium's Sec-CH-UA Client Hints headers during interactive verification.
 
       CookieManager.getInstance().setAcceptCookie(true)
       CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -531,6 +563,9 @@ class MainActivity : TauriActivity() {
         override fun onReceivedTitle(view: WebView?, title: String?) {
           if (!title.isNullOrBlank()) {
             readerTitleView?.text = title
+            if (!baiduOAuthMode && pendingFetchId != null && isEarlyVerificationTitleOrUrl(view?.url ?: "", title)) {
+              revealPendingVerificationImmediately(view?.url ?: pendingFetchUrl ?: "")
+            }
           }
         }
       }
@@ -547,7 +582,14 @@ class MainActivity : TauriActivity() {
             dispatchJsCallback("__docrunBaiduOAuth", null, JSONObject().apply { put("url", u) })
             return true
           }
-          return !(u.startsWith("http://") || u.startsWith("https://"))
+          return !(u.startsWith("http://") || u.startsWith("https://") || u.startsWith("about:") || u.startsWith("blob:"))
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+          super.onPageStarted(view, url, favicon)
+          if (!baiduOAuthMode && pendingFetchId != null && !url.isNullOrBlank() && isEarlyVerificationTitleOrUrl(url, "")) {
+            revealPendingVerificationImmediately(url)
+          }
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
@@ -573,6 +615,8 @@ class MainActivity : TauriActivity() {
     readerOverlay = overlay
     readerToolbar = toolbar
     readerBackBtn = backBtn
+    readerRefreshBtn = refreshBtn
+    readerExternalBtn = externalBtn
     readerTitleView = titleView
     readerExtractBtn = extractBtn
     readerWebView = wv
@@ -581,6 +625,9 @@ class MainActivity : TauriActivity() {
 
   private fun showReaderOverlay() {
     readerOverlay?.let { overlay ->
+      overlay.alpha = 1f
+      overlay.isClickable = true
+      overlay.isFocusable = true
       overlay.visibility = View.VISIBLE
       overlay.bringToFront()
       // Re-add so this callback sits above Tauri's back-button callback (LIFO order):
@@ -591,14 +638,62 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun prepareHiddenOverlayForFetch() {
+    readerOverlay?.let { overlay ->
+      // Keep full measured screen dimensions (INVISIBLE instead of GONE 0x0) so WebView
+      // lays out pages normally while remaining hidden and non-interactive during headless fetch.
+      overlay.alpha = 0f
+      overlay.isClickable = false
+      overlay.isFocusable = false
+      overlay.visibility = View.INVISIBLE
+      overlayBackCallback.isEnabled = false
+    }
+  }
+
   private fun hideReaderOverlay() {
-    readerOverlay?.visibility = View.GONE
+    readerOverlay?.let { overlay ->
+      overlay.alpha = 1f
+      overlay.visibility = View.GONE
+    }
     overlayBackCallback.isEnabled = false
     if (baiduOAuthMode) {
       baiduOAuthMode = false
       baiduOAuthCaptured = false
       readerExtractBtn?.text = "提取正文"
     }
+  }
+
+  private fun isEarlyVerificationTitleOrUrl(url: String, title: String): Boolean {
+    val u = url.lowercase()
+    val t = title.lowercase()
+    return u.contains("/cdn-cgi/challenge-platform") ||
+      u.contains("__cf_chl_") ||
+      u.contains("wappoc_appmsgcaptcha") ||
+      u.contains("/mp/verify") ||
+      u.contains("/captcha/") ||
+      t.contains("just a moment") ||
+      t.contains("attention required") ||
+      t.contains("checking your browser") ||
+      t.contains("请稍候") ||
+      t.contains("安全验证") ||
+      t.contains("人机验证") ||
+      t.contains("环境异常")
+  }
+
+  private fun revealPendingVerificationImmediately(currentUrl: String) {
+    val reqId = pendingFetchId ?: return
+    val effectiveUrl = currentUrl.ifBlank { pendingFetchUrl ?: "" }
+    pendingFetchId = null
+    pendingFetchUrl = null
+    clearPendingFetchTimers()
+    showReaderOverlay()
+    val payload = JSONObject().apply {
+      put("status", "needs_verification")
+      put("final_url", effectiveUrl)
+      put("html", "")
+      put("reason", "检测到站点安全验证，已立即打开内置页面（若无法通过请点右上角「浏览器」）")
+    }
+    dispatchJsCallback("__docrunResolveAndroidReader", reqId, payload)
   }
 
   private fun checkBaiduOAuthAutoCapture(url: String?) {
@@ -694,7 +789,7 @@ class MainActivity : TauriActivity() {
     pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
     val runnable = Runnable { finalizePendingHeadlessFetch() }
     pendingSettleRunnable = runnable
-    mainHandler.postDelayed(runnable, 1300L)
+    mainHandler.postDelayed(runnable, 600L)
   }
 
   private fun detectVerificationReason(
@@ -708,6 +803,7 @@ class MainActivity : TauriActivity() {
     val reqLower = requestedUrl.lowercase()
     val combined = "${title}\n${text}".lowercase()
     val htmlLower = html.take(12000).lowercase()
+    val textLen = text.replace(Regex("\\s+"), "").length
 
     if (
       urlLower.contains("wappoc_appmsgcaptcha") ||
@@ -717,30 +813,41 @@ class MainActivity : TauriActivity() {
     ) {
       return "目标页面触发了微信环境验证，请在下方完成验证后点击右上角「提取正文」"
     }
-
-    val wechatMarkers = listOf("环境异常", "当前环境异常", "去验证", "完成验证后即可继续访问")
-    if (wechatMarkers.any { combined.contains(it) || htmlLower.contains(it) }) {
-      return "检测到微信安全验证，请在当前页面完成验证后点击右上角「提取正文」"
+    if (urlLower.contains("/cdn-cgi/challenge-platform") || urlLower.contains("__cf_chl_")) {
+      return "检测到 Cloudflare 安全验证，请完成后点击「提取正文」（或点右上角「浏览器」打开）"
     }
 
-    val genericMarkers = listOf(
-      "请完成安全验证",
-      "人机验证",
-      "滑动验证",
-      "访问过于频繁",
-      "just a moment",
-      "checking your browser",
-      "cf-challenge",
-      "turnstile",
-      "g-recaptcha",
-      "hcaptcha",
-      "verify you are human"
-    )
-    if (genericMarkers.any { combined.contains(it) || htmlLower.contains(it) }) {
-      return "目标站点要求安全验证，请完成验证后点击右上角「提取正文」"
+    // Only inspect visible text / HTML widget markers when the page has short text
+    // so already-verified articles that include Turnstile/reCAPTCHA footer scripts never false-positive.
+    if (textLen <= 900) {
+      val wechatMarkers = listOf("环境异常", "当前环境异常", "去验证", "完成验证后即可继续访问")
+      if (wechatMarkers.any { combined.contains(it) }) {
+        return "检测到微信安全验证，请在当前页面完成验证后点击右上角「提取正文」"
+      }
+
+      val textMarkers = listOf(
+        "请完成安全验证",
+        "人机验证",
+        "滑动验证",
+        "访问过于频繁",
+        "just a moment",
+        "checking your browser",
+        "attention required! | cloudflare",
+        "enable javascript and cookies to continue",
+        "verify you are human"
+      )
+      if (textMarkers.any { combined.contains(it) }) {
+        return "目标站点要求安全验证，请完成验证后点击右上角「提取正文」（或点「浏览器」打开）"
+      }
+
+      if (textLen <= 500) {
+        val widgetMarkers = listOf("cf-challenge", "cf-turnstile", "g-recaptcha", "h-captcha", "hcaptcha")
+        if (widgetMarkers.any { htmlLower.contains(it) }) {
+          return "目标站点要求安全验证，请完成验证后点击右上角「提取正文」（或点「浏览器」打开）"
+        }
+      }
     }
 
-    val textLen = text.replace(Regex("\\s+"), "").length
     if (textLen < 40 && (reqLower.contains("mp.weixin.qq.com") || urlLower.contains("captcha"))) {
       return "页面尚未完成验证或正文为空，请在当前页面查看后点击「提取正文」"
     }
@@ -925,12 +1032,16 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun readerOpenWebview(url: String) {
       runOnUiThread {
+        clearPendingFetchTimers()
+        pendingFetchId = null
+        pendingFetchUrl = url
         val wv = ensureReaderOverlay()
         baiduOAuthMode = false
         baiduOAuthCaptured = false
         readerExtractBtn?.text = "提取正文"
+        val wasHidden = readerOverlay?.visibility != View.VISIBLE
         showReaderOverlay()
-        if (url.isNotBlank() && wv.url != url) {
+        if (url.isNotBlank() && (wasHidden || wv.url != url)) {
           readerTitleView?.text = url
           wv.loadUrl(url)
         }
@@ -946,14 +1057,14 @@ class MainActivity : TauriActivity() {
         baiduOAuthMode = false
         baiduOAuthCaptured = false
         readerExtractBtn?.text = "提取正文"
-        hideReaderOverlay()
+        prepareHiddenOverlayForFetch()
         pendingFetchId = requestId
         pendingFetchUrl = url
         readerTitleView?.text = url
 
         val timeoutRunnable = Runnable { finalizePendingHeadlessFetch() }
         pendingTimeoutRunnable = timeoutRunnable
-        mainHandler.postDelayed(timeoutRunnable, 12000L)
+        mainHandler.postDelayed(timeoutRunnable, 5000L)
 
         wv.loadUrl(url)
       }

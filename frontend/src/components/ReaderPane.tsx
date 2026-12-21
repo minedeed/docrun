@@ -1011,11 +1011,15 @@ const ReaderPane = memo(function ReaderPane({
         statusCode: page.status_code,
       });
       if (rawCheck.detected) {
-        await tryHeadlessWebviewFallback(
+        // Already confirmed as a verification / Cloudflare / CAPTCHA gate:
+        // open the visible native WebView immediately (0ms hidden wait, real full viewport)
+        // instead of stalling 6-12s in a hidden WebView.
+        switchToNormalWebpage(
           rawCheck.fallbackUrl,
           rawCheck.reason,
-          Boolean(page.frame_blocked),
-          pushHistory
+          true,
+          pushHistory,
+          false
         );
         return;
       }
@@ -1032,11 +1036,20 @@ const ReaderPane = memo(function ReaderPane({
         cleanedText: cleanPlainText,
         statusCode: page.status_code,
       });
-      if (cleanCheck.detected || cleanPlainText.length < 100) {
+      if (cleanCheck.detected) {
+        switchToNormalWebpage(
+          cleanCheck.fallbackUrl,
+          cleanCheck.reason,
+          true,
+          pushHistory,
+          false
+        );
+        return;
+      }
+      if (cleanPlainText.length < 100) {
         await tryHeadlessWebviewFallback(
-          cleanCheck.detected ? cleanCheck.fallbackUrl : page.final_url,
-          cleanCheck.reason ??
-            "该页面依赖浏览器渲染，已尝试无头加载",
+          page.final_url,
+          "该页面依赖浏览器渲染，已尝试无头加载",
           Boolean(page.frame_blocked),
           pushHistory
         );
@@ -3009,7 +3022,7 @@ const ReaderPane = memo(function ReaderPane({
                 </h3>
                 <p className="text-xs leading-relaxed text-slate-400">
                   {isTauriRuntime()
-                    ? "无头加载遇到验证或禁嵌限制，已自动弹出内置浏览窗口。你在窗口里完成验证或看到正文后，点击下方「提取窗口正文」即可导入简洁阅读器。"
+                    ? "该页面触发了站点验证或禁嵌限制，已立即打开内置浏览窗口。在窗口完成验证看到正文后，点击下方「提取窗口正文」即可导入阅读器；若 Cloudflare 等站点严格限制内置 WebView 无法通过验证，请直接点「用系统浏览器打开」。"
                     : "该站点禁止内嵌（X-Frame-Options / CSP），请点击下方按钮在浏览器标签页中直接打开正常网页。"}
                 </p>
                 <p className="truncate font-mono text-[11px] text-slate-500">

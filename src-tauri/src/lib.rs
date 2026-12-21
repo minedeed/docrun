@@ -9,17 +9,26 @@ use std::time::{Duration, Instant};
 
 pub mod baidu_pan;
 pub mod companion;
+pub mod s3_backup;
+pub mod sync_common;
 pub mod updater;
 pub mod webdav;
 
+use s3_backup::{
+    backup_vault_s3, sync_vault_s3, test_s3_connection, S3BackupConfig, S3BackupReport,
+    S3SyncReport, S3TestResult,
+};
+use sync_common::SyncConflictStrategy;
+
 use baidu_pan::{
-    build_baidu_auth_url, check_baidu_relay_health, exchange_baidu_auth_code,
-    get_baidu_builtin_defaults, parse_baidu_oauth_callback_url, parse_baidu_relay_callback_url,
-    poll_baidu_device_token, refresh_baidu_access_token, request_baidu_device_code,
-    resolve_effective_app_key, resolve_effective_secret_key, sync_vault_baidu_pan,
-    test_baidu_pan_connection, BaiduDeviceCodeResult, BaiduDeviceTokenPollResult,
-    BaiduOAuthCallbackParsed, BaiduOAuthSuccessEvent, BaiduPanBuiltinDefaults, BaiduPanConfig,
-    BaiduPanSyncReport, BaiduPanTokenResult, BaiduPanUserInfo, DEFAULT_BAIDU_OAUTH_RELAY_URL,
+    backup_vault_baidu_pan, build_baidu_auth_url, check_baidu_relay_health,
+    exchange_baidu_auth_code, get_baidu_builtin_defaults, parse_baidu_oauth_callback_url,
+    parse_baidu_relay_callback_url, poll_baidu_device_token, refresh_baidu_access_token,
+    request_baidu_device_code, resolve_effective_app_key, resolve_effective_secret_key,
+    sync_vault_baidu_pan, test_baidu_pan_connection, BaiduDeviceCodeResult,
+    BaiduDeviceTokenPollResult, BaiduOAuthCallbackParsed, BaiduOAuthSuccessEvent,
+    BaiduPanBuiltinDefaults, BaiduPanConfig, BaiduPanSyncReport, BaiduPanTokenResult,
+    BaiduPanUserInfo, DEFAULT_BAIDU_OAUTH_RELAY_URL,
 };
 
 use companion::{
@@ -30,7 +39,8 @@ use updater::{
     AppUpdateInfo, AppUpdateInstallResult,
 };
 use webdav::{
-    sync_vault_webdav, test_webdav_connection, WebDavConfig, WebDavSyncReport, WebDavTestResult,
+    backup_vault_webdav, sync_vault_webdav, test_webdav_connection, WebDavConfig,
+    WebDavSyncReport, WebDavTestResult,
 };
 
 use docrun_reader::{
@@ -798,6 +808,49 @@ async fn vault_webdav_sync(
     sync_vault_webdav(&root, &config).await
 }
 
+#[tauri::command]
+async fn vault_webdav_backup(
+    state: State<'_, AppState>,
+    config: WebDavConfig,
+    backup_root: String,
+    timestamped_subfolder: Option<bool>,
+) -> Result<WebDavSyncReport, String> {
+    let root = active_vault_root(&state)?;
+    backup_vault_webdav(
+        &root,
+        &config,
+        &backup_root,
+        timestamped_subfolder.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn vault_s3_test(config: S3BackupConfig) -> Result<S3TestResult, String> {
+    test_s3_connection(&config).await
+}
+
+#[tauri::command]
+async fn vault_s3_sync(
+    state: State<'_, AppState>,
+    config: S3BackupConfig,
+    sync_prefix: Option<String>,
+) -> Result<S3SyncReport, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    sync_vault_s3(&root, &config, sync_prefix.as_deref().unwrap_or("DocRunVault")).await
+}
+
+#[tauri::command]
+async fn vault_s3_backup(
+    state: State<'_, AppState>,
+    config: S3BackupConfig,
+    timestamped_subfolder: Option<bool>,
+) -> Result<S3BackupReport, String> {
+    let root = active_vault_root(&state)?;
+    backup_vault_s3(&root, &config, timestamped_subfolder.unwrap_or(false)).await
+}
+
 #[cfg(not(mobile))]
 const BAIDU_OAUTH_WINDOW_LABEL: &str = "docrun-baidu-oauth";
 #[cfg(not(mobile))]
@@ -897,6 +950,7 @@ async fn vault_baidu_complete_oauth_callback(
             expires_at_unix: token.expires_at_unix,
             remote_root,
             sync_ebook_files: false,
+            conflict_strategy: SyncConflictStrategy::default(),
         };
         let user = test_baidu_pan_connection(&test_cfg).await.ok();
         return Ok(BaiduOAuthSuccessEvent {
@@ -1045,6 +1099,7 @@ async fn vault_baidu_relay_login(
                             expires_at_unix: token.expires_at_unix,
                             remote_root,
                             sync_ebook_files: false,
+                            conflict_strategy: SyncConflictStrategy::default(),
                         };
                         let user = test_baidu_pan_connection(&test_cfg).await.ok();
                         let ev = BaiduOAuthSuccessEvent {
@@ -1130,6 +1185,7 @@ async fn complete_baidu_oauth_parsed(
         expires_at_unix: token.expires_at_unix,
         remote_root: defaults.default_remote_root,
         sync_ebook_files: false,
+        conflict_strategy: SyncConflictStrategy::default(),
     };
     let user = test_baidu_pan_connection(&test_cfg).await.ok();
     Ok(BaiduOAuthSuccessEvent {
@@ -1292,6 +1348,23 @@ async fn vault_baidu_sync(
     let root = active_vault_root(&state)?;
     mark_internal_write(&state);
     sync_vault_baidu_pan(&root, &config).await
+}
+
+#[tauri::command]
+async fn vault_baidu_backup(
+    state: State<'_, AppState>,
+    config: BaiduPanConfig,
+    backup_root: String,
+    timestamped_subfolder: Option<bool>,
+) -> Result<BaiduPanSyncReport, String> {
+    let root = active_vault_root(&state)?;
+    backup_vault_baidu_pan(
+        &root,
+        &config,
+        &backup_root,
+        timestamped_subfolder.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1606,9 +1679,11 @@ fn ensure_reader_webview(
         return Ok(existing);
     }
 
+    // Use each platform's authentic native WebView engine UA (WebKitGTK / WKWebView / WebView2)
+    // instead of spoofing a mismatched Chrome UA string, so interactive verification widgets
+    // see an honest, consistent browser environment.
     WebviewWindowBuilder::new(app, READER_WEBVIEW_LABEL, WebviewUrl::External(parsed))
         .title("DocRun 原网页浏览")
-        .user_agent(CHROME_USER_AGENT)
         .inner_size(980.0, 780.0)
         .decorations(true)
         .visible(visible)
@@ -1734,8 +1809,9 @@ async fn reader_webview_fetch(
         false,
     )?;
 
-    // Wait up to 6.5s for PageLoadEvent::Finished (while still allowing immediate wakeup)
-    let wait_deadline = Instant::now() + Duration::from_millis(6500);
+    // Wait up to 2.2s for initial PageLoadEvent::Finished; if subresources or a challenge
+    // iframe stall load completion, begin DOM inspection early so verification pops promptly.
+    let wait_deadline = Instant::now() + Duration::from_millis(2200);
     while load_seq.load(Ordering::SeqCst) == start_seq {
         let now = Instant::now();
         if now >= wait_deadline {
@@ -1743,14 +1819,14 @@ async fn reader_webview_fetch(
         }
         let remaining = wait_deadline.saturating_duration_since(now);
         let _ = tokio::time::timeout(
-            remaining.min(Duration::from_millis(500)),
+            remaining.min(Duration::from_millis(300)),
             finished_notify.notified(),
         )
         .await;
     }
 
     // Give client-side JS / immediate redirects a brief moment to settle
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     let mut last_snap: Option<WebviewDomSnapshot> = None;
     let mut waited_short_settle = false;
@@ -3074,6 +3150,10 @@ pub fn run() {
             vault_clean_orphan_assets,
             vault_webdav_test,
             vault_webdav_sync,
+            vault_webdav_backup,
+            vault_s3_test,
+            vault_s3_sync,
+            vault_s3_backup,
             vault_baidu_builtin_defaults,
             vault_baidu_auth_url,
             vault_baidu_device_code,
@@ -3085,6 +3165,7 @@ pub fn run() {
             vault_baidu_refresh_token,
             vault_baidu_test,
             vault_baidu_sync,
+            vault_baidu_backup,
             vault_find_replace_all,
             export_write_file,
             open_external_url,

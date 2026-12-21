@@ -86,8 +86,9 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     expect(translate("en", "update.verified")).toBe("SHA-256 Verified");
   });
 
-  it("enforces single sync provider and auto-migrates existing Baidu/WebDAV credentials", () => {
+  it("enforces single sync provider, defaults conflict strategy to newest_wins, and auto-migrates existing Baidu/WebDAV credentials", () => {
     expect(loadInitialSettings().syncProvider).toBe("none");
+    expect(loadInitialSettings().syncConflictStrategy).toBe("newest_wins");
 
     localStorage.setItem(
       "docrun_baidu_pan_config_v1",
@@ -95,7 +96,23 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     );
     expect(loadInitialSettings().syncProvider).toBe("baidu");
 
-    persistSettings({ ...DEFAULT_APP_SETTINGS, syncProvider: "webdav" });
-    expect(loadInitialSettings().syncProvider).toBe("webdav");
+    persistSettings({
+      ...DEFAULT_APP_SETTINGS,
+      syncProvider: "s3",
+      syncConflictStrategy: "keep_conflict",
+      s3SyncPrefix: "MyS3Vault",
+      backupTargets: ["local", "baidu", "webdav", "s3", "git"],
+      baiduBackupRoot: "/apps/docrun/MyBackups",
+      webdavBackupRoot: "MyDavBackups",
+      cloudBackupTimestamped: true,
+    });
+    const loaded = loadInitialSettings();
+    expect(loaded.syncProvider).toBe("s3");
+    expect(loaded.syncConflictStrategy).toBe("keep_conflict");
+    expect(loaded.s3SyncPrefix).toBe("MyS3Vault");
+    expect(loaded.backupTargets).toEqual(["local", "baidu", "webdav", "s3", "git"]);
+    expect(loaded.baiduBackupRoot).toBe("/apps/docrun/MyBackups");
+    expect(loaded.webdavBackupRoot).toBe("MyDavBackups");
+    expect(loaded.cloudBackupTimestamped).toBe(true);
   });
 });

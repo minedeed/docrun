@@ -1470,7 +1470,7 @@ export default function TitleBar({
                   : `立即双向同步（${cloudSyncLabel ?? "云同步"}）`
                 : isEn
                   ? "Configure Cloud Sync"
-                  : "配置云同步（百度网盘 / WebDAV / Git）"
+                  : "配置云同步（百度网盘 / WebDAV / S3 / Git）"
             }
           >
             {cloudSyncBusy ? (

@@ -59,11 +59,14 @@ export interface OrphanCleanResult {
   freed_bytes: number;
 }
 
+export type SyncConflictStrategy = "newest_wins" | "keep_conflict";
+
 export interface WebDavConfig {
   endpoint_url: string;
   username: string;
   password: string;
   remote_root: string;
+  conflict_strategy?: SyncConflictStrategy;
 }
 
 export interface WebDavTestResult {
@@ -73,6 +76,42 @@ export interface WebDavTestResult {
 }
 
 export interface WebDavSyncReport {
+  ok: boolean;
+  uploaded: number;
+  downloaded: number;
+  conflicts: number;
+  skipped: number;
+  summary: string;
+  details: string[];
+}
+
+export interface S3BackupConfig {
+  endpoint_url: string;
+  region: string;
+  bucket: string;
+  access_key_id: string;
+  secret_access_key: string;
+  prefix: string;
+  force_path_style: boolean;
+  sync_ebook_files: boolean;
+  conflict_strategy?: SyncConflictStrategy;
+}
+
+export interface S3TestResult {
+  ok: boolean;
+  status_code: number;
+  message: string;
+}
+
+export interface S3BackupReport {
+  ok: boolean;
+  uploaded: number;
+  skipped: number;
+  summary: string;
+  details: string[];
+}
+
+export interface S3SyncReport {
   ok: boolean;
   uploaded: number;
   downloaded: number;
@@ -99,6 +138,7 @@ export interface BaiduPanConfig {
   expires_at_unix: number;
   remote_root: string;
   sync_ebook_files: boolean;
+  conflict_strategy?: SyncConflictStrategy;
 }
 
 export interface BaiduDeviceCodeResult {
@@ -1313,6 +1353,56 @@ export async function vaultWebdavSync(
   return invoke<WebDavSyncReport>("vault_webdav_sync", { config });
 }
 
+export async function vaultWebdavBackup(
+  config: WebDavConfig,
+  backupRoot: string,
+  timestampedSubfolder = false
+): Promise<WebDavSyncReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("WebDAV 云备份仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<WebDavSyncReport>("vault_webdav_backup", {
+    config,
+    backupRoot,
+    timestampedSubfolder,
+  });
+}
+
+export async function vaultS3Test(
+  config: S3BackupConfig
+): Promise<S3TestResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("S3 对象存储备份仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<S3TestResult>("vault_s3_test", { config });
+}
+
+export async function vaultS3Sync(
+  config: S3BackupConfig,
+  syncPrefix = "DocRunVault"
+): Promise<S3SyncReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("S3 对象存储同步仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<S3SyncReport>("vault_s3_sync", {
+    config,
+    syncPrefix,
+  });
+}
+
+export async function vaultS3Backup(
+  config: S3BackupConfig,
+  timestampedSubfolder = false
+): Promise<S3BackupReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("S3 对象存储备份仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<S3BackupReport>("vault_s3_backup", {
+    config,
+    timestampedSubfolder,
+  });
+}
+
 export async function vaultBaiduBuiltinDefaults(): Promise<BaiduPanBuiltinDefaults> {
   if (!isTauriRuntime()) {
     return {
@@ -1522,6 +1612,21 @@ export async function vaultBaiduSync(
   return invoke<BaiduPanSyncReport>("vault_baidu_sync", { config });
 }
 
+export async function vaultBaiduBackup(
+  config: BaiduPanConfig,
+  backupRoot: string,
+  timestampedSubfolder = false
+): Promise<BaiduPanSyncReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("百度网盘云备份仅在原生客户端（桌面端/安卓端）可用");
+  }
+  return invoke<BaiduPanSyncReport>("vault_baidu_backup", {
+    config,
+    backupRoot,
+    timestampedSubfolder,
+  });
+}
+
 // --- Android Native In-App Reader WebView Bridge ---
 
 interface DocRunAndroidNativeBridge {
@@ -1705,7 +1810,7 @@ export async function readerWebviewFetch(
             reason: "内置网页加载超时，请在页面中完成验证后点击「提取正文」",
           });
         }
-      }, 16000);
+      }, 8000);
       pendingAndroidReaderCalls.set(reqId, (res) => {
         window.clearTimeout(timeout);
         resolve(res);
