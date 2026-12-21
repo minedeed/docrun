@@ -233,6 +233,12 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+/// Only advertise an update once both the version is newer AND a matching installer asset
+/// for the current OS/arch/edition has actually been uploaded to the Release.
+pub fn should_report_update(current: &str, latest: &str, has_matched_asset: bool) -> bool {
+    has_matched_asset && is_newer_version(current, latest)
+}
+
 fn prefer_linux_deb() -> bool {
     if std::env::var_os("APPIMAGE").is_some() {
         return false;
@@ -486,11 +492,11 @@ pub async fn check_github_update(
         .map_err(|e| format!("解析版本信息失败: {e}"))?;
 
     let latest = release.tag_name.trim_start_matches(['v', 'V']).to_string();
-    let has_update = is_newer_version(&current, &latest);
 
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let matched = pick_best_asset(&release.assets, os, arch, &edition_str);
+    let has_update = should_report_update(&current, &latest, matched.is_some());
 
     // Best-effort lookup of expected SHA-256 from SHA256SUMS.txt or <asset>.sha256
     let mut expected_sha256 = None;
@@ -864,6 +870,11 @@ mod tests {
         assert!(is_newer_version("0.9.9", "1.0.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
+
+        // Never report an update until the matching platform bundle is actually uploaded
+        assert!(should_report_update("0.1.13", "0.1.14", true));
+        assert!(!should_report_update("0.1.13", "0.1.14", false));
+        assert!(!should_report_update("0.1.14", "0.1.14", true));
 
         let assets = vec![
             GithubReleaseAsset {

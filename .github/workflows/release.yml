@@ -17,10 +17,11 @@ permissions:
 
 jobs:
   create-release:
-    name: Create GitHub Release
+    name: Create Draft GitHub Release
     runs-on: ubuntu-latest
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_id: ${{ steps.create.outputs.id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +35,8 @@ jobs:
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Ensure published GitHub Release exists
+      - name: Ensure draft GitHub Release exists
+        id: create
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
@@ -42,7 +44,7 @@ jobs:
           body: |
             ## DocRun ${{ steps.meta.outputs.tag_name }}
 
-            本地优先跨端 Markdown 笔记 × 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3 & MOBI & TXT & CBZ & PDF）× 多语言本地沙箱 × WebDAV / Git 同步。
+            本地优先跨端 Markdown 笔记 × 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3 & MOBI & TXT & CBZ & PDF）× 多语言本地沙箱 × 百度网盘 / WebDAV / S3 (R2) / Git 云同步与多端备份。
 
             ### 包含安装包
             - **Android 标准版**：`DocRun-android-arm64.apk`
@@ -53,7 +55,7 @@ jobs:
 
             > **macOS 首次打开提示**：若提示「已损坏」或「无法验证开发者」，拖入「应用程序」后在终端执行一次：
             > `xattr -cr /Applications/DocRun.app`
-          draft: false
+          draft: true
           prerelease: false
 
   publish-android:
@@ -138,14 +140,14 @@ jobs:
           (cd dist-apk && sha256sum DocRun-android-arm64.apk > DocRun-android-arm64.apk.sha256 && sha256sum DocRun-Ink-android-arm64.apk > DocRun-Ink-android-arm64.apk.sha256)
           ls -lh dist-apk/
 
-      - name: Upload Android APKs to GitHub Release
+      - name: Upload Android APKs to Draft Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.create-release.outputs.tag_name }}
           files: |
             dist-apk/*.apk
             dist-apk/*.sha256
-          draft: false
+          draft: true
 
   publish-tauri:
     name: Build & Publish Desktop (${{ matrix.platform }})
@@ -233,8 +235,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           tagName: ${{ needs.create-release.outputs.tag_name }}
           releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish Final GitHub Release
+    needs: [create-release, publish-android, publish-tauri]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish Release after all platform bundles finish uploading
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          curl -fsSL -X PATCH \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}" \
+            -d '{"draft":false,"make_latest":"true"}' >/dev/null
+          echo "Published DocRun ${{ needs.create-release.outputs.tag_name }} (release #${RELEASE_ID}) after all bundles succeeded."
