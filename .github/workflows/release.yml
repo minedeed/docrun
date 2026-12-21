@@ -158,7 +158,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
-          - platform: macos-latest
+          - platform: macos-14
             args: "--target aarch64-apple-darwin --bundles dmg"
             extra_args: "--target x86_64-apple-darwin --bundles dmg"
           - platform: windows-latest
@@ -180,7 +180,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Install Linux Tauri Dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -198,7 +198,7 @@ jobs:
       # Passing empty secrets makes them exist as "" which tauri-bundler treats as present
       # (var_os -> Some("")), so it tries to import an empty certificate and the build fails.
       - name: Configure macOS signing environment
-        if: matrix.platform == 'macos-latest'
+        if: startsWith(matrix.platform, 'macos-')
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}

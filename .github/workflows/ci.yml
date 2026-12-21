@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   frontend:
     name: Frontend Test & Build
@@ -29,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,5 +60,27 @@ jobs:
       - name: Run full Linux sandbox integration tests
         if: runner.os == 'Linux'
         run: cargo test -p docrun-runner -p docrun --lib
+      - name: Check entire workspace including src-tauri
+        run: cargo check --workspace
+
+  rust-macos:
+    name: Rust Check & Test (macos-14)
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Run Rust unit tests (cross-platform crates)
+        run: cargo test -p docrun-sandbox -p docrun-vault -p docrun-reader
       - name: Check entire workspace including src-tauri
         run: cargo check --workspace
