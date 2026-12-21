@@ -3364,8 +3364,38 @@ export default function App() {
     showToast,
   ]);
 
+  // Prevent Android WebView / mobile browsers from ever leaving the root document panned off-screen
+  // after soft-keyboard dismissal or focus auto-scroll (only inner containers should scroll).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const resetRootScroll = () => {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0) {
+        document.documentElement.scrollTop = 0;
+        document.documentElement.scrollLeft = 0;
+      }
+      if (document.body.scrollTop !== 0 || document.body.scrollLeft !== 0) {
+        document.body.scrollTop = 0;
+        document.body.scrollLeft = 0;
+      }
+    };
+    window.addEventListener("scroll", resetRootScroll, { passive: true });
+    window.addEventListener("focusout", resetRootScroll, { passive: true });
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", resetRootScroll);
+    vv?.addEventListener("scroll", resetRootScroll);
+    return () => {
+      window.removeEventListener("scroll", resetRootScroll);
+      window.removeEventListener("focusout", resetRootScroll);
+      vv?.removeEventListener("resize", resetRootScroll);
+      vv?.removeEventListener("scroll", resetRootScroll);
+    };
+  }, []);
+
   return (
-    <div className="docrun-app-shell flex h-full flex-col bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80">
+    <div className="docrun-app-shell fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80">
       {/* Custom Frameless TitleBar with Top-Left Menu */}
       <TitleBar
         status={status}
@@ -4631,7 +4661,7 @@ export default function App() {
               : showReader
                 ? "hidden lg:flex"
                 : "hidden"
-          } w-full shrink-0 flex-col ${
+          } min-h-0 w-full shrink-0 flex-col overflow-hidden ${
             workspaceView === "reader"
               ? "lg:flex-1"
               : "border-l border-slate-800/80 lg:w-[var(--dr-reader-w)]"
@@ -5246,13 +5276,13 @@ export default function App() {
 
       {/* Mobile Bottom Tab Bar (< 1024px): Focused on 3 Core Pillars — 笔记 · 书架 · 订阅 */}
       {!(mobileImmersiveBook && mobileTab === "books") && (
-        <nav className="docrun-no-print grid h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
+        <nav className="docrun-no-print grid min-h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
           <button
             type="button"
             onClick={() =>
               setMobileTab((cur) => (cur === "editor" ? "files" : "files"))
             }
-            className={`flex flex-col items-center justify-center gap-1 text-xs ${
+            className={`flex min-h-14 flex-col items-center justify-center gap-1 py-1.5 text-xs ${
               mobileTab === "files" || mobileTab === "editor"
                 ? "text-sky-400"
                 : "text-slate-400"

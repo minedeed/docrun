@@ -861,8 +861,8 @@ export default function TitleBar({
                 }}
                 className={
                   noMotion
-                    ? "docrun-popover absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r-2 border-slate-700 bg-slate-950"
-                    : `docrun-popover docrun-drawer-panel absolute inset-y-0 left-0 flex w-[78vw] max-w-[min(82vw,24rem)] flex-col border-r border-slate-700/80 shadow-2xl ${
+                    ? "docrun-popover absolute inset-y-0 left-0 flex h-full w-[78vw] max-w-[min(82vw,24rem)] flex-col overflow-hidden border-r-2 border-slate-700 bg-slate-950"
+                    : `docrun-popover docrun-drawer-panel absolute inset-y-0 left-0 flex h-full w-[78vw] max-w-[min(82vw,24rem)] flex-col overflow-hidden border-r border-slate-700/80 shadow-2xl ${
                         mobileMenuOpen
                           ? "docrun-drawer-open"
                           : "docrun-drawer-closed"
@@ -870,7 +870,7 @@ export default function TitleBar({
                 }
               >
                 {/* Drawer Header */}
-                <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+                <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-4 py-3">
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-sky-400" />
                     <span className="text-sm font-semibold text-slate-100">
@@ -888,7 +888,7 @@ export default function TitleBar({
                 </div>
 
                 {/* Scrollable Drawer Content */}
-                <div className="flex-1 overflow-y-auto px-2.5 py-3">
+                <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
                   {/* Quick Theme Strip */}
                   <div className="mb-3 rounded-xl border border-slate-800/90 bg-slate-950/50 p-2.5">
                     <div className="mb-2 flex items-center justify-between px-0.5 text-[11px] font-medium text-slate-400">

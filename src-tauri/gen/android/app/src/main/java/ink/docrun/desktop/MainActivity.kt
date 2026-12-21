@@ -126,7 +126,13 @@ class MainActivity : TauriActivity() {
           WindowInsetsCompat.Type.ime()
       )
       view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
-      windowInsets
+      if (!windowInsets.isVisible(WindowInsetsCompat.Type.ime())) {
+        mainWebView?.post {
+          mainWebView?.scrollTo(0, 0)
+          mainWebView?.evaluateJavascript("window.scrollTo(0, 0);", null)
+        }
+      }
+      WindowInsetsCompat.CONSUMED
     }
     ViewCompat.requestApplyInsets(rootView)
 

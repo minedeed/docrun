@@ -47,9 +47,12 @@
 html,
 body,
 #root {
+  width: 100%;
   height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   font-family: var(--docrun-ui-font);
   background-color: var(--color-slate-950);
   color: var(--color-slate-100);
@@ -362,6 +365,8 @@ kbd,
 .docrun-reader-prose {
   line-height: 1.82;
   word-break: break-word;
+  overflow-wrap: anywhere;
+  overflow-x: clip;
 }
 
 .docrun-reader-prose h1 {
@@ -431,8 +436,15 @@ kbd,
   color: var(--docrun-inline-code-fg);
 }
 
+.docrun-reader-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 .docrun-reader-prose table {
-  width: 100%;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 1em 0;
   font-size: 0.9em;
@@ -1150,8 +1162,11 @@ html[data-theme="espresso"] {
   }
   html,
   body,
-  #root {
+  #root,
+  .docrun-app-shell {
+    position: static !important;
     height: auto !important;
+    overflow: visible !important;
     background: #ffffff !important;
     color: #0f172a !important;
   }
