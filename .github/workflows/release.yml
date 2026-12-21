@@ -160,8 +160,7 @@ jobs:
             args: "--bundles deb,appimage"
           - platform: macos-latest
             args: "--target aarch64-apple-darwin --bundles dmg"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin --bundles dmg"
+            extra_args: "--target x86_64-apple-darwin --bundles dmg"
           - platform: windows-latest
             args: "--bundles msi,nsis"
 
@@ -241,6 +240,19 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Build & Upload Secondary Target (macOS x86_64)
+        if: matrix.extra_args != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.extra_args }}
 
   publish-release:
     name: Publish Final GitHub Release
