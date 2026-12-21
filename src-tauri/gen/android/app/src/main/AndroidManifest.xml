@@ -25,6 +25,14 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
 
+            <!-- OAuth Deep Link Callback (`docrun://oauth/baidu?...`) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="docrun" android:host="oauth" />
+            </intent-filter>
+
             <!-- 系统「打开方式」：支持 Markdown / 纯文本 / CSV / JSON 等文档 -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

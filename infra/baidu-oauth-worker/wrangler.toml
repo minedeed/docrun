@@ -1,0 +1,11 @@
+name = "docrun-baidu-oauth"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+BAIDU_APP_NAME = "docrun"
+
+# Bind to https://docrun.ink/oauth/baidu/*
+routes = [
+  { pattern = "docrun.ink/oauth/baidu/*", zone_name = "docrun.ink" }
+]

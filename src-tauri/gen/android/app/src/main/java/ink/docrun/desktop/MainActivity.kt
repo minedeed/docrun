@@ -85,6 +85,8 @@ class MainActivity : TauriActivity() {
   private var pendingSettleRunnable: Runnable? = null
   private var pendingTimeoutRunnable: Runnable? = null
   private var pendingIncomingIntent: JSONObject? = null
+  private var baiduOAuthMode: Boolean = false
+  private var baiduOAuthCaptured: Boolean = false
   @Volatile
   private var volumePagingEnabled: Boolean = BuildConfig.EINK_EDITION
 
@@ -239,6 +241,13 @@ class MainActivity : TauriActivity() {
     if (action == Intent.ACTION_VIEW) {
       val uri = intent.data ?: return null
       val scheme = uri.scheme?.lowercase() ?: ""
+      if (scheme == "docrun" && uri.host?.lowercase() == "oauth") {
+        val rawUrl = uri.toString()
+        runOnUiThread {
+          dispatchJsCallback("__docrunBaiduOAuth", null, JSONObject().apply { put("url", rawUrl) })
+        }
+        return null
+      }
       if (scheme == "http" || scheme == "https") {
         return JSONObject().apply {
           put("type", "open_url")
@@ -470,7 +479,13 @@ class MainActivity : TauriActivity() {
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       background = pillBg
       setPadding(dp(12), dp(6), dp(12), dp(6))
-      setOnClickListener { captureAndPushFromOverlay() }
+      setOnClickListener {
+        if (baiduOAuthMode) {
+          captureBaiduOAuthCallbackFromOverlay(manual = true)
+        } else {
+          captureAndPushFromOverlay()
+        }
+      }
     }
 
     toolbar.addView(backBtn)
@@ -526,6 +541,12 @@ class MainActivity : TauriActivity() {
           request: WebResourceRequest?
         ): Boolean {
           val u = request?.url?.toString() ?: return false
+          if (baiduOAuthMode && u.startsWith("docrun://oauth/baidu")) {
+            baiduOAuthCaptured = true
+            hideReaderOverlay()
+            dispatchJsCallback("__docrunBaiduOAuth", null, JSONObject().apply { put("url", u) })
+            return true
+          }
           return !(u.startsWith("http://") || u.startsWith("https://"))
         }
 
@@ -535,7 +556,11 @@ class MainActivity : TauriActivity() {
             readerTitleView?.text = url
           }
           CookieManager.getInstance().flush()
-          schedulePendingFetchSettle()
+          if (baiduOAuthMode) {
+            checkBaiduOAuthAutoCapture(url)
+          } else {
+            schedulePendingFetchSettle()
+          }
         }
       }
     }
@@ -569,6 +594,92 @@ class MainActivity : TauriActivity() {
   private fun hideReaderOverlay() {
     readerOverlay?.visibility = View.GONE
     overlayBackCallback.isEnabled = false
+    if (baiduOAuthMode) {
+      baiduOAuthMode = false
+      baiduOAuthCaptured = false
+      readerExtractBtn?.text = "提取正文"
+    }
+  }
+
+  private fun checkBaiduOAuthAutoCapture(url: String?) {
+    if (!baiduOAuthMode || baiduOAuthCaptured) return
+    val u = url ?: ""
+    if (u.contains("openapi.baidu.com") || u.contains("login_success") || u.contains("#access_token=") || u.contains("?code=")) {
+      captureBaiduOAuthCallbackFromOverlay(manual = false)
+    }
+  }
+
+  private fun captureBaiduOAuthCallbackFromOverlay(manual: Boolean) {
+    val wv = readerWebView ?: return
+    val js = """
+      (function() {
+        try {
+          var href = location.href || "";
+          var oobCode = "";
+          var bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
+          var isOobPage = bodyText.indexOf("复制授权码") >= 0 || bodyText.indexOf("本授权码一次性有效") >= 0 || href.indexOf("login_success") >= 0;
+          if (isOobPage) {
+            var el = document.getElementById("Verifier") || document.querySelector("input[name='code']") || document.querySelector(".oauth-code");
+            if (el) {
+              oobCode = (el.value || el.textContent || "").trim();
+            }
+            if (!oobCode) {
+              var inputs = document.querySelectorAll("input, textarea");
+              for (var i = 0; i < inputs.length; i++) {
+                var v = (inputs[i].value || "").trim();
+                if (/^[0-9a-fA-F]{20,64}$/.test(v)) {
+                  oobCode = v;
+                  break;
+                }
+              }
+            }
+          }
+          return JSON.stringify({ url: href, oobCode: oobCode });
+        } catch (e) {
+          return JSON.stringify({ url: location.href || "", oobCode: "" });
+        }
+      })();
+    """
+    wv.evaluateJavascript(js) { raw ->
+      var finalUrl = wv.url ?: ""
+      var oobCode = ""
+      try {
+        if (!raw.isNullOrBlank() && raw != "null") {
+          val unwrapped = JSONObject("{\"v\":$raw}").getString("v")
+          val obj = JSONObject(unwrapped)
+          finalUrl = obj.optString("url", finalUrl)
+          oobCode = obj.optString("oobCode", "")
+        }
+      } catch (_: Throwable) {}
+
+      val hasCallback = finalUrl.contains("login_success") ||
+        finalUrl.contains("access_token=") ||
+        finalUrl.contains("?code=") ||
+        finalUrl.contains("&code=") ||
+        oobCode.isNotEmpty()
+      if (hasCallback) {
+        baiduOAuthCaptured = true
+        hideReaderOverlay()
+        val effectiveUrl = if (
+          !finalUrl.contains("code=") &&
+          !finalUrl.contains("access_token=") &&
+          oobCode.isNotEmpty()
+        ) {
+          "https://openapi.baidu.com/oauth/2.0/login_success?code=$oobCode"
+        } else {
+          finalUrl
+        }
+        val payload = JSONObject().apply {
+          put("url", effectiveUrl)
+        }
+        dispatchJsCallback("__docrunBaiduOAuth", null, payload)
+      } else {
+        baiduOAuthCaptured = false
+        if (manual) {
+          readerTitleView?.text = "尚未完成授权，请点击页面中的同意授权按钮"
+        }
+      }
+    }
   }
 
   private fun clearPendingFetchTimers() {
@@ -796,9 +907,28 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
+    fun baiduOpenOAuth(authUrl: String) {
+      runOnUiThread {
+        clearPendingFetchTimers()
+        pendingFetchId = null
+        pendingFetchUrl = null
+        val wv = ensureReaderOverlay()
+        baiduOAuthMode = true
+        baiduOAuthCaptured = false
+        readerTitleView?.text = "百度网盘官方 OAuth 授权"
+        readerExtractBtn?.text = "读取授权"
+        showReaderOverlay()
+        wv.loadUrl(authUrl)
+      }
+    }
+
+    @JavascriptInterface
     fun readerOpenWebview(url: String) {
       runOnUiThread {
         val wv = ensureReaderOverlay()
+        baiduOAuthMode = false
+        baiduOAuthCaptured = false
+        readerExtractBtn?.text = "提取正文"
         showReaderOverlay()
         if (url.isNotBlank() && wv.url != url) {
           readerTitleView?.text = url
@@ -813,6 +943,9 @@ class MainActivity : TauriActivity() {
         // Cancel any previous pending fetch cleanly
         clearPendingFetchTimers()
         val wv = ensureReaderOverlay()
+        baiduOAuthMode = false
+        baiduOAuthCaptured = false
+        readerExtractBtn?.text = "提取正文"
         hideReaderOverlay()
         pendingFetchId = requestId
         pendingFetchUrl = url

@@ -2,17 +2,24 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   Check,
+  ChevronDown,
   Cloud,
+  CloudOff,
   Code2,
   Download,
+  ExternalLink,
   GitBranch,
   Globe,
   HardDrive,
   ImageOff,
+  KeyRound,
   Keyboard,
   Loader2,
+  LogIn,
+  LogOut,
   Palette,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
@@ -29,7 +36,19 @@ import {
   fetchRunners,
   listCustomRunners,
   listSystemFonts,
+  onBaiduOAuthResult,
+  openExternalUrl,
   saveCustomRunner,
+  vaultBaiduAuthUrl,
+  vaultBaiduBuiltinDefaults,
+  vaultBaiduCompleteOAuthCallback,
+  vaultBaiduDeviceCode,
+  vaultBaiduDeviceToken,
+  vaultBaiduExchangeCode,
+  vaultBaiduOAuthWindowLogin,
+  vaultBaiduRelayLogin,
+  vaultBaiduSync,
+  vaultBaiduTest,
   vaultCleanOrphanAssets,
   vaultCreateBackup,
   vaultDeleteBackup,
@@ -43,6 +62,10 @@ import {
   vaultWebdavSync,
   vaultWebdavTest,
   type BackupSnapshot,
+  type BaiduDeviceCodeResult,
+  type BaiduPanBuiltinDefaults,
+  type BaiduPanConfig,
+  type BaiduPanUserInfo,
   type CustomRunnerFile,
   type GitVaultStatus,
   type OrphanAssetInfo,
@@ -50,6 +73,7 @@ import {
   type WebDavConfig,
 } from "../lib/ipc";
 import { exportVaultBundleHtml } from "../lib/exporter";
+import { generateQrMatrix } from "../lib/qrcode";
 import {
   CODE_FONT_OPTIONS,
   DEFAULT_KEYBINDINGS,
@@ -66,6 +90,7 @@ import {
   type ContentWidthMode,
   type ProseFontFamily,
   type ShortcutActionId,
+  type SyncProviderId,
   type UiFontPreset,
 } from "../lib/settings";
 import { APP_THEMES } from "../lib/themes";
@@ -119,6 +144,36 @@ function formatUnix(ts: number): string {
 }
 
 const WEBDAV_STORAGE_KEY = "docrun_webdav_config_v1";
+const BAIDU_PAN_STORAGE_KEY = "docrun_baidu_pan_config_v1";
+
+const DEFAULT_BAIDU_RELAY_URL = "https://docrun.ink/oauth/baidu";
+
+function loadSavedBaiduPanConfig(): BaiduPanConfig {
+  const defaults: BaiduPanConfig = {
+    oauth_relay_url: DEFAULT_BAIDU_RELAY_URL,
+    app_key: "",
+    secret_key: "",
+    access_token: "",
+    refresh_token: "",
+    expires_at_unix: 0,
+    remote_root: "/apps/docrun/Vault",
+    sync_ebook_files: false,
+  };
+  if (typeof localStorage === "undefined") return defaults;
+  try {
+    const raw = localStorage.getItem(BAIDU_PAN_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<BaiduPanConfig>;
+    return {
+      ...defaults,
+      ...parsed,
+      oauth_relay_url: parsed.oauth_relay_url ?? DEFAULT_BAIDU_RELAY_URL,
+      remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 const CUSTOM_RUNNER_TEMPLATES: { id: string; label: string; toml: string }[] = [
   {
@@ -237,6 +292,19 @@ export default function SettingsModal({
   const [webdavConfig, setWebdavConfig] = useState<WebDavConfig>(loadSavedWebDavConfig);
   const [webdavBusy, setWebdavBusy] = useState(false);
   const [webdavLog, setWebdavLog] = useState<string | null>(null);
+
+  // Baidu Netdisk (百度网盘) Official Open Platform SDK state
+  const [baiduConfig, setBaiduConfig] = useState<BaiduPanConfig>(loadSavedBaiduPanConfig);
+  const [baiduDefaults, setBaiduDefaults] = useState<BaiduPanBuiltinDefaults | null>(null);
+  const [baiduAuthCode, setBaiduAuthCode] = useState("");
+  const [baiduUser, setBaiduUser] = useState<BaiduPanUserInfo | null>(null);
+  const [baiduBusy, setBaiduBusy] = useState(false);
+  const [baiduLog, setBaiduLog] = useState<string | null>(null);
+  const [baiduDeviceCode, setBaiduDeviceCode] = useState<BaiduDeviceCodeResult | null>(null);
+  const [baiduDeviceRemain, setBaiduDeviceRemain] = useState(0);
+  const [baiduShowManualCode, setBaiduShowManualCode] = useState(false);
+  const [baiduShowCustomApp, setBaiduShowCustomApp] = useState(false);
+  const [baiduEditCreds, setBaiduEditCreds] = useState(false);
 
   // Orphan assets cleanup & batch export state
   const [orphanAssets, setOrphanAssets] = useState<OrphanAssetInfo[] | null>(null);
@@ -389,6 +457,382 @@ export default function SettingsModal({
     } finally {
       setWebdavBusy(false);
     }
+  };
+
+  const updateBaiduField = useCallback((patch: Partial<BaiduPanConfig>) => {
+    setBaiduConfig((prev) => {
+      const next = { ...prev, ...patch };
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.setItem(BAIDU_PAN_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const isBaiduLoggedIn = Boolean(baiduConfig.access_token.trim());
+  const effectiveBaiduAppKey =
+    baiduConfig.app_key.trim() || baiduDefaults?.app_key || "";
+  const hasEffectiveBaiduSecret = Boolean(
+    baiduConfig.secret_key.trim() || baiduDefaults?.has_builtin_secret
+  );
+
+  // Load optional compile-time official app defaults once when Sync tab opens
+  useEffect(() => {
+    if (!open || tab !== "sync" || baiduDefaults) return;
+    void vaultBaiduBuiltinDefaults()
+      .then((defs) => {
+        setBaiduDefaults(defs);
+        if (defs.has_builtin_app && defs.default_remote_root) {
+          setBaiduConfig((prev) => {
+            if (prev.remote_root === "/apps/DocRun/Vault") {
+              return { ...prev, remote_root: defs.default_remote_root };
+            }
+            return prev;
+          });
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, [open, tab, baiduDefaults]);
+
+  // Listen for automatic callback completion from docrun.ink relay or built-in OAuth window (Desktop & Android)
+  useEffect(() => {
+    if (!open) return;
+    return onBaiduOAuthResult({
+      onSuccess: (ev) => {
+        setBaiduDeviceCode(null);
+        setBaiduDeviceRemain(0);
+        const autoRoot =
+          ev.app_name &&
+          (!baiduConfig.remote_root.trim() ||
+            baiduConfig.remote_root.trim() === "/apps/DocRun/Vault")
+            ? `/apps/${ev.app_name}/Vault`
+            : undefined;
+        updateBaiduField({
+          access_token: ev.token.access_token,
+          refresh_token: ev.token.refresh_token || "",
+          expires_at_unix: ev.token.expires_at_unix,
+          ...(ev.oauth_relay_url ? { oauth_relay_url: ev.oauth_relay_url } : {}),
+          ...(autoRoot ? { remote_root: autoRoot } : {}),
+        });
+        if (ev.user) {
+          setBaiduUser(ev.user);
+          setBaiduLog(ev.user.message);
+          onShowToast(ev.user.message);
+        } else {
+          const msg =
+            ev.mode === "relay"
+              ? "已通过 docrun.ink 官方安全通道完成百度网盘授权（支持自动续期）"
+              : ev.mode === "code"
+                ? "百度网盘官方 OAuth 授权成功（支持自动续期）"
+                : "百度网盘官方简化模式授权成功（有效期 30 天）";
+          setBaiduLog(msg);
+          onShowToast(msg);
+        }
+      },
+      onAndroidCallbackUrl: (callbackUrl) => {
+        setBaiduBusy(true);
+        void vaultBaiduCompleteOAuthCallback({
+          callbackUrl,
+          appKey: baiduConfig.app_key,
+          secretKey: baiduConfig.secret_key,
+          relayUrl: baiduConfig.oauth_relay_url || DEFAULT_BAIDU_RELAY_URL,
+        })
+          .then((ev) => {
+            const autoRoot =
+              ev.app_name &&
+              (!baiduConfig.remote_root.trim() ||
+                baiduConfig.remote_root.trim() === "/apps/DocRun/Vault")
+                ? `/apps/${ev.app_name}/Vault`
+                : undefined;
+            updateBaiduField({
+              access_token: ev.token.access_token,
+              refresh_token: ev.token.refresh_token || "",
+              expires_at_unix: ev.token.expires_at_unix,
+              ...(ev.oauth_relay_url ? { oauth_relay_url: ev.oauth_relay_url } : {}),
+              ...(autoRoot ? { remote_root: autoRoot } : {}),
+            });
+            if (ev.user) {
+              setBaiduUser(ev.user);
+              setBaiduLog(ev.user.message);
+              onShowToast(ev.user.message);
+            } else {
+              setBaiduLog("百度网盘官方授权成功！");
+              onShowToast("百度网盘授权成功");
+            }
+          })
+          .catch((err) => {
+            setBaiduLog(String(err));
+          })
+          .finally(() => {
+            setBaiduBusy(false);
+          });
+      },
+      onError: (err) => {
+        setBaiduLog(err);
+      },
+    });
+  }, [
+    open,
+    baiduConfig.app_key,
+    baiduConfig.secret_key,
+    baiduConfig.oauth_relay_url,
+    baiduConfig.remote_root,
+    updateBaiduField,
+    onShowToast,
+  ]);
+
+  // Official Device Code (设备码模式) QR polling timer (>= 5s interval per official docs)
+  useEffect(() => {
+    if (!open || !baiduDeviceCode) return;
+    const intervalMs = Math.max(5, baiduDeviceCode.interval) * 1000;
+    let stopped = false;
+
+    const countdown = window.setInterval(() => {
+      setBaiduDeviceRemain((prev) => {
+        if (prev <= 1) {
+          setBaiduDeviceCode(null);
+          setBaiduLog("设备码二维码已过期，请重新点击「手机扫码授权」。");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    const poll = window.setInterval(() => {
+      if (stopped) return;
+      void vaultBaiduDeviceToken({
+        appKey: baiduConfig.app_key,
+        secretKey: baiduConfig.secret_key,
+        deviceCode: baiduDeviceCode.device_code,
+      })
+        .then((res) => {
+          if (stopped) return;
+          if (res.status === "authorized" && res.token) {
+            stopped = true;
+            setBaiduDeviceCode(null);
+            setBaiduDeviceRemain(0);
+            updateBaiduField({
+              access_token: res.token.access_token,
+              refresh_token: res.token.refresh_token || "",
+              expires_at_unix: res.token.expires_at_unix,
+            });
+            if (res.user) {
+              setBaiduUser(res.user);
+            }
+            setBaiduLog(res.message);
+            onShowToast(res.message);
+          } else if (res.status === "expired" || res.status === "denied" || res.status === "error") {
+            stopped = true;
+            setBaiduDeviceCode(null);
+            setBaiduDeviceRemain(0);
+            setBaiduLog(res.message);
+          }
+        })
+        .catch(() => {
+          // Transient network hiccup; keep polling until expiry
+        });
+    }, intervalMs);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(countdown);
+      window.clearInterval(poll);
+    };
+  }, [
+    open,
+    baiduDeviceCode,
+    baiduConfig.app_key,
+    baiduConfig.secret_key,
+    updateBaiduField,
+    onShowToast,
+  ]);
+
+  const baiduDeviceQrMatrix = useMemo(() => {
+    if (!baiduDeviceCode?.qr_content) return null;
+    try {
+      return generateQrMatrix(baiduDeviceCode.qr_content);
+    } catch {
+      return null;
+    }
+  }, [baiduDeviceCode]);
+
+  const handleBaiduRelayLogin = async () => {
+    setBaiduBusy(true);
+    setBaiduLog(null);
+    setBaiduDeviceCode(null);
+    try {
+      const res = await vaultBaiduRelayLogin(
+        baiduConfig.oauth_relay_url || DEFAULT_BAIDU_RELAY_URL
+      );
+      setBaiduLog(
+        res.platform === "android"
+          ? "已在应用内打开百度网盘官方授权页，确认授权后将自动返回完成绑定。"
+          : "已在应用内置安全窗口中打开百度网盘官方登录页，扫码或输入账号授权后将自动关闭窗口并完成绑定。"
+      );
+    } catch (err) {
+      setBaiduLog(String(err));
+    } finally {
+      setBaiduBusy(false);
+    }
+  };
+
+  const handleBaiduOAuthWindowLogin = async () => {
+    setBaiduLog(null);
+    setBaiduDeviceCode(null);
+    try {
+      const res = await vaultBaiduOAuthWindowLogin({
+        appKey: baiduConfig.app_key,
+        secretKey: baiduConfig.secret_key,
+      });
+      setBaiduLog(
+        res.mode === "code"
+          ? "已打开百度官方 OAuth 授权窗口（授权码模式，支持自动续期），请登录并点击确认授权，完成后将自动关闭返回。"
+          : "已打开百度官方 OAuth 授权窗口（简化模式，无需 SecretKey），请登录并点击确认授权，完成后将自动关闭返回。"
+      );
+    } catch (err) {
+      setBaiduLog(String(err));
+    }
+  };
+
+  const handleBaiduStartDeviceCode = async () => {
+    setBaiduBusy(true);
+    setBaiduLog(null);
+    try {
+      if (!hasEffectiveBaiduSecret) {
+        setBaiduLog(
+          "设备码扫码模式换取 Token 需要填写 SecretKey；如无 SecretKey，请直接点击「官方窗口登录授权」（自动走免 SecretKey 的官方简化模式）。"
+        );
+        return;
+      }
+      const dc = await vaultBaiduDeviceCode(baiduConfig.app_key);
+      setBaiduDeviceCode(dc);
+      setBaiduDeviceRemain(dc.expires_in);
+      setBaiduLog(
+        `请使用百度网盘 App / 百度 App / 微信扫描下方二维码确认授权（或访问 ${dc.verification_url} 输入用户码 ${dc.user_code}）。`
+      );
+    } catch (err) {
+      setBaiduLog(String(err));
+    } finally {
+      setBaiduBusy(false);
+    }
+  };
+
+  const handleBaiduOpenAuth = async () => {
+    setBaiduLog(null);
+    try {
+      const url = await vaultBaiduAuthUrl(baiduConfig.app_key, false);
+      await openExternalUrl(url);
+      setBaiduLog(
+        "已在系统浏览器打开百度官方 OAuth 授权页，同意授权后请复制页面中的授权码 (code) 粘贴到下方输入框。"
+      );
+    } catch (err) {
+      setBaiduLog(String(err));
+    }
+  };
+
+  const handleBaiduBindCode = async () => {
+    setBaiduBusy(true);
+    setBaiduLog(null);
+    try {
+      const tok = await vaultBaiduExchangeCode({
+        appKey: baiduConfig.app_key,
+        secretKey: baiduConfig.secret_key,
+        code: baiduAuthCode,
+      });
+      const updatedCfg: BaiduPanConfig = {
+        ...baiduConfig,
+        access_token: tok.access_token,
+        refresh_token: tok.refresh_token || "",
+        expires_at_unix: tok.expires_at_unix,
+      };
+      updateBaiduField({
+        access_token: updatedCfg.access_token,
+        refresh_token: updatedCfg.refresh_token,
+        expires_at_unix: updatedCfg.expires_at_unix,
+      });
+      setBaiduAuthCode("");
+      setBaiduShowManualCode(false);
+      try {
+        const info = await vaultBaiduTest(updatedCfg);
+        setBaiduUser(info);
+        setBaiduLog(info.message);
+        onShowToast(info.message);
+      } catch {
+        setBaiduLog("百度网盘官方 OAuth 授权成功，Access Token 与 Refresh Token 已保存。");
+        onShowToast("百度网盘授权成功");
+      }
+    } catch (err) {
+      setBaiduLog(String(err));
+    } finally {
+      setBaiduBusy(false);
+    }
+  };
+
+  const handleBaiduTest = async () => {
+    setBaiduBusy(true);
+    setBaiduLog(null);
+    try {
+      const info = await vaultBaiduTest(baiduConfig);
+      if (info.refreshed_token) {
+        updateBaiduField({
+          access_token: info.refreshed_token.access_token,
+          refresh_token:
+            info.refreshed_token.refresh_token || baiduConfig.refresh_token,
+          expires_at_unix: info.refreshed_token.expires_at_unix,
+        });
+      }
+      setBaiduUser(info);
+      setBaiduLog(info.message);
+      onShowToast(info.message);
+    } catch (err) {
+      setBaiduLog(String(err));
+    } finally {
+      setBaiduBusy(false);
+    }
+  };
+
+  const handleBaiduSync = async () => {
+    setBaiduBusy(true);
+    setBaiduLog(null);
+    try {
+      const report = await vaultBaiduSync(baiduConfig);
+      if (report.refreshed_token) {
+        updateBaiduField({
+          access_token: report.refreshed_token.access_token,
+          refresh_token:
+            report.refreshed_token.refresh_token || baiduConfig.refresh_token,
+          expires_at_unix: report.refreshed_token.expires_at_unix,
+        });
+      }
+      const logLines = [report.summary, ...report.details].join("\n");
+      setBaiduLog(logLines);
+      if (report.downloaded > 0 || report.conflicts > 0) {
+        await onVaultRestored();
+      }
+      onShowToast(report.summary);
+    } catch (err) {
+      setBaiduLog(String(err));
+    } finally {
+      setBaiduBusy(false);
+    }
+  };
+
+  const handleBaiduUnbind = () => {
+    setBaiduDeviceCode(null);
+    setBaiduDeviceRemain(0);
+    updateBaiduField({
+      access_token: "",
+      refresh_token: "",
+      expires_at_unix: 0,
+    });
+    setBaiduUser(null);
+    setBaiduLog("已退出百度网盘 OAuth 授权（本地笔记未受影响）。");
   };
 
   const handleScanOrphans = async () => {
@@ -1585,7 +2029,761 @@ export default function SettingsModal({
             {/* TAB 4: SYNC & BACKUP */}
             {tab === "sync" && (
               <div className="space-y-5">
-                {/* Local Snapshots */}
+                {/* 1. Cloud Sync Service (Single Exclusive Provider) */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-slate-100">
+                      <Cloud className="h-4 w-4 text-sky-400" />
+                      <span>
+                        {isEn
+                          ? "Cloud Sync Service (Single Provider)"
+                          : "云同步服务（单选一个同步商）"}
+                      </span>
+                    </div>
+                    <span className="rounded-full bg-slate-800/80 px-2.5 py-0.5 text-[10px] text-slate-300">
+                      {settings.syncProvider === "baidu"
+                        ? isEn
+                          ? "Active: Baidu Netdisk"
+                          : "当前启用：百度网盘"
+                        : settings.syncProvider === "webdav"
+                          ? isEn
+                            ? "Active: WebDAV"
+                            : "当前启用：WebDAV"
+                          : settings.syncProvider === "git"
+                            ? isEn
+                              ? "Active: Git"
+                              : "当前启用：Git 仓库"
+                            : isEn
+                              ? "Local Only"
+                              : "当前：仅本地存储"}
+                    </span>
+                  </div>
+
+                  {/* Single-Choice Provider Selector */}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {(
+                      [
+                        {
+                          id: "none" as SyncProviderId,
+                          label: isEn ? "Disabled" : "未启用",
+                          sub: isEn ? "Local only" : "仅本地磁盘",
+                          ready: false,
+                          icon: <CloudOff className="h-3.5 w-3.5" />,
+                        },
+                        {
+                          id: "baidu" as SyncProviderId,
+                          label: isEn ? "Baidu Netdisk" : "百度网盘",
+                          sub: isBaiduLoggedIn
+                            ? baiduUser
+                              ? baiduUser.netdisk_name || baiduUser.baidu_name
+                              : "已授权"
+                            : "官方 OAuth",
+                          ready: isBaiduLoggedIn,
+                          icon: <Cloud className="h-3.5 w-3.5" />,
+                        },
+                        {
+                          id: "webdav" as SyncProviderId,
+                          label: "WebDAV",
+                          sub: webdavConfig.endpoint_url.trim()
+                            ? "已配置"
+                            : "坚果云 / Alist",
+                          ready: Boolean(webdavConfig.endpoint_url.trim()),
+                          icon: <UploadCloud className="h-3.5 w-3.5" />,
+                        },
+                        {
+                          id: "git" as SyncProviderId,
+                          label: isEn ? "Git Repo" : "Git 仓库",
+                          sub: gitStatus?.remote_url
+                            ? "已关联远程"
+                            : gitStatus?.is_repo
+                              ? "本地仓库"
+                              : "GitHub / Gitee",
+                          ready: Boolean(gitStatus?.is_repo),
+                          icon: <GitBranch className="h-3.5 w-3.5" />,
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = settings.syncProvider === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateSettings({ syncProvider: opt.id })}
+                          className={`flex flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition ${
+                            active
+                              ? "border-sky-500/70 bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/30"
+                              : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700 hover:bg-slate-900/70"
+                          }`}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                              {opt.icon}
+                              <span>{opt.label}</span>
+                            </span>
+                            {opt.ready && (
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
+                                title="已连接/已配置"
+                              />
+                            )}
+                          </div>
+                          <span className="w-full truncate text-[10px] text-slate-400">
+                            {opt.sub}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Provider Panel: NONE */}
+                  {settings.syncProvider === "none" && (
+                    <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/50 px-4 py-4 text-center text-[11px] leading-relaxed text-slate-400">
+                      {isEn
+                        ? "Cloud sync is currently off. Notes stay 100% local in your Vault folder. Choose one provider above (Baidu Netdisk, WebDAV, or Git) to enable bidirectional sync."
+                        : "当前未开启云同步，所有笔记以标准 Markdown 文件保存在本地目录。点击上方任一同步商即可开启跨端双向同步（同一时间仅启用一个同步商，避免多云并发冲突）。"}
+                    </div>
+                  )}
+
+                  {/* Provider Panel: BAIDU NETDISK */}
+                  {settings.syncProvider === "baidu" && (
+                    <div className="space-y-3 rounded-lg border border-slate-800/90 bg-slate-950/40 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-medium text-slate-100">
+                          <span>
+                            {isEn
+                              ? "Baidu Netdisk (Official OpenAPI)"
+                              : "百度网盘配置（官方开放平台 OAuth 2.0）"}
+                          </span>
+                          {isBaiduLoggedIn && (
+                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
+                              {baiduUser
+                                ? baiduUser.netdisk_name || baiduUser.baidu_name
+                                : "已授权"}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {isBaiduLoggedIn && (
+                            <button
+                              type="button"
+                              onClick={() => setBaiduEditCreds((v) => !v)}
+                              className="rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            >
+                              {baiduEditCreds ? "收起凭证" : "编辑 AppKey"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void openExternalUrl(
+                                "https://pan.baidu.com/union/console/applist"
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-sky-400 hover:bg-slate-800"
+                            title="前往百度网盘开放平台控制台管理应用"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>{isEn ? "Console" : "开放平台控制台"}</span>
+                          </button>
+                          {isBaiduLoggedIn && (
+                            <button
+                              type="button"
+                              onClick={handleBaiduUnbind}
+                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                              title="退出当前百度网盘 OAuth 授权"
+                            >
+                              <LogOut className="h-3 w-3" />
+                              <span>{isEn ? "Sign Out" : "退出授权"}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Logged-out Primary CTA: Zero-Config 1-Click Login via docrun.ink + Collapsible Custom AppKey */}
+                      {!isBaiduLoggedIn && (
+                        <div className="space-y-3">
+                          <div className="space-y-2 rounded-lg border border-sky-500/25 bg-sky-500/5 p-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={baiduBusy}
+                                onClick={() => void handleBaiduRelayLogin()}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
+                              >
+                                {baiduBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <LogIn className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {isEn
+                                    ? "Sign in with Baidu Netdisk (1-Click)"
+                                    : "一键登录百度网盘（docrun.ink 免配置）"}
+                                </span>
+                              </button>
+                            </div>
+                            <p className="text-[10px] leading-relaxed text-slate-400">
+                              在应用内置安全窗口中完成百度官方授权，无需填写 AppKey / SecretKey，授权完成后自动关窗并支持 10 年自动续期（所有笔记数据直连百度网盘，不经过 docrun.ink）。
+                            </p>
+                          </div>
+
+                          {/* Collapsible Custom Developer AppKey / SecretKey Section */}
+                          <div className="rounded-lg border border-slate-800/80 bg-slate-950/50 p-2.5">
+                            <button
+                              type="button"
+                              onClick={() => setBaiduShowCustomApp((v) => !v)}
+                              className="flex w-full items-center justify-between text-[11px] text-slate-400 hover:text-slate-200"
+                            >
+                              <span>
+                                {isEn
+                                  ? "Advanced: Use Own Developer AppKey / Device Code QR"
+                                  : "高级选项：使用自己的百度开放平台 AppKey（支持设备码扫码 / 窗口 OOB）"}
+                              </span>
+                              <ChevronDown
+                                className={`h-3.5 w-3.5 transition-transform ${
+                                  baiduShowCustomApp ? "rotate-180" : ""
+                                }`}
+                              />
+                            </button>
+
+                            {baiduShowCustomApp && (
+                              <div className="mt-2.5 space-y-2.5 border-t border-slate-800/70 pt-2.5">
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                  <input
+                                    type="text"
+                                    value={baiduConfig.app_key}
+                                    onChange={(e) =>
+                                      updateBaiduField({ app_key: e.target.value })
+                                    }
+                                    placeholder="AppKey（开放平台应用详情获取）"
+                                    className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                                  />
+                                  <input
+                                    type="password"
+                                    value={baiduConfig.secret_key}
+                                    onChange={(e) =>
+                                      updateBaiduField({ secret_key: e.target.value })
+                                    }
+                                    placeholder="SecretKey（可选：填后支持扫码与续期）"
+                                    className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                                  />
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={baiduBusy || !effectiveBaiduAppKey}
+                                    onClick={() => void handleBaiduOAuthWindowLogin()}
+                                    className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/40 hover:bg-sky-500/30 disabled:opacity-40"
+                                  >
+                                    <LogIn className="h-3.5 w-3.5" />
+                                    <span>内置窗口授权 (OOB)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      baiduBusy ||
+                                      !effectiveBaiduAppKey ||
+                                      !hasEffectiveBaiduSecret
+                                    }
+                                    onClick={() => void handleBaiduStartDeviceCode()}
+                                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                                  >
+                                    <QrCode className="h-3.5 w-3.5" />
+                                    <span>手机扫码授权（设备码）</span>
+                                  </button>
+                                </div>
+
+                                {baiduDeviceCode && (
+                                  <div className="flex flex-col items-start gap-3 rounded-lg border border-slate-800 bg-slate-950/90 p-3 sm:flex-row sm:items-center">
+                                    <div className="shrink-0 rounded-lg bg-white p-2">
+                                      {baiduDeviceQrMatrix ? (
+                                        <svg
+                                          width={128}
+                                          height={128}
+                                          viewBox={`0 0 ${baiduDeviceQrMatrix.length} ${baiduDeviceQrMatrix.length}`}
+                                          shapeRendering="crispEdges"
+                                        >
+                                          {baiduDeviceQrMatrix.map((row, rIdx) =>
+                                            row.map((dark, cIdx) =>
+                                              dark ? (
+                                                <rect
+                                                  key={`${rIdx}-${cIdx}`}
+                                                  x={cIdx}
+                                                  y={rIdx}
+                                                  width={1}
+                                                  height={1}
+                                                  fill="#000000"
+                                                />
+                                              ) : null
+                                            )
+                                          )}
+                                        </svg>
+                                      ) : baiduDeviceCode.qrcode_url ? (
+                                        <img
+                                          src={baiduDeviceCode.qrcode_url}
+                                          alt="百度网盘授权二维码"
+                                          className="h-32 w-32"
+                                        />
+                                      ) : null}
+                                    </div>
+                                    <div className="min-w-0 flex-1 space-y-1.5 text-[11px]">
+                                      <div className="flex items-center gap-2 font-medium text-slate-200">
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                                        <span>等待手机扫码确认（剩余 {baiduDeviceRemain} 秒）</span>
+                                      </div>
+                                      <p className="text-slate-400">
+                                        用百度网盘 App / 百度 App / 微信扫码，或访问{" "}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void openExternalUrl(
+                                              baiduDeviceCode.verification_url
+                                            )
+                                          }
+                                          className="font-mono text-sky-400 underline"
+                                        >
+                                          {baiduDeviceCode.verification_url}
+                                        </button>{" "}
+                                        输入用户码：
+                                      </p>
+                                      <div className="flex items-center gap-2">
+                                        <code className="rounded bg-slate-900 px-2.5 py-1 font-mono text-sm font-bold tracking-widest text-amber-300 ring-1 ring-slate-700">
+                                          {baiduDeviceCode.user_code}
+                                        </code>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setBaiduDeviceCode(null);
+                                            setBaiduDeviceRemain(0);
+                                          }}
+                                          className="rounded px-2 py-1 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                                        >
+                                          取消扫码
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Manual OOB Code Paste */}
+                                <div className="border-t border-slate-800/70 pt-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setBaiduShowManualCode((v) => !v)}
+                                    className="flex w-full items-center justify-between text-[11px] text-slate-500 hover:text-slate-300"
+                                  >
+                                    <span>备用：系统浏览器手动粘贴授权码 (code)</span>
+                                    <ChevronDown
+                                      className={`h-3.5 w-3.5 transition-transform ${
+                                        baiduShowManualCode ? "rotate-180" : ""
+                                      }`}
+                                    />
+                                  </button>
+                                  {baiduShowManualCode && (
+                                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={baiduBusy || !effectiveBaiduAppKey}
+                                        onClick={() => void handleBaiduOpenAuth()}
+                                        className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
+                                      >
+                                        <KeyRound className="h-3.5 w-3.5" />
+                                        <span>1. 打开授权页</span>
+                                      </button>
+                                      <input
+                                        type="text"
+                                        value={baiduAuthCode}
+                                        onChange={(e) => setBaiduAuthCode(e.target.value)}
+                                        placeholder="粘贴授权码 (code)..."
+                                        className="min-w-[140px] flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          baiduBusy ||
+                                          !effectiveBaiduAppKey ||
+                                          !hasEffectiveBaiduSecret ||
+                                          !baiduAuthCode.trim()
+                                        }
+                                        onClick={() => void handleBaiduBindCode()}
+                                        className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                                      >
+                                        {baiduBusy ? "换取中..." : "2. 换取 Token"}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Optional Custom AppKey Editor when already logged in */}
+                      {isBaiduLoggedIn && baiduEditCreds && (
+                        <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 p-2.5 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={baiduConfig.app_key}
+                            onChange={(e) =>
+                              updateBaiduField({ app_key: e.target.value })
+                            }
+                            placeholder="自定义 AppKey（留空走 docrun.ink 中转）"
+                            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                          />
+                          <input
+                            type="password"
+                            value={baiduConfig.secret_key}
+                            onChange={(e) =>
+                              updateBaiduField({ secret_key: e.target.value })
+                            }
+                            placeholder="自定义 SecretKey（留空走 docrun.ink 中转）"
+                            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                          />
+                        </div>
+                      )}
+
+                      {/* Logged-in Account Info, Quota Bar & Sync Controls */}
+                      {isBaiduLoggedIn && (
+                        <div className="space-y-3">
+                          {baiduUser && (
+                            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-300">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span>
+                                  已授权账号：
+                                  <strong className="text-sky-300">
+                                    {baiduUser.netdisk_name || baiduUser.baidu_name}
+                                  </strong>
+                                </span>
+                                {baiduUser.total_bytes > 0 && (
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    已用 {(baiduUser.used_bytes / (1024 ** 3)).toFixed(1)} GB / 共{" "}
+                                    {(baiduUser.total_bytes / (1024 ** 3)).toFixed(0)} GB
+                                  </span>
+                                )}
+                              </div>
+                              {baiduUser.total_bytes > 0 && (
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                                  <div
+                                    className="h-full rounded-full bg-sky-500"
+                                    style={{
+                                      width: `${Math.min(
+                                        100,
+                                        Math.max(
+                                          2,
+                                          (baiduUser.used_bytes / baiduUser.total_bytes) * 100
+                                        )
+                                      ).toFixed(1)}%`,
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span className="shrink-0 text-[11px] text-slate-400">
+                                网盘目录
+                              </span>
+                              <input
+                                type="text"
+                                value={baiduConfig.remote_root}
+                                onChange={(e) =>
+                                  updateBaiduField({ remote_root: e.target.value })
+                                }
+                                placeholder="/apps/<应用名称>/Vault"
+                                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+                            <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                              <input
+                                type="checkbox"
+                                checked={baiduConfig.sync_ebook_files}
+                                onChange={(e) =>
+                                  updateBaiduField({
+                                    sync_ebook_files: e.target.checked,
+                                  })
+                                }
+                                className="h-3.5 w-3.5 accent-sky-500"
+                              />
+                              <span>同步电子书原文件</span>
+                            </label>
+                          </div>
+
+                          <p className="text-[10px] text-slate-500">
+                            目录须与百度开放平台应用名称大小写一致（如应用名为{" "}
+                            <code className="font-mono">docrun</code>，请填{" "}
+                            <code className="font-mono">/apps/docrun/Vault</code>）。授权完成后也可直接点主界面顶栏「云同步」一键同步。
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={baiduBusy || !baiduConfig.remote_root.trim()}
+                              onClick={() => void handleBaiduSync()}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 font-medium text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
+                            >
+                              {baiduBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )}
+                              <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={baiduBusy}
+                              onClick={() => void handleBaiduTest()}
+                              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                            >
+                              {isEn ? "Test & Quota" : "测试连接 / 查容量"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={baiduBusy}
+                              onClick={() =>
+                                void (effectiveBaiduAppKey
+                                  ? handleBaiduOAuthWindowLogin()
+                                  : handleBaiduRelayLogin())
+                              }
+                              className="rounded-md px-2 py-1.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            >
+                              {isEn ? "Re-authorize" : "重新授权"}
+                            </button>
+                            {baiduConfig.expires_at_unix > 0 && (
+                              <span className="ml-auto text-[10px] text-slate-500">
+                                {baiduConfig.refresh_token
+                                  ? `自动续期 · 到期 ${formatUnix(baiduConfig.expires_at_unix)}`
+                                  : `简化模式 · 到期 ${formatUnix(baiduConfig.expires_at_unix)}`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {baiduLog && (
+                        <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                          {baiduLog}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Provider Panel: WEBDAV */}
+                  {settings.syncProvider === "webdav" && (
+                    <div className="space-y-3 rounded-lg border border-slate-800/90 bg-slate-950/40 p-3.5">
+                      <div className="font-medium text-slate-100">
+                        {isEn
+                          ? "WebDAV Server (Jianguoyun / Nextcloud / Alist)"
+                          : "WebDAV 配置（坚果云 / Nextcloud / Alist）"}
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        {isEn
+                          ? "Bidirectionally syncs Markdown notes, assets, RSS feeds, and ebook progress/annotations with automatic conflict copies."
+                          : "自动双向同步 Markdown 笔记、图片附件、RSS 订阅与电子书阅读进度/批注；双端冲突自动保留副本不丢数据。"}
+                      </p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <input
+                          type="url"
+                          value={webdavConfig.endpoint_url}
+                          onChange={(e) =>
+                            updateWebdavField({ endpoint_url: e.target.value })
+                          }
+                          placeholder="https://dav.jianguoyun.com/dav/"
+                          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={webdavConfig.remote_root}
+                          onChange={(e) =>
+                            updateWebdavField({ remote_root: e.target.value })
+                          }
+                          placeholder="远程子目录（如 DocRunVault）"
+                          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={webdavConfig.username}
+                          onChange={(e) =>
+                            updateWebdavField({ username: e.target.value })
+                          }
+                          placeholder={isEn ? "Username / Email" : "用户名 / 邮箱"}
+                          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <input
+                          type="password"
+                          value={webdavConfig.password}
+                          onChange={(e) =>
+                            updateWebdavField({ password: e.target.value })
+                          }
+                          placeholder={isEn ? "App Password" : "应用专用密码"}
+                          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                          onClick={() => void handleWebdavSync()}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 font-medium text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
+                        >
+                          {webdavBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                          onClick={() => void handleWebdavTest()}
+                          className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                        >
+                          {isEn ? "Test Connection" : "测试连接"}
+                        </button>
+                      </div>
+                      {webdavLog && (
+                        <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                          {webdavLog}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Provider Panel: GIT REPOSITORY */}
+                  {settings.syncProvider === "git" && (
+                    <div className="space-y-3 rounded-lg border border-slate-800/90 bg-slate-950/40 p-3.5">
+                      <div className="flex items-center justify-between">
+                        <div className="font-medium text-slate-100">
+                          {isEn ? "Git Repository Sync" : "Git 仓库同步（GitHub / Gitee）"}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void refreshSyncInfo()}
+                          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>{isEn ? "Refresh" : "刷新状态"}</span>
+                        </button>
+                      </div>
+
+                      {!gitStatus?.git_available ? (
+                        <p className="text-[11px] text-slate-400">
+                          {isEn
+                            ? "Git CLI not detected on PATH."
+                            : "当前环境未检测到 git 命令（仅桌面端支持本地 Git 同步）。"}
+                        </p>
+                      ) : !gitStatus.is_repo ? (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <p className="text-[11px] text-slate-400">
+                            {isEn
+                              ? "Current Vault is not a Git repository yet."
+                              : "当前笔记目录还不是 Git 仓库，可一键初始化并自动配置 .gitignore。"}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={gitBusy}
+                            onClick={() => void handleGitInit()}
+                            className="shrink-0 rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white shadow-sm hover:bg-sky-500"
+                          >
+                            {isEn ? "Init Git Repo" : "初始化 Git 仓库"}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                            <span>
+                              分支：
+                              <strong className="font-mono text-slate-200">
+                                {gitStatus.branch ?? "HEAD"}
+                              </strong>
+                            </span>
+                            <span>
+                              未提交变更：
+                              <strong className="font-mono text-amber-300">
+                                {gitStatus.changed_files.length}
+                              </strong>
+                            </span>
+                            {gitStatus.remote_url ? (
+                              <span className="truncate font-mono text-slate-500">
+                                origin: {gitStatus.remote_url}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">
+                                未配置 origin 远程仓库（可先本地 Commit）
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={gitRemoteDraft}
+                              onChange={(e) => setGitRemoteDraft(e.target.value)}
+                              placeholder={
+                                gitStatus.remote_url ||
+                                "配置远程仓库 origin（https://... 或 git@...）"
+                              }
+                              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[200px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={gitBusy || !gitRemoteDraft.trim()}
+                              onClick={() => void handleGitSetRemote()}
+                              className="shrink-0 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                            >
+                              保存远程
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={gitCommitMsg}
+                              onChange={(e) => setGitCommitMsg(e.target.value)}
+                              placeholder="Commit 提交说明..."
+                              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[180px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={gitBusy}
+                              onClick={() => void handleGitSync(false, false)}
+                              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              仅 Commit
+                            </button>
+                            {gitStatus.remote_url && (
+                              <button
+                                type="button"
+                                disabled={gitBusy}
+                                onClick={() => void handleGitSync(true, true)}
+                                className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 font-medium text-white shadow-sm hover:bg-sky-500 disabled:opacity-50"
+                              >
+                                {gitBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <UploadCloud className="h-3.5 w-3.5" />
+                                )}
+                                <span>一键 Pull & Push</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {gitLog && (
+                            <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                              {gitLog}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* 2. Local Safety Backups (Independent of Cloud Sync) */}
                 <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
                   <div className="mb-3 flex items-center justify-between">
                     <div className="flex items-center gap-2 font-semibold text-slate-100">
@@ -1593,7 +2791,7 @@ export default function SettingsModal({
                       <span>
                         {isEn
                           ? "Local Vault Snapshots (.docrun/backups)"
-                          : "本地 Vault 快照备份（.docrun/backups）"}
+                          : "本地安全快照备份（.docrun/backups）"}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 text-[11px] text-slate-400">
@@ -1698,229 +2896,15 @@ export default function SettingsModal({
                   )}
                 </section>
 
-                {/* Git Sync */}
-                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
-                  <div className="mb-3 flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-semibold text-slate-100">
-                      <GitBranch className="h-4 w-4 text-emerald-400" />
-                      <span>{isEn ? "Git Repository Sync" : "Git 仓库版本同步"}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void refreshSyncInfo()}
-                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      <span>{isEn ? "Refresh" : "刷新状态"}</span>
-                    </button>
-                  </div>
-
-                  {!gitStatus?.git_available ? (
-                    <p className="text-[11px] text-slate-400">
-                      {isEn
-                        ? "Git CLI not detected on PATH."
-                        : "当前环境未检测到 git 命令（仅桌面端支持本地 Git 同步）。"}
-                    </p>
-                  ) : !gitStatus.is_repo ? (
-                    <div className="flex items-center justify-between gap-3">
-                      <p className="text-[11px] text-slate-400">
-                        {isEn
-                          ? "Current Vault is not a Git repository yet."
-                          : "当前笔记目录还不是 Git 仓库，可一键初始化并自动配置 .gitignore。"}
-                      </p>
-                      <button
-                        type="button"
-                        disabled={gitBusy}
-                        onClick={() => void handleGitInit()}
-                        className="shrink-0 rounded-md bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30"
-                      >
-                        {isEn ? "Init Git Repo" : "初始化 Git 仓库"}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
-                        <span>
-                          分支：
-                          <strong className="font-mono text-slate-200">
-                            {gitStatus.branch ?? "HEAD"}
-                          </strong>
-                        </span>
-                        <span>
-                          未提交变更：
-                          <strong className="font-mono text-amber-300">
-                            {gitStatus.changed_files.length}
-                          </strong>
-                        </span>
-                        {gitStatus.remote_url ? (
-                          <span className="truncate font-mono text-slate-500">
-                            origin: {gitStatus.remote_url}
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">
-                            未配置 origin 远程仓库（可先本地 Commit）
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Remote origin configuration */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          value={gitRemoteDraft}
-                          onChange={(e) => setGitRemoteDraft(e.target.value)}
-                          placeholder={
-                            gitStatus.remote_url ||
-                            "配置远程仓库 origin（https://... 或 git@...）"
-                          }
-                          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[200px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={gitBusy || !gitRemoteDraft.trim()}
-                          onClick={() => void handleGitSetRemote()}
-                          className="shrink-0 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-                        >
-                          保存远程
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          value={gitCommitMsg}
-                          onChange={(e) => setGitCommitMsg(e.target.value)}
-                          placeholder="Commit 提交说明..."
-                          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:min-w-[180px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={gitBusy}
-                          onClick={() => void handleGitSync(false, false)}
-                          className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-                        >
-                          仅 Commit
-                        </button>
-                        {gitStatus.remote_url && (
-                          <button
-                            type="button"
-                            disabled={gitBusy}
-                            onClick={() => void handleGitSync(true, true)}
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30 disabled:opacity-50"
-                          >
-                            {gitBusy ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <UploadCloud className="h-3.5 w-3.5" />
-                            )}
-                            <span>一键 Pull & Push</span>
-                          </button>
-                        )}
-                      </div>
-
-                      {gitLog && (
-                        <pre className="max-h-28 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
-                          {gitLog}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-                </section>
-
-                {/* WebDAV Bidirectional Cloud Sync */}
-                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-slate-100">
-                      <Cloud className="h-4 w-4 text-sky-400" />
-                      <span>
-                        {isEn
-                          ? "WebDAV Bidirectional Sync (Jianguoyun / Nextcloud / Alist)"
-                          : "WebDAV 双向云同步（坚果云 / Nextcloud / Alist）"}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    {isEn
-                      ? "Syncs Markdown notes, assets, RSS feeds, and ebook progress/annotations with automatic conflict copies."
-                      : "自动双向同步 Markdown 笔记、图片附件、RSS 订阅与电子书阅读进度/批注；双端冲突自动保留副本不丢数据。"}
-                  </p>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      type="url"
-                      value={webdavConfig.endpoint_url}
-                      onChange={(e) =>
-                        updateWebdavField({ endpoint_url: e.target.value })
-                      }
-                      placeholder="https://dav.jianguoyun.com/dav/"
-                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={webdavConfig.remote_root}
-                      onChange={(e) =>
-                        updateWebdavField({ remote_root: e.target.value })
-                      }
-                      placeholder="远程子目录（如 DocRunVault）"
-                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={webdavConfig.username}
-                      onChange={(e) =>
-                        updateWebdavField({ username: e.target.value })
-                      }
-                      placeholder={isEn ? "Username / Email" : "用户名 / 邮箱"}
-                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
-                    />
-                    <input
-                      type="password"
-                      value={webdavConfig.password}
-                      onChange={(e) =>
-                        updateWebdavField({ password: e.target.value })
-                      }
-                      placeholder={isEn ? "App Password" : "应用专用密码"}
-                      className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
-                      onClick={() => void handleWebdavTest()}
-                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-                    >
-                      {isEn ? "Test Connection" : "测试连接"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
-                      onClick={() => void handleWebdavSync()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/30 disabled:opacity-40"
-                    >
-                      {webdavBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      )}
-                      <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
-                    </button>
-                  </div>
-                  {webdavLog && (
-                    <pre className="max-h-28 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
-                      {webdavLog}
-                    </pre>
-                  )}
-                </section>
-
-                {/* Orphan Assets Cleanup & Whole-Vault Batch HTML Export */}
+                {/* 3. Maintenance: Orphan Assets Cleanup & Whole-Vault Batch Export */}
                 <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 font-semibold text-slate-100">
                       <ImageOff className="h-4 w-4 text-amber-400" />
                       <span>
                         {isEn
-                          ? "Orphan Assets Cleanup & Batch Export"
-                          : "孤立附件清理与整库批量导出"}
+                          ? "Vault Maintenance & Batch Export"
+                          : "笔记库维护与整库导出"}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">

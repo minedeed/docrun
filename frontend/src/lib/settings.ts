@@ -17,6 +17,7 @@ export function stepUiZoom(current: number, delta: number): number {
 
 export type AppLanguage = "zh-CN" | "en";
 export type EinkNavMode = "paginated" | "scroll";
+export type SyncProviderId = "none" | "baidu" | "webdav" | "git";
 export type ContentWidthMode = "narrow" | "standard" | "wide" | "full";
 export type ProseFontFamily = "sans" | "serif" | "mono";
 export type UiFontPreset =
@@ -92,6 +93,7 @@ export interface AppSettings {
   sandboxTimeoutSecs: number;
   rssAutoRefreshOnOpen: boolean;
   rssAutoRefreshMins: number;
+  syncProvider: SyncProviderId;
   githubMirrorUrl: string;
   keybindings: Record<ShortcutActionId, string>;
 }
@@ -123,6 +125,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sandboxTimeoutSecs: 15,
   rssAutoRefreshOnOpen: true,
   rssAutoRefreshMins: 30,
+  syncProvider: "none",
   githubMirrorUrl: "",
   keybindings: { ...DEFAULT_KEYBINDINGS },
 };
@@ -253,6 +256,32 @@ export const CODE_FONT_OPTIONS: {
 
 const SETTINGS_STORAGE_KEY = "docrun_app_settings_v1";
 
+function detectLegacySyncProvider(): SyncProviderId {
+  if (typeof localStorage === "undefined") return "none";
+  try {
+    const baiduRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
+    if (baiduRaw) {
+      const b = JSON.parse(baiduRaw) as { access_token?: string };
+      if (b.access_token?.trim()) return "baidu";
+    }
+    const webdavRaw = localStorage.getItem("docrun_webdav_config_v1");
+    if (webdavRaw) {
+      const w = JSON.parse(webdavRaw) as { endpoint_url?: string };
+      if (w.endpoint_url?.trim()) return "webdav";
+    }
+  } catch {
+    // ignore
+  }
+  return "none";
+}
+
+function normalizeSyncProvider(raw: unknown): SyncProviderId {
+  if (raw === "none" || raw === "baidu" || raw === "webdav" || raw === "git") {
+    return raw;
+  }
+  return detectLegacySyncProvider();
+}
+
 export function loadInitialSettings(): AppSettings {
   if (typeof localStorage === "undefined") {
     return {
@@ -265,6 +294,7 @@ export function loadInitialSettings(): AppSettings {
     if (!raw) {
       return {
         ...DEFAULT_APP_SETTINGS,
+        syncProvider: detectLegacySyncProvider(),
         keybindings: { ...DEFAULT_KEYBINDINGS },
       };
     }
@@ -303,6 +333,7 @@ export function loadInitialSettings(): AppSettings {
         0,
         1440
       ),
+      syncProvider: normalizeSyncProvider(parsed.syncProvider),
       githubMirrorUrl:
         typeof parsed.githubMirrorUrl === "string"
           ? parsed.githubMirrorUrl.trim()
@@ -315,6 +346,7 @@ export function loadInitialSettings(): AppSettings {
   } catch {
     return {
       ...DEFAULT_APP_SETTINGS,
+      syncProvider: detectLegacySyncProvider(),
       keybindings: { ...DEFAULT_KEYBINDINGS },
     };
   }

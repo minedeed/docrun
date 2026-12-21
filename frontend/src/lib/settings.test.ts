@@ -85,4 +85,17 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     expect(translate("en", "error.retry")).toBe("Try Recover");
     expect(translate("en", "update.verified")).toBe("SHA-256 Verified");
   });
+
+  it("enforces single sync provider and auto-migrates existing Baidu/WebDAV credentials", () => {
+    expect(loadInitialSettings().syncProvider).toBe("none");
+
+    localStorage.setItem(
+      "docrun_baidu_pan_config_v1",
+      JSON.stringify({ access_token: "tok-123" })
+    );
+    expect(loadInitialSettings().syncProvider).toBe("baidu");
+
+    persistSettings({ ...DEFAULT_APP_SETTINGS, syncProvider: "webdav" });
+    expect(loadInitialSettings().syncProvider).toBe("webdav");
+  });
 });

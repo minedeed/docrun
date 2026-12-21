@@ -136,23 +136,29 @@ import {
   rssRefreshFeed,
   rssSubscribe,
   rssUnsubscribe,
+  vaultBaiduSync,
   vaultCreateBackup,
   vaultCreateFolder,
   vaultDeleteFolder,
   vaultGetBacklinks,
+  vaultGitStatus,
+  vaultGitSync,
   vaultListTags,
   vaultRenameFolder,
   vaultResolveWikilink,
+  vaultWebdavSync,
   writeLocalTextFile,
   writeVaultNote,
   type AndroidIncomingIntent,
   type AppUpdateInfo,
   type BacklinkItem,
+  type BaiduPanConfig,
   type EbookBookMeta,
   type NoteEntry,
   type RssItem,
   type RssState,
   type TagSummary,
+  type WebDavConfig,
 } from "./lib/ipc";
 import { extractOutline } from "./lib/markdown";
 import { CURATED_RSS_PRESETS } from "./lib/rssPresets";
@@ -643,6 +649,9 @@ export default function App() {
   const [companionOpen, setCompanionOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<"general" | "sync">("general");
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [cloudSyncCheckNonce, setCloudSyncCheckNonce] = useState(0);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [historyTrashOpen, setHistoryTrashOpen] = useState(false);
   const [historyTrashTab, setHistoryTrashTab] = useState<"history" | "trash">(
@@ -3089,6 +3098,194 @@ export default function App() {
     }
   };
 
+  const cloudSyncProvider = settings.syncProvider;
+  const cloudSyncLabel =
+    cloudSyncProvider === "baidu"
+      ? "百度网盘"
+      : cloudSyncProvider === "webdav"
+        ? "WebDAV"
+        : cloudSyncProvider === "git"
+          ? "Git 仓库"
+          : undefined;
+
+  const cloudSyncConfigured = useMemo(() => {
+    void cloudSyncCheckNonce;
+    if (cloudSyncProvider === "none") return false;
+    if (cloudSyncProvider === "git") return true;
+    if (typeof localStorage === "undefined") return false;
+    try {
+      if (cloudSyncProvider === "baidu") {
+        const baiduRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
+        if (baiduRaw) {
+          const b = JSON.parse(baiduRaw) as Partial<BaiduPanConfig>;
+          return Boolean(b.access_token?.trim());
+        }
+        return false;
+      }
+      if (cloudSyncProvider === "webdav") {
+        const webdavRaw = localStorage.getItem("docrun_webdav_config_v1");
+        if (webdavRaw) {
+          const w = JSON.parse(webdavRaw) as Partial<WebDavConfig>;
+          return Boolean(w.endpoint_url?.trim());
+        }
+        return false;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }, [cloudSyncCheckNonce, cloudSyncProvider]);
+
+  const handleQuickCloudSync = useCallback(async () => {
+    if (cloudSyncBusy) return;
+    if (cloudSyncProvider === "none" || typeof localStorage === "undefined") {
+      setSettingsInitialTab("sync");
+      setSettingsOpen(true);
+      return;
+    }
+
+    const reloadVaultAfterSync = async () => {
+      const snap = await refreshVault();
+      setVault(snap);
+      void refreshKnowledgeMeta();
+      if (activeNoteRef.current) {
+        try {
+          const disk = await readVaultNote(activeNoteRef.current);
+          applyExternalMarkdown(disk);
+          setSaveState("saved");
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    if (cloudSyncProvider === "baidu") {
+      let baiduCfg: BaiduPanConfig | null = null;
+      try {
+        const bRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
+        if (bRaw) {
+          const parsed = JSON.parse(bRaw) as Partial<BaiduPanConfig>;
+          if (parsed.access_token?.trim()) {
+            baiduCfg = {
+              oauth_relay_url: parsed.oauth_relay_url ?? "https://docrun.ink/oauth/baidu",
+              app_key: parsed.app_key ?? "",
+              secret_key: parsed.secret_key ?? "",
+              access_token: parsed.access_token ?? "",
+              refresh_token: parsed.refresh_token ?? "",
+              expires_at_unix: parsed.expires_at_unix ?? 0,
+              remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
+              sync_ebook_files: Boolean(parsed.sync_ebook_files),
+            };
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (!baiduCfg) {
+        setSettingsInitialTab("sync");
+        setSettingsOpen(true);
+        return;
+      }
+      setCloudSyncBusy(true);
+      try {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const report = await vaultBaiduSync(baiduCfg);
+        if (report.refreshed_token) {
+          const next = {
+            ...baiduCfg,
+            access_token: report.refreshed_token.access_token,
+            refresh_token:
+              report.refreshed_token.refresh_token || baiduCfg.refresh_token,
+            expires_at_unix: report.refreshed_token.expires_at_unix,
+          };
+          localStorage.setItem("docrun_baidu_pan_config_v1", JSON.stringify(next));
+        }
+        if (report.downloaded > 0 || report.conflicts > 0) {
+          await reloadVaultAfterSync();
+        }
+        showToast(report.summary);
+      } catch (err) {
+        setErrorBanner(`百度网盘同步失败：${String(err)}`);
+      } finally {
+        setCloudSyncBusy(false);
+      }
+      return;
+    }
+
+    if (cloudSyncProvider === "webdav") {
+      let webdavCfg: WebDavConfig | null = null;
+      try {
+        const wRaw = localStorage.getItem("docrun_webdav_config_v1");
+        if (wRaw) {
+          const parsed = JSON.parse(wRaw) as Partial<WebDavConfig>;
+          if (parsed.endpoint_url?.trim()) {
+            webdavCfg = {
+              endpoint_url: parsed.endpoint_url ?? "",
+              username: parsed.username ?? "",
+              password: parsed.password ?? "",
+              remote_root: parsed.remote_root?.trim() || "DocRunVault",
+            };
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (!webdavCfg) {
+        setSettingsInitialTab("sync");
+        setSettingsOpen(true);
+        return;
+      }
+      setCloudSyncBusy(true);
+      try {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const report = await vaultWebdavSync(webdavCfg);
+        if (report.downloaded > 0 || report.conflicts > 0) {
+          await reloadVaultAfterSync();
+        }
+        showToast(report.summary);
+      } catch (err) {
+        setErrorBanner(`WebDAV 同步失败：${String(err)}`);
+      } finally {
+        setCloudSyncBusy(false);
+      }
+      return;
+    }
+
+    if (cloudSyncProvider === "git") {
+      setCloudSyncBusy(true);
+      try {
+        if (saveStateRef.current === "dirty") await flushSave();
+        const st = await vaultGitStatus();
+        if (!st.git_available || !st.is_repo) {
+          setSettingsInitialTab("sync");
+          setSettingsOpen(true);
+          return;
+        }
+        const res = await vaultGitSync({
+          commitMessage: "docs: sync notes from DocRun",
+          doPull: Boolean(st.remote_url),
+          doPush: Boolean(st.remote_url),
+        });
+        if (st.remote_url && res.ok) {
+          await reloadVaultAfterSync();
+        }
+        showToast(res.summary);
+      } catch (err) {
+        setErrorBanner(`Git 同步失败：${String(err)}`);
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    }
+  }, [
+    cloudSyncBusy,
+    cloudSyncProvider,
+    flushSave,
+    setVault,
+    refreshKnowledgeMeta,
+    applyExternalMarkdown,
+    showToast,
+  ]);
+
   return (
     <div className="docrun-app-shell flex h-full flex-col bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80">
       {/* Custom Frameless TitleBar with Top-Left Menu */}
@@ -3163,7 +3360,14 @@ export default function App() {
           setHistoryTrashTab(tab);
           setHistoryTrashOpen(true);
         }}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab("general");
+          setSettingsOpen(true);
+        }}
+        cloudSyncConfigured={cloudSyncConfigured}
+        cloudSyncBusy={cloudSyncBusy}
+        cloudSyncLabel={cloudSyncLabel}
+        onCloudSync={() => void handleQuickCloudSync()}
         onOpenTextWorkbench={() => {
           setTextWorkbenchTab("lines");
           setTextWorkbenchOpen(true);
@@ -3231,15 +3435,25 @@ export default function App() {
               : "border-r border-slate-800/80 opacity-100 lg:pointer-events-none lg:border-r-0 lg:opacity-0"
           }`}
         >
-          {/* Vault Header + Actions (Clean 2-button mobile header + ⋯ tray, full inline on desktop) */}
-          <div className="relative flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
-              <FolderTree className="h-4 w-4 shrink-0 text-sky-400 lg:h-3.5 lg:w-3.5" />
-              <span className="truncate text-sm lg:text-xs" title={vault?.root}>
-                {vault?.name ?? "Vault"}
-              </span>
+          {/* Vault Header + Actions (Clean 2-button mobile header + ⋯ tray, spacious 2-row header on desktop so Vault name never truncates to 1 letter) */}
+          <div className="relative flex items-center justify-between border-b border-slate-800/80 px-3 py-2 lg:flex-col lg:items-stretch lg:gap-1.5">
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+                <FolderTree className="h-4 w-4 shrink-0 text-sky-400 lg:h-3.5 lg:w-3.5" />
+                <span className="truncate text-sm lg:text-xs" title={vault?.root}>
+                  {vault?.name ?? "Vault"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshVault()}
+                className="hidden shrink-0 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
+                title="刷新目录与索引"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <div className="flex items-center gap-1 lg:gap-0.5">
+            <div className="flex items-center gap-1 lg:justify-between lg:gap-0.5">
               <button
                 type="button"
                 onClick={() =>
@@ -3319,14 +3533,6 @@ export default function App() {
                 title="打开其他本地文件夹"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRefreshVault()}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
-                title="刷新目录与索引"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
               </button>
 
               {/* Phone ⋯ actions menu for secondary vault operations */}
@@ -4518,7 +4724,11 @@ export default function App() {
       {/* Settings Center Modal (`Ctrl+,`) */}
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialTab={settingsInitialTab}
+        onClose={() => {
+          setSettingsOpen(false);
+          setCloudSyncCheckNonce((n) => n + 1);
+        }}
         onVaultRestored={async () => {
           const snap = await refreshVault();
           setVault(snap);

@@ -6,6 +6,7 @@ import {
   Calendar,
   Check,
   ChevronRight,
+  Cloud,
   Columns2,
   Copy,
   Download,
@@ -13,6 +14,7 @@ import {
   FileUp,
   FolderInput,
   Info,
+  Loader2,
   Menu,
   Minus,
   Moon,
@@ -106,6 +108,10 @@ interface TitleBarProps {
   onOpenGlobalReplace: () => void;
   onOpenHistoryTrash: (tab?: "history" | "trash") => void;
   onOpenSettings: () => void;
+  cloudSyncConfigured?: boolean;
+  cloudSyncBusy?: boolean;
+  cloudSyncLabel?: string;
+  onCloudSync?: () => void;
   onOpenTextWorkbench: () => void;
   onOpenEncodeDecode: () => void;
   onOpenCsvEditor: () => void;
@@ -154,6 +160,10 @@ export default function TitleBar({
   onOpenGlobalReplace,
   onOpenHistoryTrash,
   onOpenSettings,
+  cloudSyncConfigured = false,
+  cloudSyncBusy = false,
+  cloudSyncLabel,
+  onCloudSync,
   onOpenTextWorkbench,
   onOpenEncodeDecode,
   onOpenCsvEditor,
@@ -1106,8 +1116,11 @@ export default function TitleBar({
         )}
 
         {activeNotePath && !ultraCompactBar && (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-1 pr-2">
-            <span className="min-w-0 truncate font-mono text-xs text-slate-300">
+          <>
+            <span
+              className="min-w-0 max-w-[240px] flex-initial truncate pl-1.5 font-mono text-xs text-slate-300"
+              title={activeNotePath}
+            >
               {activeNotePath}
             </span>
             <button
@@ -1117,24 +1130,24 @@ export default function TitleBar({
               title="Ctrl+S 手动保存"
             >
               {saveState === "saved" ? (
-                <Check className="h-3 w-3 text-emerald-400" />
+                <Check className="h-3 w-3 shrink-0 text-emerald-400" />
               ) : saveState === "saving" ? (
-                <span>保存中...</span>
+                <span>{t("bar.saving")}</span>
               ) : (
                 <>
-                  <Save className="h-3 w-3 text-amber-300" />
-                  <span className="text-amber-300">未保存</span>
+                  <Save className="h-3 w-3 shrink-0 text-amber-300" />
+                  <span className="text-amber-300">{t("bar.unsaved")}</span>
                 </>
               )}
             </button>
-          </div>
+          </>
+        )}
+
+        {/* Flexible Center Drag Region (placed after file + save pill so it never steals width and clips text) */}
+        {isDesktopTauri && !compactBar && (
+          <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
         )}
       </div>
-
-      {/* Center Drag Region */}
-      {isDesktopTauri && !compactBar && (
-        <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
-      )}
 
       {/* Right: Search + Sandbox Badge + Mode Toggle + Reader Toggle + Window Controls */}
       <div className="flex shrink-0 items-center gap-1 whitespace-nowrap sm:gap-1.5">
@@ -1443,6 +1456,48 @@ export default function TitleBar({
             </div>
           )}
         </div>
+
+        {onCloudSync && (
+          <button
+            type="button"
+            disabled={cloudSyncBusy}
+            onClick={onCloudSync}
+            className="group relative flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-300 transition hover:border-sky-500/40 hover:text-slate-100 disabled:opacity-60"
+            title={
+              cloudSyncConfigured
+                ? isEn
+                  ? `Sync now (${cloudSyncLabel ?? "Cloud"})`
+                  : `立即双向同步（${cloudSyncLabel ?? "云同步"}）`
+                : isEn
+                  ? "Configure Cloud Sync"
+                  : "配置云同步（百度网盘 / WebDAV / Git）"
+            }
+          >
+            {cloudSyncBusy ? (
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+            ) : (
+              <Cloud
+                className={`h-3 w-3 shrink-0 transition ${
+                  cloudSyncConfigured
+                    ? "text-sky-400"
+                    : "text-slate-400 group-hover:text-sky-400"
+                }`}
+              />
+            )}
+            <span className="hidden xl:inline">
+              {cloudSyncBusy
+                ? isEn
+                  ? "Syncing"
+                  : "同步中"
+                : isEn
+                  ? "Sync"
+                  : "云同步"}
+            </span>
+            {cloudSyncConfigured && !cloudSyncBusy && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+        )}
 
         <button
           type="button"
