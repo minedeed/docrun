@@ -3095,16 +3095,39 @@ pub fn run() {
     let builder = tauri::Builder::default();
 
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-        let paths = extract_openable_paths(argv.iter().skip(1));
-        if !paths.is_empty() {
-            enqueue_open_files(app, paths);
-        } else if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
-    }));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let paths = extract_openable_paths(argv.iter().skip(1));
+            if !paths.is_empty() {
+                enqueue_open_files(app, paths);
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            } else {
+                // Defensive self-healing: if an auxiliary hidden window ever outlived "main",
+                // clean it up and restart cleanly so launching DocRun is never swallowed.
+                for (_, w) in app.webview_windows() {
+                    let _ = w.destroy();
+                }
+                app.restart();
+            }
+        }))
+        .on_window_event(|window, event| {
+            // Once the main window is destroyed (after frontend `onCloseRequested` flushes saves),
+            // tear down any hidden/auxiliary windows (`docrun-reader-webview`, `docrun-baidu-oauth`)
+            // and exit cleanly so no headless background process stays alive holding the single-instance lock.
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                for (label, w) in app.webview_windows() {
+                    if label != "main" {
+                        let _ = w.destroy();
+                    }
+                }
+                app.exit(0);
+            }
+        });
 
     let app = builder
         .plugin(tauri_plugin_dialog::init())
