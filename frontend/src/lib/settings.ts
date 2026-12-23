@@ -97,6 +97,10 @@ export interface AppSettings {
   rssAutoRefreshMins: number;
   syncProvider: SyncProviderId;
   syncConflictStrategy: SyncConflictStrategy;
+  autoSyncOnOpen: boolean;
+  autoSyncAfterSave: boolean;
+  autoSyncIntervalMins: number;
+  autoCleanOrphansOnSync: boolean;
   s3SyncPrefix: string;
   backupTargets: BackupTargetId[];
   baiduBackupRoot: string;
@@ -135,6 +139,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   rssAutoRefreshMins: 30,
   syncProvider: "none",
   syncConflictStrategy: "newest_wins",
+  autoSyncOnOpen: true,
+  autoSyncAfterSave: true,
+  autoSyncIntervalMins: 10,
+  autoCleanOrphansOnSync: false,
   s3SyncPrefix: "DocRunVault",
   backupTargets: ["local"],
   baiduBackupRoot: "/apps/docrun/Backups",
@@ -379,6 +387,23 @@ export function loadInitialSettings(): AppSettings {
       syncConflictStrategy: normalizeSyncConflictStrategy(
         parsed.syncConflictStrategy
       ),
+      autoSyncOnOpen:
+        typeof parsed.autoSyncOnOpen === "boolean"
+          ? parsed.autoSyncOnOpen
+          : DEFAULT_APP_SETTINGS.autoSyncOnOpen,
+      autoSyncAfterSave:
+        typeof parsed.autoSyncAfterSave === "boolean"
+          ? parsed.autoSyncAfterSave
+          : DEFAULT_APP_SETTINGS.autoSyncAfterSave,
+      autoSyncIntervalMins: clampNumber(
+        parsed.autoSyncIntervalMins ?? DEFAULT_APP_SETTINGS.autoSyncIntervalMins,
+        0,
+        1440
+      ),
+      autoCleanOrphansOnSync:
+        typeof parsed.autoCleanOrphansOnSync === "boolean"
+          ? parsed.autoCleanOrphansOnSync
+          : DEFAULT_APP_SETTINGS.autoCleanOrphansOnSync,
       s3SyncPrefix:
         typeof parsed.s3SyncPrefix === "string" && parsed.s3SyncPrefix.trim()
           ? parsed.s3SyncPrefix.trim()

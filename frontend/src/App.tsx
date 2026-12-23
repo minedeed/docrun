@@ -959,6 +959,7 @@ export default function App() {
       } else {
         await writeVaultNote(targetPath, latestMarkdownRef.current);
         setSaveState("saved");
+        setUserSaveSyncNonce((n) => n + 1);
         // Refresh tags & backlinks lazily in background after async SQLite index finishes
         window.setTimeout(() => {
           void refreshKnowledgeMeta(targetPath);
@@ -2506,6 +2507,17 @@ export default function App() {
         })
       ),
       {
+        id: "clean-orphan-assets",
+        label: "扫描并清理孤儿图片 / 未引用附件（支持同步删除云端）",
+        hint: "清理",
+        icon: "focus",
+        run: () => {
+          setSettingsInitialTab("sync");
+          setSettingsOpen(true);
+          setAutoScanOrphansNonce((n) => n + 1);
+        },
+      },
+      {
         id: "shortcuts",
         label: "查看全部快捷键一览",
         icon: "keys",
@@ -3155,213 +3167,414 @@ export default function App() {
     return false;
   }, [cloudSyncCheckNonce, cloudSyncProvider]);
 
-  const handleQuickCloudSync = useCallback(async () => {
-    if (cloudSyncBusy) return;
-    if (cloudSyncProvider === "none" || typeof localStorage === "undefined") {
-      setSettingsInitialTab("sync");
-      setSettingsOpen(true);
-      return;
+  const cloudSyncBusyRef = useRef(false);
+  const [userSaveSyncNonce, setUserSaveSyncNonce] = useState(0);
+  const [autoScanOrphansNonce, setAutoScanOrphansNonce] = useState(0);
+  const autoSyncOpenedRootRef = useRef<string | null>(null);
+
+  const reloadVaultAfterSync = useCallback(async () => {
+    const snap = await refreshVault();
+    setVault(snap);
+    void refreshKnowledgeMeta();
+    void refreshSidebarBooks();
+    void refreshSidebarRss();
+    setBooksRefreshNonce((n) => n + 1);
+    setRssRefreshNonce((n) => n + 1);
+
+    const existingPaths = new Set(flattenNotes(snap.entries).map((n) => n.relPath));
+    setOpenTabs((prev) =>
+      prev.filter((p) => isExternalNotePath(p) || existingPaths.has(p))
+    );
+    if (
+      secondaryNoteRef.current &&
+      !isExternalNotePath(secondaryNoteRef.current) &&
+      !existingPaths.has(secondaryNoteRef.current)
+    ) {
+      setSecondaryNotePath(null);
+      setSecondaryMarkdown("");
+      setSecondarySeedMarkdown("");
     }
 
-    const reloadVaultAfterSync = async () => {
-      const snap = await refreshVault();
-      setVault(snap);
-      void refreshKnowledgeMeta();
-      if (activeNoteRef.current) {
-        try {
-          const disk = await readVaultNote(activeNoteRef.current);
-          applyExternalMarkdown(disk);
+    const cur = activeNoteRef.current;
+    if (cur && !isExternalNotePath(cur)) {
+      if (existingPaths.has(cur)) {
+        // Avoid overwriting unsaved typing during background auto-sync
+        if (saveStateRef.current !== "dirty") {
+          try {
+            const disk = await readVaultNote(cur);
+            if (disk !== latestMarkdownRef.current) {
+              applyExternalMarkdown(disk);
+              setSaveState("saved");
+            }
+          } catch {
+            // ignore transient read error
+          }
+        }
+      } else {
+        // Active note was deleted on another device and moved safely to Trash:
+        // cancel pending auto-save and switch cleanly so the deleted file is never resurrected.
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        const first = findFirstNote(snap.entries);
+        if (first) {
+          try {
+            const content = await readVaultNote(first);
+            setActiveNotePath(first);
+            setOpenTabs((prev) => (prev.includes(first) ? prev : [first, ...prev]));
+            applyExternalMarkdown(content);
+            setSaveState("saved");
+          } catch {
+            setActiveNotePath(null);
+            applyExternalMarkdown("");
+            setSaveState("saved");
+          }
+        } else {
+          setActiveNotePath(null);
+          applyExternalMarkdown("");
           setSaveState("saved");
-        } catch {
-          // ignore
         }
-      }
-    };
-
-    if (cloudSyncProvider === "baidu") {
-      let baiduCfg: BaiduPanConfig | null = null;
-      try {
-        const bRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
-        if (bRaw) {
-          const parsed = JSON.parse(bRaw) as Partial<BaiduPanConfig>;
-          if (parsed.access_token?.trim()) {
-            baiduCfg = {
-              oauth_relay_url: parsed.oauth_relay_url ?? "https://docrun.ink/oauth/baidu",
-              app_key: parsed.app_key ?? "",
-              secret_key: parsed.secret_key ?? "",
-              access_token: parsed.access_token ?? "",
-              refresh_token: parsed.refresh_token ?? "",
-              expires_at_unix: parsed.expires_at_unix ?? 0,
-              remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
-              sync_ebook_files: Boolean(parsed.sync_ebook_files),
-              conflict_strategy: settings.syncConflictStrategy,
-            };
-          }
-        }
-      } catch {
-        // ignore
-      }
-      if (!baiduCfg) {
-        setSettingsInitialTab("sync");
-        setSettingsOpen(true);
-        return;
-      }
-      setCloudSyncBusy(true);
-      try {
-        if (saveStateRef.current === "dirty") await flushSave();
-        const report = await vaultBaiduSync(baiduCfg);
-        if (report.refreshed_token) {
-          const next = {
-            ...baiduCfg,
-            access_token: report.refreshed_token.access_token,
-            refresh_token:
-              report.refreshed_token.refresh_token || baiduCfg.refresh_token,
-            expires_at_unix: report.refreshed_token.expires_at_unix,
-          };
-          localStorage.setItem("docrun_baidu_pan_config_v1", JSON.stringify(next));
-        }
-        if (report.downloaded > 0 || report.conflicts > 0) {
-          await reloadVaultAfterSync();
-        }
-        showToast(report.summary);
-      } catch (err) {
-        setErrorBanner(`百度网盘同步失败：${String(err)}`);
-      } finally {
-        setCloudSyncBusy(false);
-      }
-      return;
-    }
-
-    if (cloudSyncProvider === "webdav") {
-      let webdavCfg: WebDavConfig | null = null;
-      try {
-        const wRaw = localStorage.getItem("docrun_webdav_config_v1");
-        if (wRaw) {
-          const parsed = JSON.parse(wRaw) as Partial<WebDavConfig>;
-          if (parsed.endpoint_url?.trim()) {
-            webdavCfg = {
-              endpoint_url: parsed.endpoint_url ?? "",
-              username: parsed.username ?? "",
-              password: parsed.password ?? "",
-              remote_root: parsed.remote_root?.trim() || "DocRunVault",
-              conflict_strategy: settings.syncConflictStrategy,
-            };
-          }
-        }
-      } catch {
-        // ignore
-      }
-      if (!webdavCfg) {
-        setSettingsInitialTab("sync");
-        setSettingsOpen(true);
-        return;
-      }
-      setCloudSyncBusy(true);
-      try {
-        if (saveStateRef.current === "dirty") await flushSave();
-        const report = await vaultWebdavSync(webdavCfg);
-        if (report.downloaded > 0 || report.conflicts > 0) {
-          await reloadVaultAfterSync();
-        }
-        showToast(report.summary);
-      } catch (err) {
-        setErrorBanner(`WebDAV 同步失败：${String(err)}`);
-      } finally {
-        setCloudSyncBusy(false);
-      }
-      return;
-    }
-
-    if (cloudSyncProvider === "s3") {
-      let s3Cfg: S3BackupConfig | null = null;
-      try {
-        const sRaw = localStorage.getItem("docrun_s3_backup_config_v1");
-        if (sRaw) {
-          const parsed = JSON.parse(sRaw) as Partial<S3BackupConfig>;
-          if (
-            parsed.endpoint_url?.trim() &&
-            parsed.bucket?.trim() &&
-            parsed.access_key_id?.trim() &&
-            parsed.secret_access_key?.trim()
-          ) {
-            s3Cfg = {
-              endpoint_url: parsed.endpoint_url.trim(),
-              region: parsed.region?.trim() || "auto",
-              bucket: parsed.bucket.trim(),
-              access_key_id: parsed.access_key_id.trim(),
-              secret_access_key: parsed.secret_access_key.trim(),
-              prefix: parsed.prefix ?? "DocRunBackups",
-              force_path_style:
-                typeof parsed.force_path_style === "boolean"
-                  ? parsed.force_path_style
-                  : true,
-              sync_ebook_files: Boolean(parsed.sync_ebook_files),
-              conflict_strategy: settings.syncConflictStrategy,
-            };
-          }
-        }
-      } catch {
-        // ignore
-      }
-      if (!s3Cfg) {
-        setSettingsInitialTab("sync");
-        setSettingsOpen(true);
-        return;
-      }
-      setCloudSyncBusy(true);
-      try {
-        if (saveStateRef.current === "dirty") await flushSave();
-        const report = await vaultS3Sync(
-          s3Cfg,
-          settings.s3SyncPrefix || "DocRunVault"
-        );
-        if (report.downloaded > 0 || report.conflicts > 0) {
-          await reloadVaultAfterSync();
-        }
-        showToast(report.summary);
-      } catch (err) {
-        setErrorBanner(`S3 同步失败：${String(err)}`);
-      } finally {
-        setCloudSyncBusy(false);
-      }
-      return;
-    }
-
-    if (cloudSyncProvider === "git") {
-      setCloudSyncBusy(true);
-      try {
-        if (saveStateRef.current === "dirty") await flushSave();
-        const st = await vaultGitStatus();
-        if (!st.git_available || !st.is_repo) {
-          setSettingsInitialTab("sync");
-          setSettingsOpen(true);
-          return;
-        }
-        const res = await vaultGitSync({
-          commitMessage: "docs: sync notes from DocRun",
-          doPull: Boolean(st.remote_url),
-          doPush: Boolean(st.remote_url),
-        });
-        if (st.remote_url && res.ok) {
-          await reloadVaultAfterSync();
-        }
-        showToast(res.summary);
-      } catch (err) {
-        setErrorBanner(`Git 同步失败：${String(err)}`);
-      } finally {
-        setCloudSyncBusy(false);
       }
     }
   }, [
-    cloudSyncBusy,
-    cloudSyncProvider,
-    settings.syncConflictStrategy,
-    settings.s3SyncPrefix,
-    flushSave,
     setVault,
     refreshKnowledgeMeta,
+    refreshSidebarBooks,
+    refreshSidebarRss,
     applyExternalMarkdown,
-    showToast,
+    setActiveNotePath,
+  ]);
+
+  const runCloudSync = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (cloudSyncBusyRef.current) return;
+      if (cloudSyncProvider === "none" || typeof localStorage === "undefined") {
+        if (!silent) {
+          setSettingsInitialTab("sync");
+          setSettingsOpen(true);
+        }
+        return;
+      }
+
+      if (cloudSyncProvider === "baidu") {
+        let baiduCfg: BaiduPanConfig | null = null;
+        try {
+          const bRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
+          if (bRaw) {
+            const parsed = JSON.parse(bRaw) as Partial<BaiduPanConfig>;
+            if (parsed.access_token?.trim()) {
+              baiduCfg = {
+                oauth_relay_url: parsed.oauth_relay_url ?? "https://docrun.ink/oauth/baidu",
+                app_key: parsed.app_key ?? "",
+                secret_key: parsed.secret_key ?? "",
+                access_token: parsed.access_token ?? "",
+                refresh_token: parsed.refresh_token ?? "",
+                expires_at_unix: parsed.expires_at_unix ?? 0,
+                remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
+                sync_ebook_files: Boolean(parsed.sync_ebook_files),
+                conflict_strategy: settings.syncConflictStrategy,
+                auto_clean_orphans: settings.autoCleanOrphansOnSync,
+              };
+            }
+          }
+        } catch {
+          // ignore
+        }
+        if (!baiduCfg) {
+          if (!silent) {
+            setSettingsInitialTab("sync");
+            setSettingsOpen(true);
+          }
+          return;
+        }
+        cloudSyncBusyRef.current = true;
+        setCloudSyncBusy(true);
+        try {
+          if (saveStateRef.current === "dirty") await flushSave();
+          const report = await vaultBaiduSync(baiduCfg);
+          if (report.refreshed_token) {
+            const next = {
+              ...baiduCfg,
+              access_token: report.refreshed_token.access_token,
+              refresh_token:
+                report.refreshed_token.refresh_token || baiduCfg.refresh_token,
+              expires_at_unix: report.refreshed_token.expires_at_unix,
+            };
+            localStorage.setItem("docrun_baidu_pan_config_v1", JSON.stringify(next));
+          }
+          const localMutated =
+            report.downloaded > 0 ||
+            report.conflicts > 0 ||
+            (report.deleted_local ?? 0) > 0;
+          if (localMutated) {
+            await reloadVaultAfterSync();
+          }
+          const anyChanged =
+            localMutated ||
+            report.uploaded > 0 ||
+            (report.deleted_remote ?? 0) > 0;
+          if (!silent || anyChanged) {
+            showToast(report.summary);
+          }
+        } catch (err) {
+          if (!silent) {
+            setErrorBanner(`百度网盘同步失败：${String(err)}`);
+          } else {
+            showToast(`自动同步失败：${String(err)}`);
+          }
+        } finally {
+          cloudSyncBusyRef.current = false;
+          setCloudSyncBusy(false);
+        }
+        return;
+      }
+
+      if (cloudSyncProvider === "webdav") {
+        let webdavCfg: WebDavConfig | null = null;
+        try {
+          const wRaw = localStorage.getItem("docrun_webdav_config_v1");
+          if (wRaw) {
+            const parsed = JSON.parse(wRaw) as Partial<WebDavConfig>;
+            if (parsed.endpoint_url?.trim()) {
+              webdavCfg = {
+                endpoint_url: parsed.endpoint_url ?? "",
+                username: parsed.username ?? "",
+                password: parsed.password ?? "",
+                remote_root: parsed.remote_root?.trim() || "DocRunVault",
+                sync_ebook_files: Boolean(parsed.sync_ebook_files),
+                conflict_strategy: settings.syncConflictStrategy,
+                auto_clean_orphans: settings.autoCleanOrphansOnSync,
+              };
+            }
+          }
+        } catch {
+          // ignore
+        }
+        if (!webdavCfg) {
+          if (!silent) {
+            setSettingsInitialTab("sync");
+            setSettingsOpen(true);
+          }
+          return;
+        }
+        cloudSyncBusyRef.current = true;
+        setCloudSyncBusy(true);
+        try {
+          if (saveStateRef.current === "dirty") await flushSave();
+          const report = await vaultWebdavSync(webdavCfg);
+          const localMutated =
+            report.downloaded > 0 ||
+            report.conflicts > 0 ||
+            (report.deleted_local ?? 0) > 0;
+          if (localMutated) {
+            await reloadVaultAfterSync();
+          }
+          const anyChanged =
+            localMutated ||
+            report.uploaded > 0 ||
+            (report.deleted_remote ?? 0) > 0;
+          if (!silent || anyChanged) {
+            showToast(report.summary);
+          }
+        } catch (err) {
+          if (!silent) {
+            setErrorBanner(`WebDAV 同步失败：${String(err)}`);
+          } else {
+            showToast(`自动同步失败：${String(err)}`);
+          }
+        } finally {
+          cloudSyncBusyRef.current = false;
+          setCloudSyncBusy(false);
+        }
+        return;
+      }
+
+      if (cloudSyncProvider === "s3") {
+        let s3Cfg: S3BackupConfig | null = null;
+        try {
+          const sRaw = localStorage.getItem("docrun_s3_backup_config_v1");
+          if (sRaw) {
+            const parsed = JSON.parse(sRaw) as Partial<S3BackupConfig>;
+            if (
+              parsed.endpoint_url?.trim() &&
+              parsed.bucket?.trim() &&
+              parsed.access_key_id?.trim() &&
+              parsed.secret_access_key?.trim()
+            ) {
+              s3Cfg = {
+                endpoint_url: parsed.endpoint_url.trim(),
+                region: parsed.region?.trim() || "auto",
+                bucket: parsed.bucket.trim(),
+                access_key_id: parsed.access_key_id.trim(),
+                secret_access_key: parsed.secret_access_key.trim(),
+                prefix: parsed.prefix ?? "DocRunBackups",
+                force_path_style:
+                  typeof parsed.force_path_style === "boolean"
+                    ? parsed.force_path_style
+                    : true,
+                sync_ebook_files: Boolean(parsed.sync_ebook_files),
+                conflict_strategy: settings.syncConflictStrategy,
+                auto_clean_orphans: settings.autoCleanOrphansOnSync,
+              };
+            }
+          }
+        } catch {
+          // ignore
+        }
+        if (!s3Cfg) {
+          if (!silent) {
+            setSettingsInitialTab("sync");
+            setSettingsOpen(true);
+          }
+          return;
+        }
+        cloudSyncBusyRef.current = true;
+        setCloudSyncBusy(true);
+        try {
+          if (saveStateRef.current === "dirty") await flushSave();
+          const report = await vaultS3Sync(
+            s3Cfg,
+            settings.s3SyncPrefix || "DocRunVault"
+          );
+          const localMutated =
+            report.downloaded > 0 ||
+            report.conflicts > 0 ||
+            (report.deleted_local ?? 0) > 0;
+          if (localMutated) {
+            await reloadVaultAfterSync();
+          }
+          const anyChanged =
+            localMutated ||
+            report.uploaded > 0 ||
+            (report.deleted_remote ?? 0) > 0;
+          if (!silent || anyChanged) {
+            showToast(report.summary);
+          }
+        } catch (err) {
+          if (!silent) {
+            setErrorBanner(`S3 同步失败：${String(err)}`);
+          } else {
+            showToast(`自动同步失败：${String(err)}`);
+          }
+        } finally {
+          cloudSyncBusyRef.current = false;
+          setCloudSyncBusy(false);
+        }
+        return;
+      }
+
+      if (cloudSyncProvider === "git") {
+        cloudSyncBusyRef.current = true;
+        setCloudSyncBusy(true);
+        try {
+          if (saveStateRef.current === "dirty") await flushSave();
+          const st = await vaultGitStatus();
+          if (!st.git_available || !st.is_repo) {
+            if (!silent) {
+              setSettingsInitialTab("sync");
+              setSettingsOpen(true);
+            }
+            return;
+          }
+          const res = await vaultGitSync({
+            commitMessage: "docs: sync notes from DocRun",
+            doPull: Boolean(st.remote_url),
+            doPush: Boolean(st.remote_url),
+          });
+          if (st.remote_url && res.ok) {
+            await reloadVaultAfterSync();
+          }
+          if (!silent) {
+            showToast(res.summary);
+          }
+        } catch (err) {
+          if (!silent) {
+            setErrorBanner(`Git 同步失败：${String(err)}`);
+          }
+        } finally {
+          cloudSyncBusyRef.current = false;
+          setCloudSyncBusy(false);
+        }
+      }
+    },
+    [
+      cloudSyncProvider,
+      settings.syncConflictStrategy,
+      settings.autoCleanOrphansOnSync,
+      settings.s3SyncPrefix,
+      flushSave,
+      reloadVaultAfterSync,
+      showToast,
+    ]
+  );
+
+  const handleQuickCloudSync = useCallback(async () => {
+    await runCloudSync({ silent: false });
+  }, [runCloudSync]);
+
+  // Auto-sync 1: silently pull/sync once shortly after opening a Vault
+  useEffect(() => {
+    if (!vault?.root || !cloudSyncConfigured || !settings.autoSyncOnOpen) return;
+    if (autoSyncOpenedRootRef.current === vault.root) return;
+    autoSyncOpenedRootRef.current = vault.root;
+    const timer = window.setTimeout(() => {
+      void runCloudSync({ silent: true });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [vault?.root, cloudSyncConfigured, settings.autoSyncOnOpen, runCloudSync]);
+
+  // Auto-sync 2: debounced silent sync 15s after saving an edited note
+  useEffect(() => {
+    if (
+      userSaveSyncNonce === 0 ||
+      !vault?.root ||
+      !cloudSyncConfigured ||
+      !settings.autoSyncAfterSave
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (saveStateRef.current !== "dirty") {
+        void runCloudSync({ silent: true });
+      }
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [
+    userSaveSyncNonce,
+    vault?.root,
+    cloudSyncConfigured,
+    settings.autoSyncAfterSave,
+    runCloudSync,
+  ]);
+
+  // Auto-sync 3: periodic background sync timer
+  useEffect(() => {
+    if (
+      !vault?.root ||
+      !cloudSyncConfigured ||
+      settings.autoSyncIntervalMins <= 0
+    ) {
+      return;
+    }
+    const intervalMs = Math.max(1, settings.autoSyncIntervalMins) * 60_000;
+    const timer = window.setInterval(() => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      if (saveStateRef.current === "dirty") return;
+      void runCloudSync({ silent: true });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [
+    vault?.root,
+    cloudSyncConfigured,
+    settings.autoSyncIntervalMins,
+    runCloudSync,
   ]);
 
   // Prevent Android WebView / mobile browsers from ever leaving the root document panned off-screen
@@ -4833,25 +5046,18 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsInitialTab}
+        autoScanOrphansNonce={autoScanOrphansNonce}
         onClose={() => {
           setSettingsOpen(false);
           setCloudSyncCheckNonce((n) => n + 1);
         }}
-        onVaultRestored={async () => {
-          const snap = await refreshVault();
-          setVault(snap);
-          void refreshKnowledgeMeta();
-          if (activeNoteRef.current) {
-            try {
-              const disk = await readVaultNote(activeNoteRef.current);
-              applyExternalMarkdown(disk);
-              setSaveState("saved");
-            } catch {
-              const first = findFirstNote(snap.entries);
-              if (first) await loadNote(first);
-            }
+        onBeforeSync={async () => {
+          if (saveStateRef.current === "dirty") {
+            await flushSave();
           }
         }}
+        onTriggerCloudSync={handleQuickCloudSync}
+        onVaultRestored={reloadVaultAfterSync}
         onOpenCompanion={() => setCompanionOpen(true)}
         onShowToast={showToast}
       />

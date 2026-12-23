@@ -937,7 +937,7 @@ pub fn vault_find_replace(
 }
 
 // ============================================================================
-// 6. Orphan Asset Detection & Safe Cleanup (assets/)
+// 6. Orphan Asset Detection & Safe Cleanup (assets/, **/assets/**, & stray images)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -945,6 +945,12 @@ pub struct OrphanAssetInfo {
     pub rel_path: String,
     pub byte_size: u64,
     pub modified_unix: u64,
+    /// True when no active note references this file, but a note currently in `.docrun/trash/` still does.
+    #[serde(default)]
+    pub in_trash_only: bool,
+    /// True when the file has a standard image extension (for UI thumbnail previews).
+    #[serde(default)]
+    pub is_image: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -953,38 +959,217 @@ pub struct OrphanCleanResult {
     pub freed_bytes: u64,
 }
 
-fn collect_asset_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+fn is_image_rel_path(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" | "ico"
+    )
+}
+
+fn is_inside_assets_dir(rel: &str) -> bool {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    // Exclude filename itself; inspect parent directory segments
+    parts.pop();
+    parts.iter().any(|seg| seg.eq_ignore_ascii_case(crate::VAULT_ASSETS_DIR))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn compute_relative_path(from_dir: &str, to_rel: &str) -> String {
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for _ in common..from_parts.len() {
+        rel_parts.push("..");
+    }
+    rel_parts.extend_from_slice(&to_parts[common..]);
+    rel_parts.join("/")
+}
+
+struct PreparedNoteRef {
+    dir_lower: String,
+    raw_lower: String,
+    dec_lower: String,
+}
+
+fn prepare_note_ref(note_rel: &str, content: &str) -> PreparedNoteRef {
+    let normalized = content.replace('\\', "/");
+    let raw_lower = normalized.to_ascii_lowercase();
+    let dec_lower = percent_decode_utf8(&normalized).to_ascii_lowercase();
+    let dir_lower = note_rel
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_ascii_lowercase())
+        .unwrap_or_default();
+    PreparedNoteRef {
+        dir_lower,
+        raw_lower,
+        dec_lower,
+    }
+}
+
+fn note_references_asset(
+    note: &PreparedNoteRef,
+    asset_rel_lower: &str,
+    asset_rel_encoded: &str,
+    file_name_lower: &str,
+    file_name_encoded: &str,
+) -> bool {
+    if note.raw_lower.contains(asset_rel_lower)
+        || note.dec_lower.contains(asset_rel_lower)
+        || note.raw_lower.contains(asset_rel_encoded)
+    {
+        return true;
+    }
+    if !note.dir_lower.is_empty() {
+        let rel_from_note = compute_relative_path(&note.dir_lower, asset_rel_lower);
+        if !rel_from_note.is_empty() && rel_from_note != asset_rel_lower {
+            let rel_from_note_enc = rel_from_note.replace(' ', "%20");
+            if note.raw_lower.contains(&rel_from_note)
+                || note.dec_lower.contains(&rel_from_note)
+                || note.raw_lower.contains(&rel_from_note_enc)
+            {
+                return true;
+            }
+        }
+    }
+    if !file_name_lower.is_empty() {
+        // Explicit Obsidian wikilink embed/link (`![[img.png]]`, `![[img.png|300]]`, `[[img.png]]`)
+        for needle in [
+            format!("[[{file_name_lower}]]"),
+            format!("[[{file_name_lower}|"),
+            format!("[[{file_name_encoded}]]"),
+            format!("[[{file_name_encoded}|"),
+        ] {
+            if note.raw_lower.contains(&needle) || note.dec_lower.contains(&needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_candidate_assets(
+    base: &Path,
+    dir: &Path,
+    inside_assets: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if name_str.starts_with('.') || name_str == "node_modules" {
             continue;
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_asset_files(base, &path, out);
+            let next_inside =
+                inside_assets || name_str.eq_ignore_ascii_case(crate::VAULT_ASSETS_DIR);
+            collect_candidate_assets(base, &path, next_inside, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(base) {
                 if let Ok(norm) = normalize_rel_path(rel) {
-                    out.push((norm, path));
+                    if inside_assets || is_image_rel_path(&norm) {
+                        out.push((norm, path));
+                    }
                 }
             }
         }
     }
 }
 
-/// Scan `<vault>/assets/` and return files not referenced by any Markdown note in the vault.
+fn collect_trashed_note_refs(vault_root: &Path) -> Vec<PreparedNoteRef> {
+    let mut refs = Vec::new();
+    let root = trash_dir(vault_root);
+    if !root.is_dir() {
+        return refs;
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return refs;
+    };
+    for entry in entries.flatten() {
+        let item_dir = entry.path();
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let Ok(meta_raw) = fs::read_to_string(item_dir.join("meta.json")) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<TrashItem>(&meta_raw) else {
+            continue;
+        };
+        let payload = item_dir.join("payload");
+        if payload.is_file() {
+            if let Ok(content) = fs::read_to_string(&payload) {
+                refs.push(prepare_note_ref(&meta.original_rel_path, &content));
+            }
+        } else if payload.is_dir() {
+            let mut sub_mds = Vec::new();
+            collect_markdown_files(&payload, &payload, &mut sub_mds);
+            for (sub_rel, full) in sub_mds {
+                if let Ok(content) = fs::read_to_string(&full) {
+                    let combined_rel = if meta.original_rel_path.is_empty() {
+                        sub_rel
+                    } else {
+                        format!(
+                            "{}/{}",
+                            meta.original_rel_path.trim_end_matches('/'),
+                            sub_rel
+                        )
+                    };
+                    refs.push(prepare_note_ref(&combined_rel, &content));
+                }
+            }
+        }
+    }
+    refs
+}
+
+/// Scan `<vault>/assets/`, any nested `**/assets/**` (e.g. `clippings/assets/<slug>/`),
+/// and standalone image files in the vault, returning those not referenced by any active Markdown note.
 pub fn find_orphan_assets(vault_root: &Path) -> Result<Vec<OrphanAssetInfo>, String> {
-    let assets_dir = vault_root.join(crate::VAULT_ASSETS_DIR);
-    if !assets_dir.is_dir() {
+    if !vault_root.is_dir() {
         return Ok(Vec::new());
     }
 
     let mut asset_files = Vec::new();
-    collect_asset_files(vault_root, &assets_dir, &mut asset_files);
+    collect_candidate_assets(vault_root, vault_root, false, &mut asset_files);
     if asset_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -992,14 +1177,13 @@ pub fn find_orphan_assets(vault_root: &Path) -> Result<Vec<OrphanAssetInfo>, Str
     let mut md_files = Vec::new();
     collect_markdown_files(vault_root, vault_root, &mut md_files);
 
-    // Concatenate normalized contents for fast substring matching (also supports %20 URL-encoded spaces)
-    let mut combined_lower = String::new();
-    for (_rel, full_path) in md_files {
+    let mut active_notes = Vec::with_capacity(md_files.len());
+    for (rel, full_path) in md_files {
         if let Ok(content) = fs::read_to_string(&full_path) {
-            combined_lower.push_str(&content.to_ascii_lowercase());
-            combined_lower.push('\n');
+            active_notes.push(prepare_note_ref(&rel, &content));
         }
     }
+    let trashed_notes = collect_trashed_note_refs(vault_root);
 
     let mut orphans = Vec::new();
     for (rel_path, full_path) in asset_files {
@@ -1011,13 +1195,26 @@ pub fn find_orphan_assets(vault_root: &Path) -> Result<Vec<OrphanAssetInfo>, Str
             .unwrap_or_default();
         let file_name_encoded = file_name_lower.replace(' ', "%20");
 
-        let is_referenced = combined_lower.contains(&rel_lower)
-            || combined_lower.contains(&rel_encoded)
-            || (!file_name_lower.is_empty()
-                && (combined_lower.contains(&file_name_lower)
-                    || combined_lower.contains(&file_name_encoded)));
+        let is_active_ref = active_notes.iter().any(|n| {
+            note_references_asset(
+                n,
+                &rel_lower,
+                &rel_encoded,
+                &file_name_lower,
+                &file_name_encoded,
+            )
+        });
 
-        if !is_referenced {
+        if !is_active_ref {
+            let in_trash_only = trashed_notes.iter().any(|n| {
+                note_references_asset(
+                    n,
+                    &rel_lower,
+                    &rel_encoded,
+                    &file_name_lower,
+                    &file_name_encoded,
+                )
+            });
             let meta = fs::metadata(&full_path).ok();
             let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified_unix = meta
@@ -1025,31 +1222,44 @@ pub fn find_orphan_assets(vault_root: &Path) -> Result<Vec<OrphanAssetInfo>, Str
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let is_image = is_image_rel_path(&rel_path);
             orphans.push(OrphanAssetInfo {
                 rel_path,
                 byte_size,
                 modified_unix,
+                in_trash_only,
+                is_image,
             });
         }
     }
 
-    orphans.sort_by(|a, b| b.byte_size.cmp(&a.byte_size).then(a.rel_path.cmp(&b.rel_path)));
+    // Sort purely dead orphans first (largest first), then trash-only orphans
+    orphans.sort_by(|a, b| {
+        a.in_trash_only
+            .cmp(&b.in_trash_only)
+            .then_with(|| b.byte_size.cmp(&a.byte_size))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
     Ok(orphans)
 }
 
-/// Permanently remove verified orphan asset files strictly inside `<vault>/assets/`.
+/// Permanently remove verified orphan asset files (inside any `assets/` directory or standalone
+/// image files outside `.docrun/` & `.git/`) and prune now-empty nested asset subdirectories.
 pub fn clean_orphan_assets(
     vault_root: &Path,
     rel_paths: &[String],
 ) -> Result<OrphanCleanResult, String> {
-    let assets_prefix = format!("{}/", crate::VAULT_ASSETS_DIR);
     let mut deleted_count = 0usize;
     let mut freed_bytes = 0u64;
+    let root_assets_dir = vault_root.join(crate::VAULT_ASSETS_DIR);
 
     for raw in rel_paths {
         let norm = normalize_rel_path(Path::new(raw)).map_err(|e| e.to_string())?;
-        if !norm.starts_with(&assets_prefix) {
-            return Err(format!("拒绝删除非 assets/ 目录下的文件: {norm}"));
+        if norm.split('/').any(|seg| seg.starts_with('.')) {
+            return Err(format!("拒绝删除隐藏目录或系统目录下的文件: {norm}"));
+        }
+        if !is_inside_assets_dir(&norm) && !is_image_rel_path(&norm) {
+            return Err(format!("拒绝删除非附件或非图片文件: {norm}"));
         }
         let full = resolve_vault_path(vault_root, &norm).map_err(|e| e.to_string())?;
         if full.is_file() {
@@ -1057,6 +1267,25 @@ pub fn clean_orphan_assets(
             fs::remove_file(&full).map_err(|e| format!("删除文件失败 ({norm}): {e}"))?;
             deleted_count += 1;
             freed_bytes = freed_bytes.saturating_add(size);
+
+            // Prune now-empty nested subdirectories (e.g. `clippings/assets/<deleted-slug>/`)
+            // while never removing `vault_root` or top-level `<vault>/assets/`.
+            let mut cur = full.parent().map(|p| p.to_path_buf());
+            while let Some(dir) = cur {
+                if dir == vault_root || dir == root_assets_dir || !dir.starts_with(vault_root) {
+                    break;
+                }
+                let is_empty = fs::read_dir(&dir)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if !is_empty {
+                    break;
+                }
+                if fs::remove_dir(&dir).is_err() {
+                    break;
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
         }
     }
 
@@ -1079,27 +1308,68 @@ mod tests {
         fs::write(assets.join("used.png"), b"12345").unwrap();
         fs::write(assets.join("unused.png"), b"1234567890").unwrap();
         fs::write(assets.join("my photo.jpg"), b"abcd").unwrap();
+        fs::write(assets.join("中文图.png"), b"123").unwrap();
+        fs::write(assets.join("trashed-only.png"), b"123456").unwrap();
+
+        // Nested clipped article assets (same filename `img-01.webp` in kept vs deleted article!)
+        let clip_kept = dir.path().join("clippings/assets/post-a");
+        let clip_orphan = dir.path().join("clippings/assets/post-b");
+        fs::create_dir_all(&clip_kept).unwrap();
+        fs::create_dir_all(&clip_orphan).unwrap();
+        fs::write(clip_kept.join("img-01.webp"), b"kept-img").unwrap();
+        fs::write(clip_orphan.join("img-01.webp"), b"orphan-img").unwrap();
 
         write_note(
             dir.path(),
             "note.md",
-            "![ok](assets/used.png)\n![encoded](assets/my%20photo.jpg)\n",
+            "![ok](assets/used.png)\n![encoded](assets/my%20photo.jpg)\n![cn](assets/%E4%B8%AD%E6%96%87%E5%9B%BE.png)\n",
         )
         .unwrap();
+        write_note(
+            dir.path(),
+            "clippings/post-a.md",
+            "# Post A\n![hero](assets/post-a/img-01.webp)\n",
+        )
+        .unwrap();
+        write_note(
+            dir.path(),
+            "deleted.md",
+            "![old](assets/trashed-only.png)\n",
+        )
+        .unwrap();
+        move_to_trash(dir.path(), "deleted.md").unwrap();
 
         let orphans = find_orphan_assets(dir.path()).unwrap();
-        assert_eq!(orphans.len(), 1);
-        assert_eq!(orphans[0].rel_path, "assets/unused.png");
-        assert_eq!(orphans[0].byte_size, 10);
+        let rels: Vec<&str> = orphans.iter().map(|o| o.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "assets/unused.png",
+                "clippings/assets/post-b/img-01.webp",
+                "assets/trashed-only.png",
+            ]
+        );
+        assert!(!orphans[0].in_trash_only);
+        assert!(!orphans[1].in_trash_only);
+        assert!(orphans[2].in_trash_only);
 
-        // Must refuse deleting outside assets/
+        // Must refuse deleting Markdown notes outside assets/
         assert!(clean_orphan_assets(dir.path(), &["note.md".to_string()]).is_err());
 
-        let res = clean_orphan_assets(dir.path(), &["assets/unused.png".to_string()]).unwrap();
-        assert_eq!(res.deleted_count, 1);
-        assert_eq!(res.freed_bytes, 10);
+        let res = clean_orphan_assets(
+            dir.path(),
+            &[
+                "assets/unused.png".to_string(),
+                "clippings/assets/post-b/img-01.webp".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.deleted_count, 2);
+        assert_eq!(res.freed_bytes, 20);
         assert!(!assets.join("unused.png").exists());
+        assert!(!clip_orphan.exists()); // Empty nested clip asset dir pruned!
         assert!(assets.join("used.png").exists());
+        assert!(clip_kept.join("img-01.webp").exists());
     }
 
     #[test]

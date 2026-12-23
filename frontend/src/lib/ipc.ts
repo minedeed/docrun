@@ -52,6 +52,8 @@ export interface OrphanAssetInfo {
   rel_path: string;
   byte_size: number;
   modified_unix: number;
+  in_trash_only?: boolean;
+  is_image?: boolean;
 }
 
 export interface OrphanCleanResult {
@@ -66,7 +68,9 @@ export interface WebDavConfig {
   username: string;
   password: string;
   remote_root: string;
+  sync_ebook_files?: boolean;
   conflict_strategy?: SyncConflictStrategy;
+  auto_clean_orphans?: boolean;
 }
 
 export interface WebDavTestResult {
@@ -79,6 +83,10 @@ export interface WebDavSyncReport {
   ok: boolean;
   uploaded: number;
   downloaded: number;
+  deleted_local?: number;
+  deleted_remote?: number;
+  orphan_detected?: number;
+  orphan_cleaned?: number;
   conflicts: number;
   skipped: number;
   summary: string;
@@ -95,6 +103,7 @@ export interface S3BackupConfig {
   force_path_style: boolean;
   sync_ebook_files: boolean;
   conflict_strategy?: SyncConflictStrategy;
+  auto_clean_orphans?: boolean;
 }
 
 export interface S3TestResult {
@@ -115,6 +124,10 @@ export interface S3SyncReport {
   ok: boolean;
   uploaded: number;
   downloaded: number;
+  deleted_local?: number;
+  deleted_remote?: number;
+  orphan_detected?: number;
+  orphan_cleaned?: number;
   conflicts: number;
   skipped: number;
   summary: string;
@@ -139,6 +152,7 @@ export interface BaiduPanConfig {
   remote_root: string;
   sync_ebook_files: boolean;
   conflict_strategy?: SyncConflictStrategy;
+  auto_clean_orphans?: boolean;
 }
 
 export interface BaiduDeviceCodeResult {
@@ -190,6 +204,10 @@ export interface BaiduPanSyncReport {
   ok: boolean;
   uploaded: number;
   downloaded: number;
+  deleted_local?: number;
+  deleted_remote?: number;
+  orphan_detected?: number;
+  orphan_cleaned?: number;
   conflicts: number;
   skipped: number;
   summary: string;

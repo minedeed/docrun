@@ -7,9 +7,11 @@ use docrun_vault::{normalize_rel_path, rebuild_vault_index};
 use serde::{Deserialize, Serialize};
 
 use crate::sync_common::{
-    archive_overwritten_markdown, decide_timestamp_winner, format_utc_backup_stamp,
-    is_auto_merge_metadata_path, is_conflict_copy_path, set_file_mtime_unix, SyncConflictStrategy,
-    TimestampWinner,
+    archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
+    evaluate_post_sync_orphans, format_compact_bytes, format_utc_backup_stamp,
+    is_auto_merge_metadata_path, merge_docrun_metadata_json, safe_delete_local_synced_file,
+    set_file_mtime_unix, should_download_book_rel_path, should_guard_remote_wipe,
+    should_sync_rel_path, SyncConflictStrategy, ThreeWayAction, TimestampWinner,
 };
 
 /// Official Baidu Netdisk Open Platform User-Agent required by OAuth, file APIs & dlink downloads.
@@ -97,6 +99,9 @@ pub struct BaiduPanConfig {
     /// Conflict resolution strategy (`newest_wins` by default; `keep_conflict` preserves conflict files)
     #[serde(default)]
     pub conflict_strategy: SyncConflictStrategy,
+    /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync completes
+    #[serde(default)]
+    pub auto_clean_orphans: bool,
 }
 
 fn default_baidu_remote_root() -> String {
@@ -167,6 +172,14 @@ pub struct BaiduPanSyncReport {
     pub ok: bool,
     pub uploaded: usize,
     pub downloaded: usize,
+    #[serde(default)]
+    pub deleted_local: usize,
+    #[serde(default)]
+    pub deleted_remote: usize,
+    #[serde(default)]
+    pub orphan_detected: usize,
+    #[serde(default)]
+    pub orphan_cleaned: usize,
     pub conflicts: usize,
     pub skipped: usize,
     pub summary: String,
@@ -187,6 +200,9 @@ pub enum BaiduOAuthCallbackParsed {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct BaiduSyncStateFile {
+    /// Normalized lowercase remote root this baseline belongs to (prevents cross-folder accidental deletions).
+    #[serde(default)]
+    remote_scope: String,
     #[serde(default)]
     entries: BTreeMap<String, BaiduSyncRecord>,
 }
@@ -197,8 +213,17 @@ struct BaiduSyncRecord {
     local_size: u64,
     local_md5: String,
     remote_md5: String,
+    /// Canonical `server_mtime` from Baidu `listall` / `filemetas`.
+    #[serde(default)]
     remote_mtime: u64,
+    #[serde(default)]
     remote_fs_id: u64,
+    /// Remote file size recorded at last sync (falls back to `local_size` if 0).
+    #[serde(default)]
+    remote_size: u64,
+    /// True once `remote_mtime` & `remote_md5` were populated from Baidu `listall` / `filemetas`.
+    #[serde(default)]
+    remote_meta_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +233,16 @@ struct RemoteEntry {
     md5: String,
     local_mtime: u64,
     server_mtime: u64,
+    full_path: String,
+}
+
+#[derive(Debug, Clone)]
+struct BaiduFileMetaInfo {
+    fs_id: u64,
+    size: u64,
+    md5: String,
+    server_mtime: u64,
+    dlink: String,
 }
 
 fn effective_remote_mtime(r: &RemoteEntry) -> u64 {
@@ -404,6 +439,7 @@ fn describe_baidu_errno(errno: i64, errmsg: &str) -> String {
         20020 => "同步路径不在允许的访问范围内，请确认为 /apps/<你的应用名称>/ 下的目录",
         20021 => "无法获取应用名称，请检查 AppKey 是否正确",
         31024 => "当前应用没有上传权限，请在开放平台控制台确认已开启基础网盘上传能力",
+        31034 => "命中百度网盘接口频率限制，已自动重试仍受限，请稍等几秒再试",
         31064 => "上传路径不合法（必须位于 /apps/<你的应用名称>/ 目录内）",
         31066 => "云端文件或目录不存在",
         31299 | 31363 | 31364 => "分片校验或大小异常，请重新尝试同步",
@@ -825,6 +861,7 @@ pub async fn poll_baidu_device_token(
         remote_root: default_baidu_remote_root(),
         sync_ebook_files: false,
         conflict_strategy: SyncConflictStrategy::default(),
+        auto_clean_orphans: false,
     };
     let user = test_baidu_pan_connection(&test_cfg).await.ok();
     let msg = user
@@ -1039,7 +1076,234 @@ pub async fn test_baidu_pan_connection(config: &BaiduPanConfig) -> Result<BaiduP
     })
 }
 
-/// Official `MultimediafileApi::xpanfilelistall` (`GET /rest/2.0/xpan/multimedia?method=listall&recursion=1`).
+/// Case-insensitive prefix stripping for Baidu Netdisk remote root paths
+/// (e.g. `/apps/DocRun/Vault/foo.md` matches configured `/apps/docrun/Vault/`).
+fn strip_remote_root_prefix<'a>(full_path: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = full_path.strip_prefix(prefix) {
+        return Some(rest);
+    }
+    let full_chars: Vec<(usize, char)> = full_path.char_indices().collect();
+    let pref_chars: Vec<char> = prefix.chars().collect();
+    if full_chars.len() < pref_chars.len() {
+        return None;
+    }
+    for (idx, p_ch) in pref_chars.iter().enumerate() {
+        if full_chars[idx].1.to_ascii_lowercase() != p_ch.to_ascii_lowercase() {
+            return None;
+        }
+    }
+    let split_byte = if full_chars.len() == pref_chars.len() {
+        full_path.len()
+    } else {
+        full_chars[pref_chars.len()].0
+    };
+    Some(&full_path[split_byte..])
+}
+
+fn is_retryable_baidu_errno(errno: i64) -> bool {
+    matches!(errno, 31034 | 20012 | 111)
+}
+
+async fn baidu_get_json_retry(
+    client: &reqwest::Client,
+    url: &str,
+    action_label: &str,
+) -> Result<serde_json::Value, String> {
+    let delays_ms = [600u64, 1500, 3000];
+    for attempt in 0..=delays_ms.len() {
+        let resp = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt < delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                    continue;
+                }
+                return Err(format!("{action_label}失败: {e}"));
+            }
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 429 | 502 | 503 | 504) && attempt < delays_ms.len() {
+            tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+            continue;
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析{action_label}响应失败: {e}"))?;
+        let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if is_retryable_baidu_errno(errno) && attempt < delays_ms.len() {
+            tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+            continue;
+        }
+        return Ok(val);
+    }
+    Err(format!("{action_label}失败：触发频率限制且重试耗尽"))
+}
+
+async fn baidu_post_form_json_retry(
+    client: &reqwest::Client,
+    url: &str,
+    body: &str,
+    action_label: &str,
+) -> Result<serde_json::Value, String> {
+    let delays_ms = [600u64, 1500, 3000];
+    for attempt in 0..=delays_ms.len() {
+        let resp = match client
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body.to_string())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt < delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                    continue;
+                }
+                return Err(format!("{action_label}失败: {e}"));
+            }
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 429 | 502 | 503 | 504) && attempt < delays_ms.len() {
+            tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+            continue;
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析{action_label}响应失败: {e}"))?;
+        let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if is_retryable_baidu_errno(errno) && attempt < delays_ms.len() {
+            tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+            continue;
+        }
+        return Ok(val);
+    }
+    Err(format!("{action_label}失败：触发频率限制且重试耗尽"))
+}
+
+fn push_baidu_list_item(
+    item: &serde_json::Value,
+    prefix: &str,
+    out: &mut HashMap<String, RemoteEntry>,
+) {
+    let isdir = item.get("isdir").and_then(|v| v.as_u64()).unwrap_or(0);
+    if isdir != 0 {
+        return;
+    }
+    let Some(full_path) = item.get("path").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(rel_raw) = strip_remote_root_prefix(full_path, prefix) else {
+        return;
+    };
+    let Ok(rel) = normalize_rel_path(Path::new(rel_raw)) else {
+        return;
+    };
+    let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let md5 = item
+        .get("md5")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let local_mtime = item
+        .get("local_mtime")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let server_mtime = item
+        .get("server_mtime")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    out.insert(
+        rel,
+        RemoteEntry {
+            fs_id,
+            size,
+            md5,
+            local_mtime,
+            server_mtime,
+            full_path: full_path.to_string(),
+        },
+    );
+}
+
+/// Fallback recursive folder walk via `xpan/file?method=list` (used when `listall` skips hidden
+/// dot-folders like `.docrun` or is restricted on a specific path).
+async fn list_remote_tree_via_file_list(
+    client: &reqwest::Client,
+    token: &str,
+    start_dir: &str,
+    root_prefix: &str,
+    out: &mut HashMap<String, RemoteEntry>,
+) -> Result<(), String> {
+    let mut queue = vec![start_dir.trim_end_matches('/').to_string()];
+    let mut visited = HashSet::new();
+    let mut dir_ops = 0usize;
+
+    while let Some(dir) = queue.pop() {
+        let key = dir.to_ascii_lowercase();
+        if !visited.insert(key) || dir_ops >= 300 {
+            continue;
+        }
+        dir_ops += 1;
+
+        let mut start = 0u64;
+        for _ in 0..50 {
+            let url = format!(
+                "https://pan.baidu.com/rest/2.0/xpan/file?method=list&access_token={}&dir={}&start={}&limit=1000",
+                percent_encode(token),
+                percent_encode(&dir),
+                start,
+            );
+            let val = baidu_get_json_retry(client, &url, "拉取百度网盘目录列表").await?;
+            let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+            if errno == 31066 || errno == -9 {
+                break;
+            }
+            if errno != 0 {
+                let errmsg = val.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+                return Err(describe_baidu_errno(errno, errmsg));
+            }
+            let Some(items) = val.get("list").and_then(|v| v.as_array()) else {
+                break;
+            };
+            let count = items.len();
+            for item in items {
+                let isdir = item.get("isdir").and_then(|v| v.as_u64()).unwrap_or(0);
+                if isdir != 0 {
+                    if let Some(sub_path) = item.get("path").and_then(|v| v.as_str()) {
+                        if let Some(rel_sub) = strip_remote_root_prefix(sub_path, root_prefix) {
+                            // Avoid recursing into heavy cache/backup folders if any exist remotely
+                            let lower = rel_sub.to_ascii_lowercase();
+                            if !matches!(
+                                lower.as_str(),
+                                ".git"
+                                    | ".docrun/backups"
+                                    | ".docrun/trash"
+                                    | ".docrun/history"
+                                    | ".docrun/reader/images"
+                            ) {
+                                queue.push(sub_path.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    push_baidu_list_item(item, root_prefix, out);
+                }
+            }
+            if count < 1000 {
+                break;
+            }
+            start += count as u64;
+        }
+    }
+    Ok(())
+}
+
+/// Official `MultimediafileApi::xpanfilelistall` (`GET /rest/2.0/xpan/multimedia?method=listall&recursion=1`),
+/// with case-insensitive root matching, retry on QPS throttling, and `.docrun/` dot-folder fallback scan.
 async fn list_remote_files(
     client: &reqwest::Client,
     token: &str,
@@ -1048,6 +1312,7 @@ async fn list_remote_files(
     let mut out = HashMap::new();
     let mut cursor: u64 = 0;
     let prefix = format!("{}/", remote_root.trim_end_matches('/'));
+    let mut listall_failed = false;
 
     for _ in 0..200 {
         let url = format!(
@@ -1056,14 +1321,7 @@ async fn list_remote_files(
             percent_encode(remote_root),
             cursor,
         );
-        let val: serde_json::Value = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("拉取百度网盘文件列表失败: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("解析百度网盘文件列表失败: {e}"))?;
+        let val = baidu_get_json_retry(client, &url, "拉取百度网盘文件列表").await?;
 
         let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
         if errno == 31066 || errno == -9 {
@@ -1071,50 +1329,18 @@ async fn list_remote_files(
             return Ok(out);
         }
         if errno != 0 {
+            // Some restricted scopes reject `listall` but allow `xpan/file?method=list`
+            if matches!(errno, 20020 | 31064) && out.is_empty() {
+                listall_failed = true;
+                break;
+            }
             let errmsg = val.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
             return Err(describe_baidu_errno(errno, errmsg));
         }
 
         if let Some(items) = val.get("list").and_then(|v| v.as_array()) {
             for item in items {
-                let isdir = item.get("isdir").and_then(|v| v.as_u64()).unwrap_or(0);
-                if isdir != 0 {
-                    continue;
-                }
-                let Some(full_path) = item.get("path").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(rel_raw) = full_path.strip_prefix(&prefix) else {
-                    continue;
-                };
-                let Ok(rel) = normalize_rel_path(Path::new(rel_raw)) else {
-                    continue;
-                };
-                let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                let md5 = item
-                    .get("md5")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let local_mtime = item
-                    .get("local_mtime")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let server_mtime = item
-                    .get("server_mtime")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                out.insert(
-                    rel,
-                    RemoteEntry {
-                        fs_id,
-                        size,
-                        md5,
-                        local_mtime,
-                        server_mtime,
-                    },
-                );
+                push_baidu_list_item(item, &prefix, &mut out);
             }
         }
 
@@ -1127,6 +1353,19 @@ async fn list_remote_files(
             break;
         }
         cursor = next_cursor;
+    }
+
+    if listall_failed {
+        list_remote_tree_via_file_list(client, token, remote_root, &prefix, &mut out).await?;
+        return Ok(out);
+    }
+
+    // Safety fallback: if `listall` returned nothing inside `.docrun/`, probe `{remote_root}/.docrun`
+    // via `xpan/file?method=list` in case Baidu's recursive multimedia index skipped dot-folders.
+    let has_docrun_entries = out.keys().any(|k| k.starts_with(".docrun/"));
+    if !has_docrun_entries {
+        let dot_dir = format!("{}/.docrun", remote_root.trim_end_matches('/'));
+        let _ = list_remote_tree_via_file_list(client, token, &dot_dir, &prefix, &mut out).await;
     }
 
     Ok(out)
@@ -1167,17 +1406,7 @@ async fn ensure_remote_dir(
             ("local_ctime", now_str.clone()),
             ("local_mtime", now_str),
         ]);
-        let resp = client
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| format!("创建百度网盘目录 {cur} 失败: {e}"))?;
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析创建目录响应失败: {e}"))?;
+        let val = baidu_post_form_json_retry(client, &url, &body, &format!("创建百度网盘目录 {cur}")).await?;
         let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
         // errno 0 = created; -8 = already exists; -7 on `/apps/<AppName>` may happen if pre-created by platform
         if errno != 0 && errno != -8 {
@@ -1306,9 +1535,9 @@ async fn upload_remote_file(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| md5_hex(&[]));
         let mtime = val
-            .get("mtime")
+            .get("server_mtime")
             .and_then(|v| v.as_u64())
-            .unwrap_or_else(now_unix);
+            .unwrap_or(0);
         return Ok((fs_id, md5, mtime));
     }
 
@@ -1341,16 +1570,13 @@ async fn upload_remote_file(
         ("local_ctime", mtime_str.clone()),
         ("local_mtime", mtime_str.clone()),
     ]);
-    let pre_val: serde_json::Value = client
-        .post(&pre_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(pre_body)
-        .send()
-        .await
-        .map_err(|e| format!("预上传失败 ({remote_path}): {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析预上传响应失败: {e}"))?;
+    let pre_val = baidu_post_form_json_retry(
+        client,
+        &pre_url,
+        &pre_body,
+        &format!("预上传 ({remote_path})"),
+    )
+    .await?;
 
     let pre_errno = pre_val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
     if pre_errno != 0 {
@@ -1375,9 +1601,9 @@ async fn upload_remote_file(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or(content_md5);
         let mtime = info
-            .get("mtime")
+            .get("server_mtime")
             .and_then(|v| v.as_u64())
-            .unwrap_or_else(now_unix);
+            .unwrap_or(0);
         return Ok((fs_id, md5, mtime));
     }
 
@@ -1480,16 +1706,13 @@ async fn upload_remote_file(
         ("local_ctime", mtime_str.clone()),
         ("local_mtime", mtime_str),
     ]);
-    let create_val: serde_json::Value = client
-        .post(&create_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(create_body)
-        .send()
-        .await
-        .map_err(|e| format!("合并创建云端文件失败 ({remote_path}): {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析创建文件响应失败: {e}"))?;
+    let create_val = baidu_post_form_json_retry(
+        client,
+        &create_url,
+        &create_body,
+        &format!("合并创建云端文件 ({remote_path})"),
+    )
+    .await?;
 
     let c_errno = create_val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
     if c_errno != 0 {
@@ -1509,127 +1732,201 @@ async fn upload_remote_file(
         .and_then(|v| v.as_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or(content_md5);
-    let mtime = create_val
-        .get("mtime")
+    let server_mtime = create_val
+        .get("server_mtime")
         .and_then(|v| v.as_u64())
-        .unwrap_or_else(now_unix);
+        .unwrap_or(0);
 
-    Ok((fs_id, md5, mtime))
+    Ok((fs_id, md5, server_mtime))
 }
 
-/// Official 3-stage Download: `filemetas?fsids=[fs_id]&dlink=1` -> `GET <dlink>&access_token=<token>`
-/// with mandatory `User-Agent: pan.baidu.com`.
+/// Official batched `MultimediafileApi::xpanmultimediafilemetas` (`GET /rest/2.0/xpan/multimedia?method=filemetas`).
+/// Fetches canonical `server_mtime`, `local_mtime`, `md5`, `size`, and optional `dlink` in chunks of 50.
+async fn fetch_baidu_filemetas_batch(
+    client: &reqwest::Client,
+    token: &str,
+    fs_ids: &[u64],
+    need_dlink: bool,
+) -> Result<HashMap<u64, BaiduFileMetaInfo>, String> {
+    let mut out = HashMap::new();
+    let unique: Vec<u64> = {
+        let mut seen = HashSet::new();
+        fs_ids
+            .iter()
+            .copied()
+            .filter(|id| *id > 0 && seen.insert(*id))
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(out);
+    }
+
+    for chunk in unique.chunks(50) {
+        let ids_str = chunk
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let dlink_flag = if need_dlink { "1" } else { "0" };
+        let meta_url = format!(
+            "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&access_token={}&fsids=%5B{ids_str}%5D&dlink={dlink_flag}",
+            percent_encode(token)
+        );
+        let meta_val = baidu_get_json_retry(client, &meta_url, "批量查询文件元信息").await?;
+        let errno = meta_val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if errno != 0 {
+            let errmsg = meta_val
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Err(describe_baidu_errno(errno, errmsg));
+        }
+        if let Some(list) = meta_val.get("list").and_then(|v| v.as_array()) {
+            for item in list {
+                let fs_id = item.get("fs_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                if fs_id == 0 {
+                    continue;
+                }
+                out.insert(
+                    fs_id,
+                    BaiduFileMetaInfo {
+                        fs_id,
+                        size: item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                        md5: item
+                            .get("md5")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                        server_mtime: item
+                            .get("server_mtime")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        dlink: item
+                            .get("dlink")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn download_via_dlink(
+    client: &reqwest::Client,
+    token: &str,
+    dlink: &str,
+) -> Result<Vec<u8>, String> {
+    let sep = if dlink.contains('?') { '&' } else { '?' };
+    let dl_url = format!("{dlink}{sep}access_token={}", percent_encode(token));
+    let delays_ms = [600u64, 1500, 3000];
+    for attempt in 0..=delays_ms.len() {
+        let dl_resp = match client
+            .get(&dl_url)
+            .header("User-Agent", BAIDU_PAN_UA)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt < delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                    continue;
+                }
+                return Err(format!("下载百度网盘文件失败: {e}"));
+            }
+        };
+        let status = dl_resp.status().as_u16();
+        if matches!(status, 429 | 502 | 503 | 504) && attempt < delays_ms.len() {
+            tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("下载百度网盘文件返回 HTTP {status}"));
+        }
+        return dl_resp
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("读取下载内容失败: {e}"));
+    }
+    Err("下载百度网盘文件失败：重试耗尽".to_string())
+}
+
+/// Official 3-stage Download using pre-fetched `dlink` cache when available (falls back to single `filemetas`).
 async fn download_remote_file(
     client: &reqwest::Client,
     token: &str,
     fs_id: u64,
+    prefetched_dlinks: &HashMap<u64, BaiduFileMetaInfo>,
 ) -> Result<Vec<u8>, String> {
-    let meta_url = format!(
-        "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&access_token={}&fsids=%5B{fs_id}%5D&dlink=1",
-        percent_encode(token)
-    );
-    let meta_val: serde_json::Value = client
-        .get(&meta_url)
-        .send()
-        .await
-        .map_err(|e| format!("查询文件下载地址失败 (fs_id={fs_id}): {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析文件元信息失败: {e}"))?;
-
-    let errno = meta_val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
-    if errno != 0 {
-        let errmsg = meta_val
-            .get("errmsg")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Err(describe_baidu_errno(errno, errmsg));
+    if let Some(meta) = prefetched_dlinks.get(&fs_id) {
+        if !meta.dlink.is_empty() {
+            return download_via_dlink(client, token, &meta.dlink).await;
+        }
     }
-
-    let dlink = meta_val
-        .get("list")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("dlink"))
-        .and_then(|v| v.as_str())
+    let single = fetch_baidu_filemetas_batch(client, token, &[fs_id], true).await?;
+    let dlink = single
+        .get(&fs_id)
+        .map(|m| m.dlink.as_str())
         .unwrap_or("");
     if dlink.is_empty() {
         return Err(format!("文件 fs_id={fs_id} 未返回下载链接 dlink"));
     }
-
-    let sep = if dlink.contains('?') { '&' } else { '?' };
-    let dl_url = format!("{dlink}{sep}access_token={}", percent_encode(token));
-    let dl_resp = client
-        .get(&dl_url)
-        .header("User-Agent", BAIDU_PAN_UA)
-        .send()
-        .await
-        .map_err(|e| format!("下载百度网盘文件失败: {e}"))?;
-
-    if !dl_resp.status().is_success() {
-        return Err(format!(
-            "下载百度网盘文件返回 HTTP {}",
-            dl_resp.status().as_u16()
-        ));
-    }
-
-    dl_resp
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("读取下载内容失败: {e}"))
+    download_via_dlink(client, token, dlink).await
 }
 
-fn should_sync_rel_path(rel: &str, sync_ebook_files: bool) -> bool {
-    if rel.is_empty() || is_conflict_copy_path(rel) {
-        return false;
+/// Official `FilemanagerApi::filemanagerdelete`:
+/// `POST /rest/2.0/xpan/file?method=filemanager&access_token=...&opera=delete`
+/// with `async=0&filelist=["/apps/..."]` (moves files to Baidu Netdisk Recycle Bin safely).
+async fn delete_remote_files(
+    client: &reqwest::Client,
+    token: &str,
+    remote_paths: &[String],
+) -> Result<(), String> {
+    if remote_paths.is_empty() {
+        return Ok(());
     }
-    if rel.starts_with(".git/")
-        || rel == ".git"
-        || rel.starts_with(".docrun/backups/")
-        || rel.starts_with(".docrun/trash/")
-        || rel.starts_with(".docrun/history/")
-        || rel.starts_with(".docrun/reader/images/")
-        || rel == ".docrun/index.sqlite"
-        || rel == ".docrun/index.sqlite-wal"
-        || rel == ".docrun/index.sqlite-shm"
-        || rel == ".docrun/webdav_sync_state.json"
-        || rel == ".docrun/webdav_backup_state.json"
-        || rel == ".docrun/baidu_pan_sync_state.json"
-        || rel == ".docrun/baidu_pan_backup_state.json"
-        || rel == ".docrun/s3_sync_state.json"
-        || rel == ".docrun/s3_backup_state.json"
-    {
-        return false;
-    }
-    if rel.starts_with(".docrun/reader/books/") {
-        if rel.ends_with("/meta.json")
-            || rel.ends_with("/progress.json")
-            || rel.ends_with("/annotations.json")
-            || rel.ends_with("/cover.jpg")
-            || rel.ends_with("/cover.png")
-            || rel.ends_with("/cover.webp")
-        {
-            return true;
+    let url = format!(
+        "https://pan.baidu.com/rest/2.0/xpan/file?method=filemanager&access_token={}&opera=delete",
+        percent_encode(token)
+    );
+    for chunk in remote_paths.chunks(50) {
+        let filelist_json = serde_json::to_string(chunk)
+            .map_err(|e| format!("序列化云端删除清单失败: {e}"))?;
+        let body = encode_form_urlencoded(&[
+            ("async", "0".to_string()),
+            ("filelist", filelist_json),
+        ]);
+        let val = baidu_post_form_json_retry(client, &url, &body, "删除百度网盘云端文件").await?;
+        let errno = val.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        // errno 0 = deleted; -9 = already absent; 12 = partial batch failure (ignore -9 items)
+        if errno == 0 || errno == -9 {
+            continue;
         }
-        return sync_ebook_files
-            && (rel.ends_with("/source.epub")
-                || rel.ends_with("/source.azw3")
-                || rel.ends_with("/source.mobi")
-                || rel.ends_with("/source.txt")
-                || rel.ends_with("/source.cbz")
-                || rel.ends_with("/source.pdf"));
+        if errno == 12 {
+            let fatal_item = val
+                .get("info")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find(|it| {
+                        let e = it.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+                        e != 0 && e != -9
+                    })
+                });
+            if fatal_item.is_none() {
+                continue;
+            }
+        }
+        let errmsg = val.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(format!(
+            "删除云端文件失败：{}",
+            describe_baidu_errno(errno, errmsg)
+        ));
     }
-    if rel.starts_with(".docrun/reader/") {
-        return rel == ".docrun/reader/rss.json" || rel.starts_with(".docrun/reader/articles/");
-    }
-    if rel.starts_with(".docrun/runners/") && rel.ends_with(".toml") {
-        return true;
-    }
-    if rel.starts_with(".docrun/") {
-        return false;
-    }
-    true
+    Ok(())
 }
 
 fn collect_local_files(
@@ -1714,12 +2011,52 @@ fn make_conflict_rel_path(rel: &str) -> String {
     }
 }
 
-/// Bidirectional incremental sync between local DocRun Vault and Baidu Netdisk via Official OpenAPI.
+fn baidu_remote_changed(prev: &BaiduSyncRecord, r: &RemoteEntry) -> bool {
+    let expected_size = if prev.remote_size > 0 {
+        prev.remote_size
+    } else {
+        prev.local_size
+    };
+    if prev.remote_fs_id > 0 && r.fs_id > 0 && prev.remote_fs_id != r.fs_id {
+        return true;
+    }
+    if r.size != expected_size {
+        return true;
+    }
+    if prev.remote_meta_verified {
+        if !prev.remote_md5.is_empty() && !r.md5.is_empty() && prev.remote_md5 != r.md5 {
+            return true;
+        }
+        if prev.remote_mtime > 0
+            && r.server_mtime > 0
+            && r.server_mtime.abs_diff(prev.remote_mtime) > 2
+        {
+            return true;
+        }
+        false
+    } else if prev.remote_fs_id == 0 {
+        (!prev.remote_md5.is_empty() && !r.md5.is_empty() && prev.remote_md5 != r.md5)
+            || (prev.remote_mtime > 0
+                && r.server_mtime > 0
+                && r.server_mtime.abs_diff(prev.remote_mtime) > 2)
+    } else {
+        false
+    }
+}
+
+/// Bidirectional 3-way incremental sync between local DocRun Vault and Baidu Netdisk via Official OpenAPI.
+/// Supports:
+/// - True 3-way deletion & rename propagation (remotely deleted notes move safely to `.docrun/trash/`)
+/// - Mass-wipe protection when cloud root is freshly switched or empty
+/// - Smart semantic JSON merge for RSS, ebook progress/annotations, and saved articles
+/// - Batched `filemetas` dlink prefetch & canonical metadata verification (eliminates false conflicts)
+/// - Automatic retry on Baidu QPS throttling & incremental sync state checkpointing
 pub async fn sync_vault_baidu_pan(
     vault_root: &Path,
     config: &BaiduPanConfig,
 ) -> Result<BaiduPanSyncReport, String> {
     let remote_root = normalize_baidu_remote_root(&config.remote_root)?;
+    let current_scope = remote_root.to_ascii_lowercase();
     let (token, refreshed) = resolve_valid_token(config).await?;
     let client = build_client()?;
 
@@ -1732,6 +2069,33 @@ pub async fn sync_vault_baidu_pan(
         .collect();
 
     let mut state = load_sync_state(vault_root);
+    // Scope sync baseline to the exact remote directory so switching folders never wipes files
+    if !state.remote_scope.is_empty() && state.remote_scope != current_scope {
+        state.entries.clear();
+    }
+    state.remote_scope = current_scope;
+
+    // Prune stale baseline entries that exist on neither side anymore
+    let stale_keys: Vec<String> = state
+        .entries
+        .keys()
+        .filter(|k| !local_files.contains_key(*k) && !remote_files.contains_key(*k))
+        .cloned()
+        .collect();
+    for k in stale_keys {
+        state.entries.remove(&k);
+    }
+
+    // Safety guard: never wipe local vault if a previously populated remote root suddenly looks 100% empty
+    let scoped_prev_count = state.entries.len();
+    let local_matching_prev = state
+        .entries
+        .keys()
+        .filter(|k| local_files.contains_key(*k))
+        .count();
+    let guard_remote_wipe =
+        should_guard_remote_wipe(remote_files.len(), scoped_prev_count, local_matching_prev);
+
     let mut all_keys: Vec<String> = local_files
         .keys()
         .chain(remote_files.keys())
@@ -1741,131 +2105,159 @@ pub async fn sync_vault_baidu_pan(
         .collect();
     all_keys.sort();
 
+    // First pass: plan per-file 3-way actions so we can batch-prefetch `dlink`s in 1-2 API calls
+    struct PlannedItem {
+        rel: String,
+        action: ThreeWayAction,
+        local_bytes: Option<Vec<u8>>,
+        local_md5: Option<String>,
+    }
+
+    let mut planned: Vec<PlannedItem> = Vec::with_capacity(all_keys.len());
+    let mut download_fs_ids: Vec<u64> = Vec::new();
+
+    for rel in all_keys {
+        let local = local_files.get(&rel);
+        let remote = remote_files.get(&rel);
+        let prev = state.entries.get(&rel);
+
+        let (local_bytes, local_md5, local_changed) = match local {
+            Some((local_path, local_size, _)) => {
+                let bytes =
+                    fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
+                let md5 = md5_hex(&bytes);
+                let changed = match prev {
+                    Some(p) => p.local_md5 != md5,
+                    None => match remote {
+                        Some(r) => r.md5.is_empty() || r.md5 != md5 || r.size != *local_size,
+                        None => true,
+                    },
+                };
+                (Some(bytes), Some(md5), changed)
+            }
+            None => (None, None, prev.is_some()),
+        };
+
+        let remote_changed = match remote {
+            Some(r) => match prev {
+                Some(p) => baidu_remote_changed(p, r),
+                None => local_changed,
+            },
+            None => prev.is_some(),
+        };
+
+        let action = decide_three_way_action(
+            local.is_some(),
+            remote.is_some(),
+            prev.is_some(),
+            local_changed,
+            remote_changed,
+            guard_remote_wipe,
+        );
+
+        if matches!(
+            action,
+            ThreeWayAction::DownloadRemote | ThreeWayAction::ResolveDiverged
+        ) {
+            if let Some(r) = remote {
+                if r.fs_id > 0
+                    && should_download_book_rel_path(vault_root, &rel, config.sync_ebook_files)
+                {
+                    download_fs_ids.push(r.fs_id);
+                }
+            }
+        }
+
+        planned.push(PlannedItem {
+            rel,
+            action,
+            local_bytes,
+            local_md5,
+        });
+    }
+
+    let prefetched_dlinks = if !download_fs_ids.is_empty() {
+        fetch_baidu_filemetas_batch(&client, &token, &download_fs_ids, true)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let mut uploaded = 0usize;
     let mut downloaded = 0usize;
+    let mut deleted_local = 0usize;
+    let mut deleted_remote = 0usize;
     let mut conflicts = 0usize;
     let mut archived_history = 0usize;
     let mut skipped = 0usize;
     let mut details: Vec<String> = Vec::new();
     let mut any_local_changed = false;
+    let mut pending_remote_deletes: Vec<(String, String)> = Vec::new();
+    let mut uploaded_verify_queue: Vec<(String, u64)> = Vec::new();
+    let mut mutations_since_save = 0usize;
+    let mut fatal_err: Option<String> = None;
 
-    for rel in all_keys {
+    if guard_remote_wipe {
+        details.push(
+            "⚠ 安全保护：云端同步目录为空而本地已有历史基线，已拒绝清空本地并改为重新上传".to_string(),
+        );
+    }
+
+    for item in planned {
+        let rel = item.rel;
         let local = local_files.get(&rel);
         let remote = remote_files.get(&rel);
-        let prev = state.entries.get(&rel).cloned();
         let remote_path = format!("{remote_root}/{rel}");
 
-        match (local, remote) {
-            (Some((local_path, local_size, local_mtime)), None) => {
-                let bytes =
-                    fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
-                let local_md5 = md5_hex(&bytes);
-                let (fs_id, r_md5, r_mtime) = upload_remote_file(
-                    &client,
-                    &token,
-                    &remote_path,
-                    &bytes,
-                    *local_mtime,
-                    &mut dir_cache,
-                )
-                .await?;
-                state.entries.insert(
-                    rel.clone(),
-                    BaiduSyncRecord {
-                        local_mtime: *local_mtime,
-                        local_size: *local_size,
-                        local_md5,
-                        remote_md5: r_md5,
-                        remote_mtime: r_mtime,
-                        remote_fs_id: fs_id,
-                    },
-                );
-                uploaded += 1;
-                details.push(format!("↑ 上传 {rel}"));
-            }
-            (None, Some(r)) => {
-                let bytes = download_remote_file(&client, &token, r.fs_id).await?;
-                let target = vault_root.join(&rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("创建本地目录失败 ({rel}): {e}"))?;
-                }
-                fs::write(&target, &bytes)
-                    .map_err(|e| format!("写入本地文件失败 ({rel}): {e}"))?;
-                let mtime = set_file_mtime_unix(&target, effective_remote_mtime(r));
-                state.entries.insert(
-                    rel.clone(),
-                    BaiduSyncRecord {
-                        local_mtime: mtime,
-                        local_size: bytes.len() as u64,
-                        local_md5: md5_hex(&bytes),
-                        remote_md5: r.md5.clone(),
-                        remote_mtime: r.server_mtime,
-                        remote_fs_id: r.fs_id,
-                    },
-                );
-                downloaded += 1;
-                any_local_changed = true;
-                details.push(format!("↓ 下载 {rel}"));
-            }
-            (Some((local_path, local_size, local_mtime)), Some(r)) => {
-                let local_bytes =
-                    fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
-                let local_md5 = md5_hex(&local_bytes);
-                let remote_ts = effective_remote_mtime(r);
-
-                let local_changed = match &prev {
-                    Some(p) => p.local_md5 != local_md5,
-                    None => r.md5.is_empty() || r.md5 != local_md5 || r.size != *local_size,
-                };
-                let remote_changed = match &prev {
-                    Some(p) => {
-                        if p.remote_fs_id > 0 && r.fs_id > 0 {
-                            // Baidu assigns a new `fs_id` on overwrite; comparing `fs_id` first
-                            // avoids false positives from Baidu's obfuscated `listall` MD5 field.
-                            p.remote_fs_id != r.fs_id
-                                || r.size != p.local_size
-                                || (p.remote_mtime > 0
-                                    && r.server_mtime > 0
-                                    && r.server_mtime.abs_diff(p.remote_mtime) > 2)
-                        } else {
-                            (!r.md5.is_empty() && !p.remote_md5.is_empty() && p.remote_md5 != r.md5)
-                                || (p.remote_mtime > 0
-                                    && r.server_mtime > 0
-                                    && r.server_mtime.abs_diff(p.remote_mtime) > 2)
+        let step_result: Result<(), String> = async {
+            match item.action {
+                ThreeWayAction::Skip => {
+                    if let (Some((_, local_size, local_mtime)), Some(r), Some(local_md5)) =
+                        (local, remote, item.local_md5)
+                    {
+                        let needs_upgrade = state
+                            .entries
+                            .get(&rel)
+                            .map(|p| !p.remote_meta_verified || p.remote_fs_id != r.fs_id)
+                            .unwrap_or(true);
+                        if needs_upgrade {
+                            state.entries.insert(
+                                rel.clone(),
+                                BaiduSyncRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5,
+                                    remote_md5: r.md5.clone(),
+                                    remote_mtime: r.server_mtime,
+                                    remote_fs_id: r.fs_id,
+                                    remote_size: r.size,
+                                    remote_meta_verified: true,
+                                },
+                            );
                         }
                     }
-                    None => local_changed,
-                };
-
-                if !local_changed && !remote_changed {
-                    if prev.is_none() {
-                        state.entries.insert(
-                            rel.clone(),
-                            BaiduSyncRecord {
-                                local_mtime: *local_mtime,
-                                local_size: *local_size,
-                                local_md5,
-                                remote_md5: r.md5.clone(),
-                                remote_mtime: r.server_mtime,
-                                remote_fs_id: r.fs_id,
-                            },
-                        );
-                    }
                     skipped += 1;
-                    continue;
                 }
-
-                if local_changed && !remote_changed {
-                    let (fs_id, r_md5, r_mtime) = upload_remote_file(
+                ThreeWayAction::UploadLocal => {
+                    let Some((_, local_size, local_mtime)) = local else {
+                        return Ok(());
+                    };
+                    let bytes = item.local_bytes.unwrap_or_default();
+                    let local_md5 = item.local_md5.unwrap_or_else(|| md5_hex(&bytes));
+                    let target_remote_path = remote
+                        .map(|r| r.full_path.as_str())
+                        .unwrap_or(remote_path.as_str());
+                    let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
                         &client,
                         &token,
-                        &remote_path,
-                        &local_bytes,
+                        target_remote_path,
+                        &bytes,
                         *local_mtime,
                         &mut dir_cache,
                     )
                     .await?;
+                    let is_update = remote.is_some();
                     state.entries.insert(
                         rel.clone(),
                         BaiduSyncRecord {
@@ -1873,51 +2265,121 @@ pub async fn sync_vault_baidu_pan(
                             local_size: *local_size,
                             local_md5,
                             remote_md5: r_md5,
-                            remote_mtime: r_mtime,
+                            remote_mtime: r_server_mtime,
                             remote_fs_id: fs_id,
+                            remote_size: *local_size,
+                            remote_meta_verified: r_server_mtime > 0,
                         },
                     );
-                    uploaded += 1;
-                    details.push(format!("↑ 更新云端 {rel}"));
-                } else if !local_changed && remote_changed {
-                    let remote_bytes = download_remote_file(&client, &token, r.fs_id).await?;
-                    let remote_dl_md5 = md5_hex(&remote_bytes);
-                    if remote_dl_md5 == local_md5 {
-                        state.entries.insert(
-                            rel.clone(),
-                            BaiduSyncRecord {
-                                local_mtime: *local_mtime,
-                                local_size: *local_size,
-                                local_md5,
-                                remote_md5: r.md5.clone(),
-                                remote_mtime: r.server_mtime,
-                                remote_fs_id: r.fs_id,
-                            },
-                        );
-                        skipped += 1;
-                    } else {
-                        fs::write(local_path, &remote_bytes)
-                            .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
-                        let mtime = set_file_mtime_unix(local_path, remote_ts);
-                        state.entries.insert(
-                            rel.clone(),
-                            BaiduSyncRecord {
-                                local_mtime: mtime,
-                                local_size: remote_bytes.len() as u64,
-                                local_md5: remote_dl_md5,
-                                remote_md5: r.md5.clone(),
-                                remote_mtime: r.server_mtime,
-                                remote_fs_id: r.fs_id,
-                            },
-                        );
-                        downloaded += 1;
-                        any_local_changed = true;
-                        details.push(format!("↓ 更新本地 {rel}"));
+                    if fs_id > 0 {
+                        uploaded_verify_queue.push((rel.clone(), fs_id));
                     }
-                } else {
-                    // Both sides changed (or first sync without baseline): verify actual bytes first
-                    let remote_bytes = download_remote_file(&client, &token, r.fs_id).await?;
+                    uploaded += 1;
+                    mutations_since_save += 1;
+                    details.push(if is_update {
+                        format!("↑ 更新云端 {rel}")
+                    } else {
+                        format!("↑ 上传 {rel}")
+                    });
+                }
+                ThreeWayAction::DownloadRemote => {
+                    let Some(r) = remote else {
+                        return Ok(());
+                    };
+                    if !should_download_book_rel_path(vault_root, &rel, config.sync_ebook_files) {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                    let remote_bytes =
+                        download_remote_file(&client, &token, r.fs_id, &prefetched_dlinks).await?;
                     let remote_dl_md5 = md5_hex(&remote_bytes);
+                    if let (Some((_, local_size, local_mtime)), Some(ref local_md5)) =
+                        (local, &item.local_md5)
+                    {
+                        if remote_dl_md5 == *local_md5 {
+                            state.entries.insert(
+                                rel.clone(),
+                                BaiduSyncRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5: local_md5.clone(),
+                                    remote_md5: r.md5.clone(),
+                                    remote_mtime: r.server_mtime,
+                                    remote_fs_id: r.fs_id,
+                                    remote_size: r.size,
+                                    remote_meta_verified: true,
+                                },
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                    }
+                    let target = vault_root.join(&rel);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建本地目录失败 ({rel}): {e}"))?;
+                    }
+                    fs::write(&target, &remote_bytes)
+                        .map_err(|e| format!("写入本地文件失败 ({rel}): {e}"))?;
+                    let mtime = set_file_mtime_unix(&target, effective_remote_mtime(r));
+                    state.entries.insert(
+                        rel.clone(),
+                        BaiduSyncRecord {
+                            local_mtime: mtime,
+                            local_size: remote_bytes.len() as u64,
+                            local_md5: remote_dl_md5,
+                            remote_md5: r.md5.clone(),
+                            remote_mtime: r.server_mtime,
+                            remote_fs_id: r.fs_id,
+                            remote_size: r.size,
+                            remote_meta_verified: true,
+                        },
+                    );
+                    downloaded += 1;
+                    any_local_changed = true;
+                    mutations_since_save += 1;
+                    details.push(if local.is_some() {
+                        format!("↓ 更新本地 {rel}")
+                    } else {
+                        format!("↓ 下载 {rel}")
+                    });
+                }
+                ThreeWayAction::DeleteLocal => {
+                    let removed = safe_delete_local_synced_file(vault_root, &rel)?;
+                    state.entries.remove(&rel);
+                    if removed {
+                        deleted_local += 1;
+                        any_local_changed = true;
+                        mutations_since_save += 1;
+                        let hint = if !rel.starts_with(".docrun/")
+                            && rel.to_ascii_lowercase().ends_with(".md")
+                        {
+                            "（已移入回收站）"
+                        } else {
+                            ""
+                        };
+                        details.push(format!("🗑 同步删除本地 {rel}{hint}"));
+                    }
+                }
+                ThreeWayAction::DeleteRemote => {
+                    if let Some(r) = remote {
+                        pending_remote_deletes.push((rel.clone(), r.full_path.clone()));
+                    } else {
+                        state.entries.remove(&rel);
+                    }
+                }
+                ThreeWayAction::ResolveDiverged => {
+                    let (Some((local_path, local_size, local_mtime)), Some(r)) = (local, remote)
+                    else {
+                        return Ok(());
+                    };
+                    let local_bytes = item.local_bytes.unwrap_or_default();
+                    let local_md5 = item.local_md5.unwrap_or_else(|| md5_hex(&local_bytes));
+                    let remote_ts = effective_remote_mtime(r);
+                    let remote_bytes =
+                        download_remote_file(&client, &token, r.fs_id, &prefetched_dlinks).await?;
+                    let remote_dl_md5 = md5_hex(&remote_bytes);
+
                     if remote_dl_md5 == local_md5 {
                         state.entries.insert(
                             rel.clone(),
@@ -1928,136 +2390,329 @@ pub async fn sync_vault_baidu_pan(
                                 remote_md5: r.md5.clone(),
                                 remote_mtime: r.server_mtime,
                                 remote_fs_id: r.fs_id,
+                                remote_size: r.size,
+                                remote_meta_verified: true,
                             },
                         );
                         skipped += 1;
-                    } else {
-                        let effective_strategy = if is_auto_merge_metadata_path(&rel) {
-                            SyncConflictStrategy::NewestWins
-                        } else {
-                            config.conflict_strategy
-                        };
+                        return Ok(());
+                    }
 
-                        match effective_strategy {
-                            SyncConflictStrategy::NewestWins => {
-                                match decide_timestamp_winner(*local_mtime, remote_ts) {
-                                    TimestampWinner::Remote => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &local_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        fs::write(local_path, &remote_bytes)
-                                            .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
-                                        let mtime = set_file_mtime_unix(local_path, remote_ts);
-                                        state.entries.insert(
-                                            rel.clone(),
-                                            BaiduSyncRecord {
-                                                local_mtime: mtime,
-                                                local_size: remote_bytes.len() as u64,
-                                                local_md5: remote_dl_md5,
-                                                remote_md5: r.md5.clone(),
-                                                remote_mtime: r.server_mtime,
-                                                remote_fs_id: r.fs_id,
-                                            },
-                                        );
-                                        downloaded += 1;
-                                        any_local_changed = true;
-                                        details.push(if archived {
-                                            format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
-                                        } else {
-                                            format!("↓ 云端较新，已更新本地 {rel}")
-                                        });
+                    // Smart semantic JSON merge for multi-device RSS / ebook progress / annotations / articles
+                    if let Some(merged_bytes) =
+                        merge_docrun_metadata_json(&rel, &local_bytes, &remote_bytes)
+                    {
+                        let merged_md5 = md5_hex(&merged_bytes);
+                        let merged_len = merged_bytes.len() as u64;
+                        let target_ts = (*local_mtime).max(remote_ts).max(now_unix());
+
+                        let local_updated = merged_md5 != local_md5;
+                        if local_updated {
+                            fs::write(local_path, &merged_bytes)
+                                .map_err(|e| format!("写入合并后的本地状态失败 ({rel}): {e}"))?;
+                            let _ = set_file_mtime_unix(local_path, target_ts);
+                            any_local_changed = true;
+                        }
+
+                        if merged_md5 != remote_dl_md5 {
+                            let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
+                                &client,
+                                &token,
+                                &r.full_path,
+                                &merged_bytes,
+                                target_ts,
+                                &mut dir_cache,
+                            )
+                            .await?;
+                            state.entries.insert(
+                                rel.clone(),
+                                BaiduSyncRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_md5: r_md5,
+                                    remote_mtime: r_server_mtime,
+                                    remote_fs_id: fs_id,
+                                    remote_size: merged_len,
+                                    remote_meta_verified: r_server_mtime > 0,
+                                },
+                            );
+                            if fs_id > 0 {
+                                uploaded_verify_queue.push((rel.clone(), fs_id));
+                            }
+                            uploaded += 1;
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        } else {
+                            state.entries.insert(
+                                rel.clone(),
+                                BaiduSyncRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_md5: r.md5.clone(),
+                                    remote_mtime: r.server_mtime,
+                                    remote_fs_id: r.fs_id,
+                                    remote_size: r.size,
+                                    remote_meta_verified: true,
+                                },
+                            );
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        }
+                        mutations_since_save += 1;
+                        details.push(format!("⇄ 智能合并双端状态 {rel}"));
+                        return Ok(());
+                    }
+
+                    let effective_strategy = if is_auto_merge_metadata_path(&rel) {
+                        SyncConflictStrategy::NewestWins
+                    } else {
+                        config.conflict_strategy
+                    };
+
+                    match effective_strategy {
+                        SyncConflictStrategy::NewestWins => {
+                            match decide_timestamp_winner(*local_mtime, remote_ts) {
+                                TimestampWinner::Remote => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &local_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
                                     }
-                                    TimestampWinner::Local => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &remote_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        let (fs_id, r_md5, r_mtime) = upload_remote_file(
-                                            &client,
-                                            &token,
-                                            &remote_path,
-                                            &local_bytes,
-                                            *local_mtime,
-                                            &mut dir_cache,
-                                        )
-                                        .await?;
-                                        state.entries.insert(
-                                            rel.clone(),
-                                            BaiduSyncRecord {
-                                                local_mtime: *local_mtime,
-                                                local_size: *local_size,
-                                                local_md5,
-                                                remote_md5: r_md5,
-                                                remote_mtime: r_mtime,
-                                                remote_fs_id: fs_id,
-                                            },
-                                        );
-                                        uploaded += 1;
-                                        details.push(if archived {
-                                            format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
-                                        } else {
-                                            format!("↑ 本地较新，已更新云端 {rel}")
-                                        });
+                                    fs::write(local_path, &remote_bytes)
+                                        .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
+                                    let mtime = set_file_mtime_unix(local_path, remote_ts);
+                                    state.entries.insert(
+                                        rel.clone(),
+                                        BaiduSyncRecord {
+                                            local_mtime: mtime,
+                                            local_size: remote_bytes.len() as u64,
+                                            local_md5: remote_dl_md5,
+                                            remote_md5: r.md5.clone(),
+                                            remote_mtime: r.server_mtime,
+                                            remote_fs_id: r.fs_id,
+                                            remote_size: r.size,
+                                            remote_meta_verified: true,
+                                        },
+                                    );
+                                    downloaded += 1;
+                                    any_local_changed = true;
+                                    mutations_since_save += 1;
+                                    details.push(if archived {
+                                        format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
+                                    } else {
+                                        format!("↓ 云端较新，已更新本地 {rel}")
+                                    });
+                                }
+                                TimestampWinner::Local => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &remote_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
                                     }
+                                    let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
+                                        &client,
+                                        &token,
+                                        &r.full_path,
+                                        &local_bytes,
+                                        *local_mtime,
+                                        &mut dir_cache,
+                                    )
+                                    .await?;
+                                    state.entries.insert(
+                                        rel.clone(),
+                                        BaiduSyncRecord {
+                                            local_mtime: *local_mtime,
+                                            local_size: *local_size,
+                                            local_md5,
+                                            remote_md5: r_md5,
+                                            remote_mtime: r_server_mtime,
+                                            remote_fs_id: fs_id,
+                                            remote_size: *local_size,
+                                            remote_meta_verified: r_server_mtime > 0,
+                                        },
+                                    );
+                                    if fs_id > 0 {
+                                        uploaded_verify_queue.push((rel.clone(), fs_id));
+                                    }
+                                    uploaded += 1;
+                                    mutations_since_save += 1;
+                                    details.push(if archived {
+                                        format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
+                                    } else {
+                                        format!("↑ 本地较新，已更新云端 {rel}")
+                                    });
                                 }
                             }
-                            SyncConflictStrategy::KeepConflict => {
-                                let conflict_rel = make_conflict_rel_path(&rel);
-                                let conflict_path = vault_root.join(&conflict_rel);
-                                if let Some(parent) = conflict_path.parent() {
-                                    fs::create_dir_all(parent).ok();
-                                }
-                                fs::write(&conflict_path, &remote_bytes)
-                                    .map_err(|e| format!("写入冲突副本失败 ({conflict_rel}): {e}"))?;
-                                let (fs_id, r_md5, r_mtime) = upload_remote_file(
-                                    &client,
-                                    &token,
-                                    &remote_path,
-                                    &local_bytes,
-                                    *local_mtime,
-                                    &mut dir_cache,
-                                )
-                                .await?;
-                                state.entries.insert(
-                                    rel.clone(),
-                                    BaiduSyncRecord {
-                                        local_mtime: *local_mtime,
-                                        local_size: *local_size,
-                                        local_md5,
-                                        remote_md5: r_md5,
-                                        remote_mtime: r_mtime,
-                                        remote_fs_id: fs_id,
-                                    },
-                                );
-                                conflicts += 1;
-                                any_local_changed = true;
-                                details.push(format!(
-                                    "⚠ 双端冲突 {rel} → 已保留云端副本 {conflict_rel}"
-                                ));
+                        }
+                        SyncConflictStrategy::KeepConflict => {
+                            let conflict_rel = make_conflict_rel_path(&rel);
+                            let conflict_path = vault_root.join(&conflict_rel);
+                            if let Some(parent) = conflict_path.parent() {
+                                fs::create_dir_all(parent).ok();
                             }
+                            fs::write(&conflict_path, &remote_bytes)
+                                .map_err(|e| format!("写入冲突副本失败 ({conflict_rel}): {e}"))?;
+                            let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
+                                &client,
+                                &token,
+                                &r.full_path,
+                                &local_bytes,
+                                *local_mtime,
+                                &mut dir_cache,
+                            )
+                            .await?;
+                            state.entries.insert(
+                                rel.clone(),
+                                BaiduSyncRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5,
+                                    remote_md5: r_md5,
+                                    remote_mtime: r_server_mtime,
+                                    remote_fs_id: fs_id,
+                                    remote_size: *local_size,
+                                    remote_meta_verified: r_server_mtime > 0,
+                                },
+                            );
+                            if fs_id > 0 {
+                                uploaded_verify_queue.push((rel.clone(), fs_id));
+                            }
+                            conflicts += 1;
+                            any_local_changed = true;
+                            mutations_since_save += 1;
+                            details.push(format!(
+                                "⚠ 双端冲突 {rel} → 已保留云端副本 {conflict_rel}"
+                            ));
                         }
                     }
                 }
             }
-            (None, None) => {}
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = step_result {
+            fatal_err = Some(err);
+            break;
+        }
+
+        if mutations_since_save >= 10 {
+            let _ = save_sync_state(vault_root, &state);
+            mutations_since_save = 0;
         }
     }
 
-    save_sync_state(vault_root, &state)?;
+    // Execute batched remote deletions (only when the main loop had no fatal error)
+    if fatal_err.is_none() && !pending_remote_deletes.is_empty() {
+        let paths: Vec<String> = pending_remote_deletes
+            .iter()
+            .map(|(_, full)| full.clone())
+            .collect();
+        match delete_remote_files(&client, &token, &paths).await {
+            Ok(()) => {
+                for (rel, _) in pending_remote_deletes {
+                    state.entries.remove(&rel);
+                    deleted_remote += 1;
+                    details.push(format!("🗑 同步删除云端 {rel}"));
+                }
+            }
+            Err(err) => {
+                fatal_err = Some(err);
+            }
+        }
+    }
+
+    // Backfill canonical `filemetas` (`server_mtime`, `md5`, `size`) for newly uploaded files
+    // so the next sync has 100% exact cloud metadata matching `listall` with zero false positives.
+    if !uploaded_verify_queue.is_empty() {
+        let ids: Vec<u64> = uploaded_verify_queue.iter().map(|(_, id)| *id).collect();
+        if let Ok(metas) = fetch_baidu_filemetas_batch(&client, &token, &ids, false).await {
+            for (rel, fs_id) in uploaded_verify_queue {
+                if let (Some(rec), Some(meta)) = (state.entries.get_mut(&rel), metas.get(&fs_id)) {
+                    rec.remote_fs_id = meta.fs_id;
+                    if !meta.md5.is_empty() {
+                        rec.remote_md5 = meta.md5.clone();
+                    }
+                    if meta.server_mtime > 0 {
+                        rec.remote_mtime = meta.server_mtime;
+                    }
+                    if meta.size > 0 || rec.local_size == 0 {
+                        rec.remote_size = meta.size;
+                    }
+                    rec.remote_meta_verified = true;
+                }
+            }
+        }
+    }
+
+    let mut orphan_detected = 0usize;
+    let mut orphan_cleaned = 0usize;
+
+    // Post-sync orphan image/asset scan (runs ONLY after all remote & local notes are synced cleanly)
+    if fatal_err.is_none() && !guard_remote_wipe {
+        let orphan_res = evaluate_post_sync_orphans(vault_root, config.auto_clean_orphans, 15);
+        if !orphan_res.cleaned_rel_paths.is_empty() {
+            orphan_cleaned = orphan_res.cleaned_rel_paths.len();
+            deleted_local += orphan_cleaned;
+            let mut cloud_paths: Vec<String> = Vec::new();
+            for rel in &orphan_res.cleaned_rel_paths {
+                let on_cloud = remote_files.contains_key(rel) || state.entries.contains_key(rel);
+                if on_cloud {
+                    let p = remote_files
+                        .get(rel)
+                        .map(|r| r.full_path.clone())
+                        .unwrap_or_else(|| format!("{remote_root}/{rel}"));
+                    cloud_paths.push(p);
+                }
+                state.entries.remove(rel);
+            }
+            let mut cloud_deleted_count = 0usize;
+            if !cloud_paths.is_empty() {
+                if delete_remote_files(&client, &token, &cloud_paths).await.is_ok() {
+                    cloud_deleted_count = cloud_paths.len();
+                    deleted_remote += cloud_deleted_count;
+                }
+            }
+            details.push(format!(
+                "🧹 同步自动清理孤儿图片/附件 {orphan_cleaned} 个（释放 {}，云端同步删除 {cloud_deleted_count} 个）",
+                format_compact_bytes(orphan_res.cleaned_bytes)
+            ));
+        } else if orphan_res.detected_count > 0 {
+            orphan_detected = orphan_res.detected_count;
+            details.push(format!(
+                "ℹ 检测到 {orphan_detected} 个未引用的孤儿图片/附件（共 {}），可在「设置 → 云同步」一键清理",
+                format_compact_bytes(orphan_res.detected_bytes)
+            ));
+        }
+    }
+
+    let _ = save_sync_state(vault_root, &state);
     if any_local_changed {
         let _ = rebuild_vault_index(vault_root);
     }
 
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+
+    let total_deleted = deleted_local + deleted_remote;
     let mut summary = format!("百度网盘同步完成：上传 {uploaded}、下载 {downloaded}");
+    if total_deleted > 0 {
+        summary.push_str(&format!("、删除 {total_deleted}"));
+    }
+    if orphan_cleaned > 0 {
+        summary.push_str(&format!("、清理孤儿图 {orphan_cleaned}"));
+    }
     if archived_history > 0 {
         summary.push_str(&format!("、旧版入历史 {archived_history}"));
     }
@@ -2065,10 +2720,17 @@ pub async fn sync_vault_baidu_pan(
         summary.push_str(&format!("、冲突副本 {conflicts}"));
     }
     summary.push_str(&format!("、跳过 {skipped}"));
+    if orphan_detected > 0 {
+        summary.push_str(&format!("（发现 {orphan_detected} 个孤儿图可清理）"));
+    }
     Ok(BaiduPanSyncReport {
         ok: true,
         uploaded,
         downloaded,
+        deleted_local,
+        deleted_remote,
+        orphan_detected,
+        orphan_cleaned,
         conflicts,
         skipped,
         summary,
@@ -2178,6 +2840,8 @@ pub async fn backup_vault_baidu_pan(
                                 remote_md5: rem.md5.clone(),
                                 remote_mtime: rem.server_mtime,
                                 remote_fs_id: rem.fs_id,
+                                remote_size: rem.size,
+                                remote_meta_verified: true,
                             },
                         );
                     }
@@ -2207,6 +2871,8 @@ pub async fn backup_vault_baidu_pan(
                     remote_md5: r_md5,
                     remote_mtime: r_mtime,
                     remote_fs_id: fs_id,
+                    remote_size: *local_size,
+                    remote_meta_verified: r_mtime > 0,
                 },
             );
         }
@@ -2227,6 +2893,10 @@ pub async fn backup_vault_baidu_pan(
         ok: true,
         uploaded,
         downloaded: 0,
+        deleted_local: 0,
+        deleted_remote: 0,
+        orphan_detected: 0,
+        orphan_cleaned: 0,
         conflicts: 0,
         skipped,
         summary,
@@ -2289,6 +2959,22 @@ mod tests {
             normalize_baidu_remote_root("apps/MyApp/DocRunVault/").unwrap(),
             "/apps/MyApp/DocRunVault"
         );
+        assert_eq!(
+            strip_remote_root_prefix("/apps/DocRun/Vault/notes/A.md", "/apps/docrun/Vault/"),
+            Some("notes/A.md")
+        );
+        assert_eq!(
+            strip_remote_root_prefix(
+                "/apps/DocRun/Vault/.docrun/reader/rss_feeds.json",
+                "/apps/docrun/vault/"
+            ),
+            Some(".docrun/reader/rss_feeds.json")
+        );
+        assert_eq!(
+            strip_remote_root_prefix("/apps/Other/Vault/a.md", "/apps/docrun/Vault/"),
+            None
+        );
+
         assert!(should_sync_rel_path("notes/rust.md", false));
         assert!(!should_sync_rel_path(
             "notes/rust.baidu-conflict-1797850123.md",
@@ -2299,22 +2985,56 @@ mod tests {
             false
         ));
         assert!(!should_sync_rel_path(".docrun/baidu_pan_sync_state.json", false));
-        assert!(!should_sync_rel_path(".docrun/reader/books/b1/source.epub", false));
-        assert!(should_sync_rel_path(".docrun/reader/books/b1/source.epub", true));
+        assert!(should_sync_rel_path(".docrun/reader/rss_feeds.json", false));
+        assert!(!should_sync_rel_path(".docrun/books/b1/source.epub", false));
+        assert!(should_sync_rel_path(".docrun/books/b1/source.epub", true));
 
         let with_local = RemoteEntry {
             fs_id: 1,
             size: 10,
-            md5: String::new(),
+            md5: "abc".into(),
             local_mtime: 1_700_000_100,
             server_mtime: 1_700_000_999,
+            full_path: "/apps/docrun/Vault/a.md".into(),
         };
         assert_eq!(effective_remote_mtime(&with_local), 1_700_000_100);
         let without_local = RemoteEntry {
             local_mtime: 0,
-            ..with_local
+            ..with_local.clone()
         };
         assert_eq!(effective_remote_mtime(&without_local), 1_700_000_999);
+
+        // Unverified legacy record with same fs_id/size should NOT false-positive on server_mtime drift
+        let legacy_rec = BaiduSyncRecord {
+            local_mtime: 1_700_000_100,
+            local_size: 10,
+            local_md5: "abc".into(),
+            remote_md5: "abc".into(),
+            remote_mtime: 1_700_000_100,
+            remote_fs_id: 1,
+            remote_size: 0,
+            remote_meta_verified: false,
+        };
+        assert!(!baidu_remote_changed(&legacy_rec, &with_local));
+
+        // Verified canonical record detects same-fs_id overwrite via md5 or server_mtime
+        let verified_rec = BaiduSyncRecord {
+            local_mtime: 1_700_000_100,
+            local_size: 10,
+            local_md5: "abc".into(),
+            remote_md5: "abc".into(),
+            remote_mtime: 1_700_000_999,
+            remote_fs_id: 1,
+            remote_size: 10,
+            remote_meta_verified: true,
+        };
+        assert!(!baidu_remote_changed(&verified_rec, &with_local));
+        let modified_same_fsid = RemoteEntry {
+            md5: "def".into(),
+            server_mtime: 1_700_001_500,
+            ..with_local.clone()
+        };
+        assert!(baidu_remote_changed(&verified_rec, &modified_same_fsid));
 
         // Relay loopback & Android deep link callback parsing
         let (tok, app_name) = parse_baidu_relay_callback_url(

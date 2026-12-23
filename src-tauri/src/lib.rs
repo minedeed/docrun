@@ -951,6 +951,7 @@ async fn vault_baidu_complete_oauth_callback(
             remote_root,
             sync_ebook_files: false,
             conflict_strategy: SyncConflictStrategy::default(),
+            auto_clean_orphans: false,
         };
         let user = test_baidu_pan_connection(&test_cfg).await.ok();
         return Ok(BaiduOAuthSuccessEvent {
@@ -1100,6 +1101,7 @@ async fn vault_baidu_relay_login(
                             remote_root,
                             sync_ebook_files: false,
                             conflict_strategy: SyncConflictStrategy::default(),
+                            auto_clean_orphans: false,
                         };
                         let user = test_baidu_pan_connection(&test_cfg).await.ok();
                         let ev = BaiduOAuthSuccessEvent {
@@ -1186,6 +1188,7 @@ async fn complete_baidu_oauth_parsed(
         remote_root: defaults.default_remote_root,
         sync_ebook_files: false,
         conflict_strategy: SyncConflictStrategy::default(),
+        auto_clean_orphans: false,
     };
     let user = test_baidu_pan_connection(&test_cfg).await.ok();
     Ok(BaiduOAuthSuccessEvent {

@@ -7,10 +7,14 @@ use docrun_vault::{normalize_rel_path, rebuild_vault_index};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
+use crate::baidu_pan::md5_hex;
 use crate::sync_common::{
-    archive_overwritten_markdown, decide_timestamp_winner, format_utc_backup_stamp,
-    is_auto_merge_metadata_path, is_conflict_copy_path, parse_http_date_unix, set_file_mtime_unix,
-    SyncConflictStrategy, TimestampWinner,
+    archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
+    evaluate_post_sync_orphans, format_compact_bytes, format_utc_backup_stamp,
+    is_auto_merge_metadata_path, merge_docrun_metadata_json, parse_http_date_unix,
+    safe_delete_local_synced_file, set_file_mtime_unix, should_download_book_rel_path,
+    should_guard_remote_wipe, should_sync_rel_path, SyncConflictStrategy, ThreeWayAction,
+    TimestampWinner,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,9 +25,15 @@ pub struct WebDavConfig {
     /// Optional sub-folder under the WebDAV endpoint, e.g. `DocRunVault`
     #[serde(default)]
     pub remote_root: String,
+    /// Whether to also sync e-book binaries (`source.epub`, `source.pdf`, etc.)
+    #[serde(default)]
+    pub sync_ebook_files: bool,
     /// Conflict resolution strategy (`newest_wins` by default; `keep_conflict` preserves conflict files)
     #[serde(default)]
     pub conflict_strategy: SyncConflictStrategy,
+    /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync
+    #[serde(default)]
+    pub auto_clean_orphans: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +48,14 @@ pub struct WebDavSyncReport {
     pub ok: bool,
     pub uploaded: usize,
     pub downloaded: usize,
+    #[serde(default)]
+    pub deleted_local: usize,
+    #[serde(default)]
+    pub deleted_remote: usize,
+    #[serde(default)]
+    pub orphan_detected: usize,
+    #[serde(default)]
+    pub orphan_cleaned: usize,
     pub conflicts: usize,
     pub skipped: usize,
     pub summary: String,
@@ -47,6 +65,8 @@ pub struct WebDavSyncReport {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SyncStateFile {
     #[serde(default)]
+    remote_scope: String,
+    #[serde(default)]
     entries: BTreeMap<String, SyncFileRecord>,
 }
 
@@ -54,6 +74,8 @@ struct SyncStateFile {
 struct SyncFileRecord {
     local_mtime: u64,
     local_size: u64,
+    #[serde(default)]
+    local_md5: String,
     remote_etag: String,
 }
 
@@ -320,29 +342,20 @@ fn parse_propfind_xml(xml: &str, base_path_prefix: &str) -> Vec<RemoteFileInfo> 
     items
 }
 
-fn is_syncable_rel_path(rel_path: &str) -> bool {
-    if is_conflict_copy_path(rel_path) {
-        return false;
-    }
-    if rel_path.starts_with(".docrun/") {
-        return rel_path == ".docrun/reader/rss_feeds.json"
-            || (rel_path.starts_with(".docrun/reader/articles/") && rel_path.ends_with(".json"))
-            || (rel_path.starts_with(".docrun/books/")
-                && (rel_path.ends_with("/manifest.json")
-                    || rel_path.ends_with("/progress.json")
-                    || rel_path.ends_with("/annotations.json")));
-    }
-    if rel_path.starts_with("assets/") {
-        return !rel_path.split('/').any(|s| s.starts_with('.'));
-    }
-    if rel_path.split('/').any(|s| s.starts_with('.')) {
-        return false;
-    }
-    rel_path.to_ascii_lowercase().ends_with(".md")
+fn is_syncable_rel_path(rel_path: &str, sync_ebook_files: bool) -> bool {
+    should_sync_rel_path(rel_path, sync_ebook_files)
 }
 
-fn collect_local_sync_files(vault_root: &Path) -> BTreeMap<String, (PathBuf, u64, u64)> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, (PathBuf, u64, u64)>) {
+fn collect_local_sync_files(
+    vault_root: &Path,
+    sync_ebook_files: bool,
+) -> BTreeMap<String, (PathBuf, u64, u64)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        sync_ebook_files: bool,
+        out: &mut BTreeMap<String, (PathBuf, u64, u64)>,
+    ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -367,11 +380,11 @@ fn collect_local_sync_files(vault_root: &Path) -> BTreeMap<String, (PathBuf, u64
                         }
                     }
                 }
-                walk(base, &path, out);
+                walk(base, &path, sync_ebook_files, out);
             } else if path.is_file() {
                 if let Ok(rel) = path.strip_prefix(base) {
                     if let Ok(norm) = normalize_rel_path(rel) {
-                        if is_syncable_rel_path(&norm) {
+                        if is_syncable_rel_path(&norm, sync_ebook_files) {
                             let meta = fs::metadata(&path).ok();
                             let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                             let mtime = meta
@@ -388,7 +401,7 @@ fn collect_local_sync_files(vault_root: &Path) -> BTreeMap<String, (PathBuf, u64
     }
 
     let mut map = BTreeMap::new();
-    walk(vault_root, vault_root, &mut map);
+    walk(vault_root, vault_root, sync_ebook_files, &mut map);
     map
 }
 
@@ -527,7 +540,7 @@ async fn list_remote_tree(
                 if !visited.contains(&item.rel_path) {
                     queue.push(Some(item.rel_path));
                 }
-            } else if is_syncable_rel_path(&item.rel_path) {
+            } else if is_syncable_rel_path(&item.rel_path, config.sync_ebook_files) {
                 files.insert(item.rel_path.clone(), item);
             }
         }
@@ -577,6 +590,25 @@ fn make_conflict_rel_path(rel_path: &str) -> String {
     }
 }
 
+async fn delete_dav_file(
+    client: &reqwest::Client,
+    config: &WebDavConfig,
+    rel: &str,
+) -> Result<(), String> {
+    let del_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(rel), false);
+    let resp = client
+        .delete(&del_url)
+        .basic_auth(&config.username, Some(&config.password))
+        .send()
+        .await
+        .map_err(|e| format!("删除 WebDAV 远端文件 {rel} 失败: {e}"))?;
+    let code = resp.status().as_u16();
+    if matches!(code, 200 | 202 | 204 | 404) {
+        return Ok(());
+    }
+    Err(format!("删除 WebDAV 远端文件 {rel} 失败 (HTTP {code})"))
+}
+
 pub async fn sync_vault_webdav(
     vault_root: &Path,
     config: &WebDavConfig,
@@ -594,13 +626,42 @@ pub async fn sync_vault_webdav(
             (false, false) => format!("{ep}/{root_clean}"),
         }
     };
+    let current_scope = format!(
+        "{}::{}",
+        config.endpoint_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+        root_clean.to_ascii_lowercase()
+    );
 
     let mut created_dirs = HashSet::new();
     ensure_remote_dir(&client, config, "", &mut created_dirs).await?;
 
-    let local_files = collect_local_sync_files(vault_root);
+    let local_files = collect_local_sync_files(vault_root, config.sync_ebook_files);
     let remote_files = list_remote_tree(&client, config, &base_path_prefix).await?;
     let mut state = load_sync_state(vault_root);
+
+    if !state.remote_scope.is_empty() && state.remote_scope != current_scope {
+        state.entries.clear();
+    }
+    state.remote_scope = current_scope;
+
+    let stale_keys: Vec<String> = state
+        .entries
+        .keys()
+        .filter(|k| !local_files.contains_key(*k) && !remote_files.contains_key(*k))
+        .cloned()
+        .collect();
+    for k in stale_keys {
+        state.entries.remove(&k);
+    }
+
+    let scoped_prev_count = state.entries.len();
+    let local_matching_prev = state
+        .entries
+        .keys()
+        .filter(|k| local_files.contains_key(*k))
+        .count();
+    let guard_remote_wipe =
+        should_guard_remote_wipe(remote_files.len(), scoped_prev_count, local_matching_prev);
 
     let mut all_paths: HashSet<String> = HashSet::new();
     for k in local_files.keys() {
@@ -614,125 +675,92 @@ pub async fn sync_vault_webdav(
 
     let mut uploaded = 0usize;
     let mut downloaded = 0usize;
+    let mut deleted_local = 0usize;
+    let mut deleted_remote = 0usize;
     let mut conflicts = 0usize;
     let mut archived_history = 0usize;
     let mut skipped = 0usize;
     let mut details = Vec::new();
+    let mut any_local_changed = false;
+    let mut mutations_since_save = 0usize;
+    let mut fatal_err: Option<String> = None;
+
+    if guard_remote_wipe {
+        details.push(
+            "⚠ 安全保护：云端 WebDAV 目录为空而本地已有历史基线，已拒绝清空本地并改为重新上传".to_string(),
+        );
+    }
 
     for rel in sorted_paths {
         let local = local_files.get(&rel);
         let remote = remote_files.get(&rel);
         let prev = state.entries.get(&rel).cloned();
 
-        match (local, remote) {
-            (Some((local_path, mtime, size)), None) => {
-                // Upload new local file
-                if let Some(parent) = Path::new(&rel).parent().and_then(|p| p.to_str()) {
-                    if !parent.is_empty() {
-                        ensure_remote_dir(&client, config, parent, &mut created_dirs).await?;
+        let step_result: Result<(), String> = async {
+            let (local_bytes_opt, local_md5_opt, local_changed) = match local {
+                Some((local_path, mtime, size)) => {
+                    let bytes =
+                        fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
+                    let md5 = md5_hex(&bytes);
+                    let changed = match &prev {
+                        Some(p) if !p.local_md5.is_empty() => p.local_md5 != md5,
+                        Some(p) => p.local_mtime != *mtime || p.local_size != *size,
+                        None => true,
+                    };
+                    (Some(bytes), Some(md5), changed)
+                }
+                None => (None, None, prev.is_some()),
+            };
+
+            let remote_changed = match remote {
+                Some(rem) => match &prev {
+                    Some(p) => !rem.etag.is_empty() && !p.remote_etag.is_empty() && p.remote_etag != rem.etag,
+                    None => true,
+                },
+                None => prev.is_some(),
+            };
+
+            let action = decide_three_way_action(
+                local.is_some(),
+                remote.is_some(),
+                prev.is_some(),
+                local_changed,
+                remote_changed,
+                guard_remote_wipe,
+            );
+
+            match action {
+                ThreeWayAction::Skip => {
+                    if let (Some((_, mtime, size)), Some(rem), Some(local_md5)) =
+                        (local, remote, local_md5_opt)
+                    {
+                        if prev.as_ref().map(|p| p.local_md5.is_empty()).unwrap_or(true) {
+                            state.entries.insert(
+                                rel.clone(),
+                                SyncFileRecord {
+                                    local_mtime: *mtime,
+                                    local_size: *size,
+                                    local_md5,
+                                    remote_etag: rem.etag.clone(),
+                                },
+                            );
+                        }
                     }
-                }
-                let bytes = fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
-                let put_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
-                let resp = client
-                    .put(&put_url)
-                    .basic_auth(&config.username, Some(&config.password))
-                    .header("X-OC-Mtime", mtime.to_string())
-                    .body(bytes)
-                    .send()
-                    .await
-                    .map_err(|e| format!("上传 {rel} 失败: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("上传 {rel} 失败 (HTTP {})", resp.status().as_u16()));
-                }
-                let new_etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .trim_matches('"')
-                    .to_string();
-                state.entries.insert(
-                    rel.clone(),
-                    SyncFileRecord {
-                        local_mtime: *mtime,
-                        local_size: *size,
-                        remote_etag: new_etag,
-                    },
-                );
-                uploaded += 1;
-                if details.len() < 40 {
-                    details.push(format!("↑ 上传 {rel}"));
-                }
-            }
-            (None, Some(rem)) => {
-                // Download remote file missing locally
-                let get_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
-                let resp = client
-                    .get(&get_url)
-                    .basic_auth(&config.username, Some(&config.password))
-                    .send()
-                    .await
-                    .map_err(|e| format!("下载 {rel} 失败: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("下载 {rel} 失败 (HTTP {})", resp.status().as_u16()));
-                }
-                let etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim_matches('"').to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| rem.etag.clone());
-                let header_ts = resp
-                    .headers()
-                    .get("last-modified")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_http_date_unix)
-                    .unwrap_or(0);
-                let remote_ts = if rem.last_modified_unix > 0 {
-                    rem.last_modified_unix
-                } else {
-                    header_ts
-                };
-                let bytes = resp.bytes().await.map_err(|e| format!("读取下载内容失败: {e}"))?;
-                let dest = vault_root.join(&rel);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(&dest, &bytes).map_err(|e| format!("写入本地文件 {rel} 失败: {e}"))?;
-                let mtime = set_file_mtime_unix(&dest, remote_ts);
-                state.entries.insert(
-                    rel.clone(),
-                    SyncFileRecord {
-                        local_mtime: mtime,
-                        local_size: bytes.len() as u64,
-                        remote_etag: etag,
-                    },
-                );
-                downloaded += 1;
-                if details.len() < 40 {
-                    details.push(format!("↓ 下载 {rel}"));
-                }
-            }
-            (Some((local_path, mtime, size)), Some(rem)) => {
-                let local_changed = match &prev {
-                    Some(p) => p.local_mtime != *mtime || p.local_size != *size,
-                    None => true,
-                };
-                let remote_changed = match &prev {
-                    Some(p) => !rem.etag.is_empty() && p.remote_etag != rem.etag,
-                    None => true,
-                };
-
-                if !local_changed && !remote_changed {
                     skipped += 1;
-                    continue;
                 }
-
-                if local_changed && !remote_changed {
-                    let bytes = fs::read(local_path).map_err(|e| e.to_string())?;
-                    let put_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
+                ThreeWayAction::UploadLocal => {
+                    let Some((_, mtime, size)) = local else {
+                        return Ok(());
+                    };
+                    if let Some(parent) = Path::new(&rel).parent().and_then(|p| p.to_str()) {
+                        if !parent.is_empty() {
+                            ensure_remote_dir(&client, config, parent, &mut created_dirs).await?;
+                        }
+                    }
+                    let bytes = local_bytes_opt.unwrap_or_default();
+                    let local_md5 = local_md5_opt.unwrap_or_else(|| md5_hex(&bytes));
+                    let put_url =
+                        join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
                     let resp = client
                         .put(&put_url)
                         .basic_auth(&config.username, Some(&config.password))
@@ -740,40 +768,63 @@ pub async fn sync_vault_webdav(
                         .body(bytes)
                         .send()
                         .await
-                        .map_err(|e| format!("上传更新 {rel} 失败: {e}"))?;
+                        .map_err(|e| format!("上传 {rel} 失败: {e}"))?;
                     if !resp.status().is_success() {
-                        return Err(format!("上传更新 {rel} 失败 (HTTP {})", resp.status().as_u16()));
+                        return Err(format!("上传 {rel} 失败 (HTTP {})", resp.status().as_u16()));
                     }
+                    let fallback_etag = remote.map(|r| r.etag.clone()).unwrap_or_default();
                     let new_etag = resp
                         .headers()
                         .get("etag")
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.trim_matches('"').to_string())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| rem.etag.clone());
+                        .unwrap_or(fallback_etag);
                     state.entries.insert(
                         rel.clone(),
                         SyncFileRecord {
                             local_mtime: *mtime,
                             local_size: *size,
+                            local_md5,
                             remote_etag: new_etag,
                         },
                     );
                     uploaded += 1;
+                    mutations_since_save += 1;
                     if details.len() < 40 {
-                        details.push(format!("↑ 更新 {rel}"));
+                        details.push(if remote.is_some() {
+                            format!("↑ 更新 {rel}")
+                        } else {
+                            format!("↑ 上传 {rel}")
+                        });
                     }
-                } else if !local_changed && remote_changed {
-                    let get_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
+                }
+                ThreeWayAction::DownloadRemote => {
+                    let Some(rem) = remote else {
+                        return Ok(());
+                    };
+                    if !should_download_book_rel_path(vault_root, &rel, config.sync_ebook_files) {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                    let get_url =
+                        join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
                     let resp = client
                         .get(&get_url)
                         .basic_auth(&config.username, Some(&config.password))
                         .send()
                         .await
-                        .map_err(|e| format!("拉取更新 {rel} 失败: {e}"))?;
+                        .map_err(|e| format!("下载 {rel} 失败: {e}"))?;
                     if !resp.status().is_success() {
-                        return Err(format!("拉取更新 {rel} 失败 (HTTP {})", resp.status().as_u16()));
+                        return Err(format!("下载 {rel} 失败 (HTTP {})", resp.status().as_u16()));
                     }
+                    let etag = resp
+                        .headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim_matches('"').to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| rem.etag.clone());
                     let header_ts = resp
                         .headers()
                         .get("last-modified")
@@ -785,26 +836,89 @@ pub async fn sync_vault_webdav(
                     } else {
                         header_ts
                     };
-                    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                    fs::write(local_path, &bytes).map_err(|e| e.to_string())?;
-                    let new_mtime = set_file_mtime_unix(local_path, remote_ts);
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("读取下载内容失败: {e}"))?;
+                    let remote_md5 = md5_hex(&bytes);
+                    if let (Some((_, mtime, size)), Some(ref local_md5)) = (local, &local_md5_opt) {
+                        if remote_md5 == *local_md5 {
+                            state.entries.insert(
+                                rel.clone(),
+                                SyncFileRecord {
+                                    local_mtime: *mtime,
+                                    local_size: *size,
+                                    local_md5: local_md5.clone(),
+                                    remote_etag: etag,
+                                },
+                            );
+                            skipped += 1;
+                            return Ok(());
+                        }
+                    }
+                    let dest = vault_root.join(&rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&dest, &bytes)
+                        .map_err(|e| format!("写入本地文件 {rel} 失败: {e}"))?;
+                    let new_mtime = set_file_mtime_unix(&dest, remote_ts);
                     state.entries.insert(
                         rel.clone(),
                         SyncFileRecord {
                             local_mtime: new_mtime,
                             local_size: bytes.len() as u64,
-                            remote_etag: rem.etag.clone(),
+                            local_md5: remote_md5,
+                            remote_etag: etag,
                         },
                     );
                     downloaded += 1;
+                    any_local_changed = true;
+                    mutations_since_save += 1;
                     if details.len() < 40 {
-                        details.push(format!("↓ 拉取 {rel}"));
+                        details.push(if local.is_some() {
+                            format!("↓ 拉取 {rel}")
+                        } else {
+                            format!("↓ 下载 {rel}")
+                        });
                     }
-                } else {
-                    // Both sides changed (or first sync with existing files on both sides):
-                    // Compare byte contents first to avoid false conflicts!
-                    let local_bytes = fs::read(local_path).map_err(|e| e.to_string())?;
-                    let get_url = join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
+                }
+                ThreeWayAction::DeleteLocal => {
+                    let removed = safe_delete_local_synced_file(vault_root, &rel)?;
+                    state.entries.remove(&rel);
+                    if removed {
+                        deleted_local += 1;
+                        any_local_changed = true;
+                        mutations_since_save += 1;
+                        if details.len() < 40 {
+                            let hint = if !rel.starts_with(".docrun/")
+                                && rel.to_ascii_lowercase().ends_with(".md")
+                            {
+                                "（已移入回收站）"
+                            } else {
+                                ""
+                            };
+                            details.push(format!("🗑 同步删除本地 {rel}{hint}"));
+                        }
+                    }
+                }
+                ThreeWayAction::DeleteRemote => {
+                    delete_dav_file(&client, config, &rel).await?;
+                    state.entries.remove(&rel);
+                    deleted_remote += 1;
+                    mutations_since_save += 1;
+                    if details.len() < 40 {
+                        details.push(format!("🗑 同步删除云端 {rel}"));
+                    }
+                }
+                ThreeWayAction::ResolveDiverged => {
+                    let (Some((local_path, mtime, size)), Some(rem)) = (local, remote) else {
+                        return Ok(());
+                    };
+                    let local_bytes = local_bytes_opt.unwrap_or_default();
+                    let local_md5 = local_md5_opt.unwrap_or_else(|| md5_hex(&local_bytes));
+                    let get_url =
+                        join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
                     let resp = client
                         .get(&get_url)
                         .basic_auth(&config.username, Some(&config.password))
@@ -812,7 +926,10 @@ pub async fn sync_vault_webdav(
                         .await
                         .map_err(|e| format!("冲突检查下载 {rel} 失败: {e}"))?;
                     if !resp.status().is_success() {
-                        return Err(format!("冲突检查失败 {rel} (HTTP {})", resp.status().as_u16()));
+                        return Err(format!(
+                            "冲突检查失败 {rel} (HTTP {})",
+                            resp.status().as_u16()
+                        ));
                     }
                     let header_ts = resp
                         .headers()
@@ -826,146 +943,285 @@ pub async fn sync_vault_webdav(
                         header_ts
                     };
                     let remote_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                    if local_bytes == remote_bytes.as_ref() {
+                    let remote_md5 = md5_hex(&remote_bytes);
+
+                    if remote_md5 == local_md5 {
                         state.entries.insert(
                             rel.clone(),
                             SyncFileRecord {
                                 local_mtime: *mtime,
                                 local_size: *size,
+                                local_md5,
                                 remote_etag: rem.etag.clone(),
                             },
                         );
                         skipped += 1;
-                    } else {
-                        let effective_strategy = if is_auto_merge_metadata_path(&rel) {
-                            SyncConflictStrategy::NewestWins
-                        } else {
-                            config.conflict_strategy
-                        };
+                        return Ok(());
+                    }
 
-                        match effective_strategy {
-                            SyncConflictStrategy::NewestWins => {
-                                match decide_timestamp_winner(*mtime, remote_ts) {
-                                    TimestampWinner::Remote => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &local_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        fs::write(local_path, &remote_bytes)
-                                            .map_err(|e| e.to_string())?;
-                                        let new_mtime = set_file_mtime_unix(local_path, remote_ts);
-                                        state.entries.insert(
-                                            rel.clone(),
-                                            SyncFileRecord {
-                                                local_mtime: new_mtime,
-                                                local_size: remote_bytes.len() as u64,
-                                                remote_etag: rem.etag.clone(),
-                                            },
-                                        );
-                                        downloaded += 1;
-                                        if details.len() < 40 {
-                                            details.push(if archived {
-                                                format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
-                                            } else {
-                                                format!("↓ 云端较新，已更新本地 {rel}")
-                                            });
-                                        }
+                    if let Some(merged_bytes) =
+                        merge_docrun_metadata_json(&rel, &local_bytes, &remote_bytes)
+                    {
+                        let merged_md5 = md5_hex(&merged_bytes);
+                        let merged_len = merged_bytes.len() as u64;
+                        let now_secs = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let target_ts = (*mtime).max(remote_ts).max(now_secs);
+                        let local_updated = merged_md5 != local_md5;
+                        if local_updated {
+                            fs::write(local_path, &merged_bytes).map_err(|e| e.to_string())?;
+                            let _ = set_file_mtime_unix(local_path, target_ts);
+                            any_local_changed = true;
+                        }
+                        if merged_md5 != remote_md5 {
+                            let put_url = join_dav_url(
+                                &config.endpoint_url,
+                                &config.remote_root,
+                                Some(&rel),
+                                false,
+                            );
+                            let put_resp = client
+                                .put(&put_url)
+                                .basic_auth(&config.username, Some(&config.password))
+                                .header("X-OC-Mtime", target_ts.to_string())
+                                .body(merged_bytes)
+                                .send()
+                                .await
+                                .map_err(|e| format!("上传合并状态 {rel} 失败: {e}"))?;
+                            if !put_resp.status().is_success() {
+                                return Err(format!(
+                                    "上传合并状态 {rel} 失败 (HTTP {})",
+                                    put_resp.status().as_u16()
+                                ));
+                            }
+                            let new_etag = put_resp
+                                .headers()
+                                .get("etag")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.trim_matches('"').to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| rem.etag.clone());
+                            state.entries.insert(
+                                rel.clone(),
+                                SyncFileRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_etag: new_etag,
+                                },
+                            );
+                            uploaded += 1;
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        } else {
+                            state.entries.insert(
+                                rel.clone(),
+                                SyncFileRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_etag: rem.etag.clone(),
+                                },
+                            );
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        }
+                        mutations_since_save += 1;
+                        if details.len() < 40 {
+                            details.push(format!("⇄ 智能合并双端状态 {rel}"));
+                        }
+                        return Ok(());
+                    }
+
+                    let effective_strategy = if is_auto_merge_metadata_path(&rel) {
+                        SyncConflictStrategy::NewestWins
+                    } else {
+                        config.conflict_strategy
+                    };
+
+                    match effective_strategy {
+                        SyncConflictStrategy::NewestWins => {
+                            match decide_timestamp_winner(*mtime, remote_ts) {
+                                TimestampWinner::Remote => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &local_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
                                     }
-                                    TimestampWinner::Local => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &remote_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        let put_url = join_dav_url(
-                                            &config.endpoint_url,
-                                            &config.remote_root,
-                                            Some(&rel),
-                                            false,
-                                        );
-                                        let put_resp = client
-                                            .put(&put_url)
-                                            .basic_auth(&config.username, Some(&config.password))
-                                            .header("X-OC-Mtime", mtime.to_string())
-                                            .body(local_bytes)
-                                            .send()
-                                            .await
-                                            .map_err(|e| format!("上传较新版本 {rel} 失败: {e}"))?;
-                                        if !put_resp.status().is_success() {
-                                            return Err(format!(
-                                                "上传较新版本 {rel} 失败 (HTTP {})",
-                                                put_resp.status().as_u16()
-                                            ));
-                                        }
-                                        let new_etag = put_resp
-                                            .headers()
-                                            .get("etag")
-                                            .and_then(|v| v.to_str().ok())
-                                            .map(|s| s.trim_matches('"').to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| rem.etag.clone());
-                                        state.entries.insert(
-                                            rel.clone(),
-                                            SyncFileRecord {
-                                                local_mtime: *mtime,
-                                                local_size: *size,
-                                                remote_etag: new_etag,
-                                            },
-                                        );
-                                        uploaded += 1;
-                                        if details.len() < 40 {
-                                            details.push(if archived {
-                                                format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
-                                            } else {
-                                                format!("↑ 本地较新，已更新云端 {rel}")
-                                            });
-                                        }
+                                    fs::write(local_path, &remote_bytes)
+                                        .map_err(|e| e.to_string())?;
+                                    let new_mtime = set_file_mtime_unix(local_path, remote_ts);
+                                    state.entries.insert(
+                                        rel.clone(),
+                                        SyncFileRecord {
+                                            local_mtime: new_mtime,
+                                            local_size: remote_bytes.len() as u64,
+                                            local_md5: remote_md5,
+                                            remote_etag: rem.etag.clone(),
+                                        },
+                                    );
+                                    downloaded += 1;
+                                    any_local_changed = true;
+                                    mutations_since_save += 1;
+                                    if details.len() < 40 {
+                                        details.push(if archived {
+                                            format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
+                                        } else {
+                                            format!("↓ 云端较新，已更新本地 {rel}")
+                                        });
+                                    }
+                                }
+                                TimestampWinner::Local => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &remote_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
+                                    }
+                                    let put_url = join_dav_url(
+                                        &config.endpoint_url,
+                                        &config.remote_root,
+                                        Some(&rel),
+                                        false,
+                                    );
+                                    let put_resp = client
+                                        .put(&put_url)
+                                        .basic_auth(&config.username, Some(&config.password))
+                                        .header("X-OC-Mtime", mtime.to_string())
+                                        .body(local_bytes)
+                                        .send()
+                                        .await
+                                        .map_err(|e| format!("上传较新版本 {rel} 失败: {e}"))?;
+                                    if !put_resp.status().is_success() {
+                                        return Err(format!(
+                                            "上传较新版本 {rel} 失败 (HTTP {})",
+                                            put_resp.status().as_u16()
+                                        ));
+                                    }
+                                    let new_etag = put_resp
+                                        .headers()
+                                        .get("etag")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(|s| s.trim_matches('"').to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| rem.etag.clone());
+                                    state.entries.insert(
+                                        rel.clone(),
+                                        SyncFileRecord {
+                                            local_mtime: *mtime,
+                                            local_size: *size,
+                                            local_md5,
+                                            remote_etag: new_etag,
+                                        },
+                                    );
+                                    uploaded += 1;
+                                    mutations_since_save += 1;
+                                    if details.len() < 40 {
+                                        details.push(if archived {
+                                            format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
+                                        } else {
+                                            format!("↑ 本地较新，已更新云端 {rel}")
+                                        });
                                     }
                                 }
                             }
-                            SyncConflictStrategy::KeepConflict => {
-                                // Keep local file intact, save remote copy as `.conflict-<ts>` so zero data is ever lost
-                                let conflict_rel = make_conflict_rel_path(&rel);
-                                let conflict_full = vault_root.join(&conflict_rel);
-                                if let Some(parent) = conflict_full.parent() {
-                                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                                }
-                                fs::write(&conflict_full, &remote_bytes)
-                                    .map_err(|e| e.to_string())?;
-                                state.entries.insert(
-                                    rel.clone(),
-                                    SyncFileRecord {
-                                        local_mtime: *mtime,
-                                        local_size: *size,
-                                        remote_etag: rem.etag.clone(),
-                                    },
-                                );
-                                conflicts += 1;
-                                if details.len() < 40 {
-                                    details.push(format!("⚠ 冲突副本 {conflict_rel}"));
-                                }
+                        }
+                        SyncConflictStrategy::KeepConflict => {
+                            let conflict_rel = make_conflict_rel_path(&rel);
+                            let conflict_full = vault_root.join(&conflict_rel);
+                            if let Some(parent) = conflict_full.parent() {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            fs::write(&conflict_full, &remote_bytes).map_err(|e| e.to_string())?;
+                            state.entries.insert(
+                                rel.clone(),
+                                SyncFileRecord {
+                                    local_mtime: *mtime,
+                                    local_size: *size,
+                                    local_md5,
+                                    remote_etag: rem.etag.clone(),
+                                },
+                            );
+                            conflicts += 1;
+                            any_local_changed = true;
+                            mutations_since_save += 1;
+                            if details.len() < 40 {
+                                details.push(format!("⚠ 冲突副本 {conflict_rel}"));
                             }
                         }
                     }
                 }
             }
-            (None, None) => {}
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = step_result {
+            fatal_err = Some(err);
+            break;
+        }
+        if mutations_since_save >= 10 {
+            let _ = save_sync_state(vault_root, &state);
+            mutations_since_save = 0;
+        }
+    }
+
+    let mut orphan_detected = 0usize;
+    let mut orphan_cleaned = 0usize;
+
+    if fatal_err.is_none() && !guard_remote_wipe {
+        let orphan_res = evaluate_post_sync_orphans(vault_root, config.auto_clean_orphans, 15);
+        if !orphan_res.cleaned_rel_paths.is_empty() {
+            orphan_cleaned = orphan_res.cleaned_rel_paths.len();
+            deleted_local += orphan_cleaned;
+            let mut cloud_deleted_count = 0usize;
+            for rel in &orphan_res.cleaned_rel_paths {
+                let on_cloud = remote_files.contains_key(rel) || state.entries.contains_key(rel);
+                if on_cloud && delete_dav_file(&client, config, rel).await.is_ok() {
+                    cloud_deleted_count += 1;
+                    deleted_remote += 1;
+                }
+                state.entries.remove(rel);
+            }
+            details.push(format!(
+                "🧹 同步自动清理孤儿图片/附件 {orphan_cleaned} 个（释放 {}，云端同步删除 {cloud_deleted_count} 个）",
+                format_compact_bytes(orphan_res.cleaned_bytes)
+            ));
+        } else if orphan_res.detected_count > 0 {
+            orphan_detected = orphan_res.detected_count;
+            details.push(format!(
+                "ℹ 检测到 {orphan_detected} 个未引用的孤儿图片/附件（共 {}），可在「设置 → 云同步」一键清理",
+                format_compact_bytes(orphan_res.detected_bytes)
+            ));
         }
     }
 
     let _ = save_sync_state(vault_root, &state);
-    if downloaded > 0 || conflicts > 0 {
+    if any_local_changed {
         let _ = rebuild_vault_index(vault_root);
     }
 
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+
+    let total_deleted = deleted_local + deleted_remote;
     let mut summary = format!("WebDAV 同步完成：上传 {uploaded}，下载 {downloaded}");
+    if total_deleted > 0 {
+        summary.push_str(&format!("，删除 {total_deleted}"));
+    }
+    if orphan_cleaned > 0 {
+        summary.push_str(&format!("，清理孤儿图 {orphan_cleaned}"));
+    }
     if archived_history > 0 {
         summary.push_str(&format!("，旧版入历史 {archived_history}"));
     }
@@ -973,10 +1229,17 @@ pub async fn sync_vault_webdav(
         summary.push_str(&format!("，冲突副本 {conflicts}"));
     }
     summary.push_str(&format!("，跳过 {skipped}"));
+    if orphan_detected > 0 {
+        summary.push_str(&format!("（发现 {orphan_detected} 个孤儿图可清理）"));
+    }
     Ok(WebDavSyncReport {
         ok: true,
         uploaded,
         downloaded,
+        deleted_local,
+        deleted_remote,
+        orphan_detected,
+        orphan_cleaned,
         conflicts,
         skipped,
         summary,
@@ -1037,7 +1300,9 @@ pub async fn backup_vault_webdav(
         username: config.username.clone(),
         password: config.password.clone(),
         remote_root: target_root.clone(),
+        sync_ebook_files: config.sync_ebook_files,
         conflict_strategy: config.conflict_strategy,
+        auto_clean_orphans: false,
     };
 
     let base_path_prefix = {
@@ -1053,7 +1318,7 @@ pub async fn backup_vault_webdav(
     let mut created_dirs = HashSet::new();
     ensure_remote_dir(&client, &backup_cfg, "", &mut created_dirs).await?;
 
-    let local_files = collect_local_sync_files(vault_root);
+    let local_files = collect_local_sync_files(vault_root, backup_cfg.sync_ebook_files);
     let mut state = if timestamped_subfolder {
         SyncStateFile::default()
     } else {
@@ -1095,6 +1360,7 @@ pub async fn backup_vault_webdav(
             }
         }
         let bytes = fs::read(&local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
+        let local_md5 = md5_hex(&bytes);
         let put_url = join_dav_url(
             &backup_cfg.endpoint_url,
             &backup_cfg.remote_root,
@@ -1128,6 +1394,7 @@ pub async fn backup_vault_webdav(
                 SyncFileRecord {
                     local_mtime: mtime,
                     local_size: size,
+                    local_md5,
                     remote_etag: new_etag,
                 },
             );
@@ -1152,6 +1419,10 @@ pub async fn backup_vault_webdav(
         ok: true,
         uploaded,
         downloaded: 0,
+        deleted_local: 0,
+        deleted_remote: 0,
+        orphan_detected: 0,
+        orphan_cleaned: 0,
         conflicts: 0,
         skipped,
         summary,
@@ -1189,12 +1460,17 @@ mod tests {
         assert_eq!(items[1].rel_path, "notes/测试.md");
         assert_eq!(items[1].etag, "def-456");
 
-        assert!(is_syncable_rel_path("notes/测试.md"));
-        assert!(!is_syncable_rel_path("notes/测试.conflict-1797850000.md"));
-        assert!(!is_syncable_rel_path("notes/测试.baidu-conflict-1797850000.md"));
-        assert!(is_syncable_rel_path("assets/img.png"));
-        assert!(is_syncable_rel_path(".docrun/reader/rss_feeds.json"));
-        assert!(!is_syncable_rel_path(".docrun/index.db"));
-        assert!(!is_syncable_rel_path(".git/config"));
+        assert!(is_syncable_rel_path("notes/测试.md", false));
+        assert!(!is_syncable_rel_path("notes/测试.conflict-1797850000.md", false));
+        assert!(!is_syncable_rel_path(
+            "notes/测试.baidu-conflict-1797850000.md",
+            false
+        ));
+        assert!(is_syncable_rel_path("assets/img.png", false));
+        assert!(is_syncable_rel_path(".docrun/reader/rss_feeds.json", false));
+        assert!(is_syncable_rel_path(".docrun/books/b1/progress.json", false));
+        assert!(is_syncable_rel_path(".docrun/books/b1/source.epub", true));
+        assert!(!is_syncable_rel_path(".docrun/index.db", true));
+        assert!(!is_syncable_rel_path(".git/config", true));
     }
 }

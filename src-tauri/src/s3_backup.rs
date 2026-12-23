@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::baidu_pan::md5_hex;
 use crate::sync_common::{
-    archive_overwritten_markdown, decide_timestamp_winner, format_utc_amz_date_and_stamp,
-    format_utc_backup_stamp, is_auto_merge_metadata_path, is_conflict_copy_path,
-    parse_http_date_unix, set_file_mtime_unix, SyncConflictStrategy, TimestampWinner,
+    archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
+    evaluate_post_sync_orphans, format_compact_bytes, format_utc_amz_date_and_stamp,
+    format_utc_backup_stamp, is_auto_merge_metadata_path, merge_docrun_metadata_json,
+    parse_http_date_unix, safe_delete_local_synced_file, set_file_mtime_unix,
+    should_download_book_rel_path, should_guard_remote_wipe, should_sync_rel_path,
+    SyncConflictStrategy, ThreeWayAction, TimestampWinner,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +44,9 @@ pub struct S3BackupConfig {
     /// Conflict resolution strategy for bidirectional S3 sync (`newest_wins` by default)
     #[serde(default)]
     pub conflict_strategy: SyncConflictStrategy,
+    /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync
+    #[serde(default)]
+    pub auto_clean_orphans: bool,
 }
 
 fn default_s3_region() -> String {
@@ -76,6 +82,14 @@ pub struct S3SyncReport {
     pub ok: bool,
     pub uploaded: usize,
     pub downloaded: usize,
+    #[serde(default)]
+    pub deleted_local: usize,
+    #[serde(default)]
+    pub deleted_remote: usize,
+    #[serde(default)]
+    pub orphan_detected: usize,
+    #[serde(default)]
+    pub orphan_cleaned: usize,
     pub conflicts: usize,
     pub skipped: usize,
     pub summary: String,
@@ -679,55 +693,7 @@ async fn list_s3_objects(
 }
 
 fn should_backup_rel_path(rel: &str, sync_ebook_files: bool) -> bool {
-    if rel.is_empty() || is_conflict_copy_path(rel) {
-        return false;
-    }
-    if rel.starts_with(".git/")
-        || rel == ".git"
-        || rel.starts_with(".docrun/backups/")
-        || rel.starts_with(".docrun/trash/")
-        || rel.starts_with(".docrun/history/")
-        || rel.starts_with(".docrun/reader/images/")
-        || rel == ".docrun/index.sqlite"
-        || rel == ".docrun/index.sqlite-wal"
-        || rel == ".docrun/index.sqlite-shm"
-        || rel == ".docrun/webdav_sync_state.json"
-        || rel == ".docrun/webdav_backup_state.json"
-        || rel == ".docrun/baidu_pan_sync_state.json"
-        || rel == ".docrun/baidu_pan_backup_state.json"
-        || rel == ".docrun/s3_sync_state.json"
-        || rel == ".docrun/s3_backup_state.json"
-    {
-        return false;
-    }
-    if rel.starts_with(".docrun/reader/books/") {
-        if rel.ends_with("/meta.json")
-            || rel.ends_with("/progress.json")
-            || rel.ends_with("/annotations.json")
-            || rel.ends_with("/cover.jpg")
-            || rel.ends_with("/cover.png")
-            || rel.ends_with("/cover.webp")
-        {
-            return true;
-        }
-        return sync_ebook_files
-            && (rel.ends_with("/source.epub")
-                || rel.ends_with("/source.azw3")
-                || rel.ends_with("/source.mobi")
-                || rel.ends_with("/source.txt")
-                || rel.ends_with("/source.cbz")
-                || rel.ends_with("/source.pdf"));
-    }
-    if rel.starts_with(".docrun/reader/") {
-        return rel == ".docrun/reader/rss.json" || rel.starts_with(".docrun/reader/articles/");
-    }
-    if rel.starts_with(".docrun/runners/") && rel.ends_with(".toml") {
-        return true;
-    }
-    if rel.starts_with(".docrun/") {
-        return false;
-    }
-    true
+    should_sync_rel_path(rel, sync_ebook_files)
 }
 
 fn collect_local_backup_files(
@@ -1106,10 +1072,52 @@ async fn upload_s3_object(
     Ok((etag, server_lm))
 }
 
-/// Bidirectional incremental sync between local DocRun Vault and an S3-compatible bucket.
-/// Uses `x-amz-meta-mtime` + `LastModified` timestamps for automatic newest-wins updates
-/// (archiving superseded Markdown notes to local `.docrun/history/`) and keeps sync state
-/// completely isolated from S3 backup state.
+async fn delete_s3_object(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    config: &S3BackupConfig,
+    object_key: &str,
+) -> Result<(), String> {
+    let resp = send_signed_s3(
+        client,
+        endpoint,
+        config,
+        Method::DELETE,
+        Some(object_key),
+        &[],
+        &[],
+        None,
+        Vec::new(),
+    )
+    .await?;
+    let status = resp.status().as_u16();
+    if matches!(status, 200 | 202 | 204 | 404) {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!(
+        "删除 S3 对象 {object_key} 失败：{}",
+        describe_s3_http_error(status, &body, config.force_path_style)
+    ))
+}
+
+fn s3_remote_changed(prev: &S3BackupRecord, rem: &S3ObjectInfo) -> bool {
+    if rem.size != prev.local_size {
+        return true;
+    }
+    // When both ETags are available, S3/R2 ETag is immutable & exact — never trigger false
+    // positives from client vs server clock skew on `LastModified`!
+    if !rem.etag.is_empty() && !prev.remote_etag.is_empty() {
+        return prev.remote_etag != rem.etag;
+    }
+    prev.remote_mtime > 0
+        && rem.last_modified_unix > 0
+        && rem.last_modified_unix.abs_diff(prev.remote_mtime) > 2
+}
+
+/// Bidirectional 3-way incremental sync between local DocRun Vault and an S3-compatible bucket.
+/// Supports safe deletion & rename propagation, smart JSON merge for RSS/books/articles,
+/// ETag-authoritative change detection (immune to client clock skew), and mass-wipe protection.
 pub async fn sync_vault_s3(
     vault_root: &Path,
     config: &S3BackupConfig,
@@ -1129,6 +1137,11 @@ pub async fn sync_vault_s3(
     } else {
         format!("{sync_prefix}/")
     };
+    let scope_prefix = format!(
+        "{}::{}::{list_prefix}",
+        config.bucket.trim(),
+        config.endpoint_url.trim()
+    );
 
     let local_files = collect_local_backup_files(vault_root, config.sync_ebook_files)?;
     let remote_raw = list_s3_objects(&client, &endpoint, config, &list_prefix).await?;
@@ -1153,6 +1166,37 @@ pub async fn sync_vault_s3(
     }
 
     let mut state = load_s3_sync_state(vault_root);
+
+    // Prune stale baseline entries within this bucket+prefix that exist on neither side
+    let stale_keys: Vec<String> = state
+        .entries
+        .keys()
+        .filter_map(|k| {
+            let rel = k.strip_prefix(&scope_prefix)?;
+            if !local_files.contains_key(rel) && !remote_files.contains_key(rel) {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for k in stale_keys {
+        state.entries.remove(&k);
+    }
+
+    // Mass-wipe guard for this exact bucket + endpoint + prefix
+    let scoped_prev_rels: Vec<String> = state
+        .entries
+        .keys()
+        .filter_map(|k| k.strip_prefix(&scope_prefix).map(|s| s.to_string()))
+        .collect();
+    let local_matching_prev = scoped_prev_rels
+        .iter()
+        .filter(|rel| local_files.contains_key(*rel))
+        .count();
+    let guard_remote_wipe =
+        should_guard_remote_wipe(remote_files.len(), scoped_prev_rels.len(), local_matching_prev);
+
     let mut all_keys: Vec<String> = local_files
         .keys()
         .chain(remote_files.keys())
@@ -1164,11 +1208,21 @@ pub async fn sync_vault_s3(
 
     let mut uploaded = 0usize;
     let mut downloaded = 0usize;
+    let mut deleted_local = 0usize;
+    let mut deleted_remote = 0usize;
     let mut conflicts = 0usize;
     let mut archived_history = 0usize;
     let mut skipped = 0usize;
     let mut details: Vec<String> = Vec::new();
     let mut any_local_changed = false;
+    let mut mutations_since_save = 0usize;
+    let mut fatal_err: Option<String> = None;
+
+    if guard_remote_wipe {
+        details.push(
+            "⚠ 安全保护：云端 S3 前缀为空而本地已有历史基线，已拒绝清空本地并改为重新上传".to_string(),
+        );
+    }
 
     for rel in all_keys {
         let local = local_files.get(&rel);
@@ -1185,123 +1239,81 @@ pub async fn sync_vault_s3(
         );
         let prev = state.entries.get(&state_key).cloned();
 
-        match (local, remote) {
-            (Some((local_path, local_size, local_mtime)), None) => {
-                let bytes =
-                    fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
-                let local_md5 = md5_hex(&bytes);
-                let (etag, server_lm) = upload_s3_object(
-                    &client,
-                    &endpoint,
-                    config,
-                    &rel,
-                    &object_key,
-                    bytes,
-                    *local_mtime,
-                )
-                .await?;
-                state.entries.insert(
-                    state_key,
-                    S3BackupRecord {
-                        local_mtime: *local_mtime,
-                        local_size: *local_size,
-                        local_md5,
-                        remote_etag: etag,
-                        remote_mtime: server_lm,
-                    },
-                );
-                uploaded += 1;
-                if details.len() < 40 {
-                    details.push(format!("↑ 上传 {rel}"));
+        let step_result: Result<(), String> = async {
+            let (local_bytes_opt, local_md5_opt, local_changed) = match local {
+                Some((local_path, local_size, _)) => {
+                    let bytes =
+                        fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
+                    let md5 = md5_hex(&bytes);
+                    let changed = match &prev {
+                        Some(p) => p.local_md5 != md5,
+                        None => match remote {
+                            Some(rem) => {
+                                rem.etag.is_empty() || rem.etag != md5 || rem.size != *local_size
+                            }
+                            None => true,
+                        },
+                    };
+                    (Some(bytes), Some(md5), changed)
                 }
-            }
-            (None, Some(rem)) => {
-                let (bytes, remote_mtime, etag) = download_s3_object(
-                    &client,
-                    &endpoint,
-                    config,
-                    &object_key,
-                    rem.last_modified_unix,
-                    &rem.etag,
-                )
-                .await?;
-                let target = vault_root.join(&rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("创建本地目录失败 ({rel}): {e}"))?;
-                }
-                fs::write(&target, &bytes)
-                    .map_err(|e| format!("写入本地文件失败 ({rel}): {e}"))?;
-                let mtime = set_file_mtime_unix(&target, remote_mtime);
-                state.entries.insert(
-                    state_key,
-                    S3BackupRecord {
-                        local_mtime: mtime,
-                        local_size: bytes.len() as u64,
-                        local_md5: md5_hex(&bytes),
-                        remote_etag: etag,
-                        remote_mtime: rem.last_modified_unix,
-                    },
-                );
-                downloaded += 1;
-                any_local_changed = true;
-                if details.len() < 40 {
-                    details.push(format!("↓ 下载 {rel}"));
-                }
-            }
-            (Some((local_path, local_size, local_mtime)), Some(rem)) => {
-                let local_bytes =
-                    fs::read(local_path).map_err(|e| format!("读取本地文件 {rel} 失败: {e}"))?;
-                let local_md5 = md5_hex(&local_bytes);
+                None => (None, None, prev.is_some()),
+            };
 
-                let local_changed = match &prev {
-                    Some(p) => p.local_md5 != local_md5,
-                    None => rem.etag.is_empty() || rem.etag != local_md5 || rem.size != *local_size,
-                };
-                let remote_changed = match &prev {
-                    Some(p) => {
-                        let etag_diff = !rem.etag.is_empty()
-                            && !p.remote_etag.is_empty()
-                            && p.remote_etag != rem.etag;
-                        let size_diff = rem.size != p.local_size;
-                        let lm_diff = p.remote_mtime > 0
-                            && rem.last_modified_unix > 0
-                            && rem.last_modified_unix.abs_diff(p.remote_mtime) > 2;
-                        etag_diff || size_diff || lm_diff
-                    }
+            let remote_changed = match remote {
+                Some(rem) => match &prev {
+                    Some(p) => s3_remote_changed(p, rem),
                     None => local_changed,
-                };
+                },
+                None => prev.is_some(),
+            };
 
-                if !local_changed && !remote_changed {
+            let action = decide_three_way_action(
+                local.is_some(),
+                remote.is_some(),
+                prev.is_some(),
+                local_changed,
+                remote_changed,
+                guard_remote_wipe,
+            );
+
+            match action {
+                ThreeWayAction::Skip => {
                     if prev.is_none() {
-                        state.entries.insert(
-                            state_key,
-                            S3BackupRecord {
-                                local_mtime: *local_mtime,
-                                local_size: *local_size,
-                                local_md5,
-                                remote_etag: rem.etag.clone(),
-                                remote_mtime: rem.last_modified_unix,
-                            },
-                        );
+                        if let (Some((_, local_size, local_mtime)), Some(rem), Some(local_md5)) =
+                            (local, remote, local_md5_opt)
+                        {
+                            state.entries.insert(
+                                state_key.clone(),
+                                S3BackupRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5,
+                                    remote_etag: rem.etag.clone(),
+                                    remote_mtime: rem.last_modified_unix,
+                                },
+                            );
+                        }
                     }
                     skipped += 1;
-                    continue;
                 }
-
-                if local_changed && !remote_changed {
+                ThreeWayAction::UploadLocal => {
+                    let Some((_, local_size, local_mtime)) = local else {
+                        return Ok(());
+                    };
+                    let bytes = local_bytes_opt.unwrap_or_default();
+                    let local_md5 = local_md5_opt.unwrap_or_else(|| md5_hex(&bytes));
                     let (etag, server_lm) = upload_s3_object(
                         &client,
                         &endpoint,
                         config,
                         &rel,
                         &object_key,
-                        local_bytes,
+                        bytes,
                         *local_mtime,
                     )
                     .await?;
                     state.entries.insert(
-                        state_key,
+                        state_key.clone(),
                         S3BackupRecord {
                             local_mtime: *local_mtime,
                             local_size: *local_size,
@@ -1311,10 +1323,23 @@ pub async fn sync_vault_s3(
                         },
                     );
                     uploaded += 1;
+                    mutations_since_save += 1;
                     if details.len() < 40 {
-                        details.push(format!("↑ 更新云端 {rel}"));
+                        details.push(if remote.is_some() {
+                            format!("↑ 更新云端 {rel}")
+                        } else {
+                            format!("↑ 上传 {rel}")
+                        });
                     }
-                } else if !local_changed && remote_changed {
+                }
+                ThreeWayAction::DownloadRemote => {
+                    let Some(rem) = remote else {
+                        return Ok(());
+                    };
+                    if !should_download_book_rel_path(vault_root, &rel, config.sync_ebook_files) {
+                        skipped += 1;
+                        return Ok(());
+                    }
                     let (remote_bytes, remote_mtime, etag) = download_s3_object(
                         &client,
                         &endpoint,
@@ -1325,40 +1350,88 @@ pub async fn sync_vault_s3(
                     )
                     .await?;
                     let remote_md5 = md5_hex(&remote_bytes);
-                    if remote_md5 == local_md5 {
-                        state.entries.insert(
-                            state_key,
-                            S3BackupRecord {
-                                local_mtime: *local_mtime,
-                                local_size: *local_size,
-                                local_md5,
-                                remote_etag: etag,
-                                remote_mtime: rem.last_modified_unix,
-                            },
-                        );
-                        skipped += 1;
-                    } else {
-                        fs::write(local_path, &remote_bytes)
-                            .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
-                        let mtime = set_file_mtime_unix(local_path, remote_mtime);
-                        state.entries.insert(
-                            state_key,
-                            S3BackupRecord {
-                                local_mtime: mtime,
-                                local_size: remote_bytes.len() as u64,
-                                local_md5: remote_md5,
-                                remote_etag: etag,
-                                remote_mtime: rem.last_modified_unix,
-                            },
-                        );
-                        downloaded += 1;
-                        any_local_changed = true;
-                        if details.len() < 40 {
-                            details.push(format!("↓ 更新本地 {rel}"));
+                    if let (Some((_, local_size, local_mtime)), Some(ref local_md5)) =
+                        (local, &local_md5_opt)
+                    {
+                        if remote_md5 == *local_md5 {
+                            state.entries.insert(
+                                state_key.clone(),
+                                S3BackupRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5: local_md5.clone(),
+                                    remote_etag: etag,
+                                    remote_mtime: rem.last_modified_unix,
+                                },
+                            );
+                            skipped += 1;
+                            return Ok(());
                         }
                     }
-                } else {
-                    // Both sides changed (or first sync without baseline): verify exact bytes & resolve
+                    let target = vault_root.join(&rel);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建本地目录失败 ({rel}): {e}"))?;
+                    }
+                    fs::write(&target, &remote_bytes)
+                        .map_err(|e| format!("写入本地文件失败 ({rel}): {e}"))?;
+                    let mtime = set_file_mtime_unix(&target, remote_mtime);
+                    state.entries.insert(
+                        state_key.clone(),
+                        S3BackupRecord {
+                            local_mtime: mtime,
+                            local_size: remote_bytes.len() as u64,
+                            local_md5: remote_md5,
+                            remote_etag: etag,
+                            remote_mtime: rem.last_modified_unix,
+                        },
+                    );
+                    downloaded += 1;
+                    any_local_changed = true;
+                    mutations_since_save += 1;
+                    if details.len() < 40 {
+                        details.push(if local.is_some() {
+                            format!("↓ 更新本地 {rel}")
+                        } else {
+                            format!("↓ 下载 {rel}")
+                        });
+                    }
+                }
+                ThreeWayAction::DeleteLocal => {
+                    let removed = safe_delete_local_synced_file(vault_root, &rel)?;
+                    state.entries.remove(&state_key);
+                    if removed {
+                        deleted_local += 1;
+                        any_local_changed = true;
+                        mutations_since_save += 1;
+                        if details.len() < 40 {
+                            let hint = if !rel.starts_with(".docrun/")
+                                && rel.to_ascii_lowercase().ends_with(".md")
+                            {
+                                "（已移入回收站）"
+                            } else {
+                                ""
+                            };
+                            details.push(format!("🗑 同步删除本地 {rel}{hint}"));
+                        }
+                    }
+                }
+                ThreeWayAction::DeleteRemote => {
+                    delete_s3_object(&client, &endpoint, config, &object_key).await?;
+                    state.entries.remove(&state_key);
+                    deleted_remote += 1;
+                    mutations_since_save += 1;
+                    if details.len() < 40 {
+                        details.push(format!("🗑 同步删除云端 {rel}"));
+                    }
+                }
+                ThreeWayAction::ResolveDiverged => {
+                    let (Some((local_path, local_size, local_mtime)), Some(rem)) = (local, remote)
+                    else {
+                        return Ok(());
+                    };
+                    let local_bytes = local_bytes_opt.unwrap_or_default();
+                    let local_md5 = local_md5_opt.unwrap_or_else(|| md5_hex(&local_bytes));
                     let (remote_bytes, remote_mtime, etag) = download_s3_object(
                         &client,
                         &endpoint,
@@ -1371,7 +1444,7 @@ pub async fn sync_vault_s3(
                     let remote_md5 = md5_hex(&remote_bytes);
                     if remote_md5 == local_md5 {
                         state.entries.insert(
-                            state_key,
+                            state_key.clone(),
                             S3BackupRecord {
                                 local_mtime: *local_mtime,
                                 local_size: *local_size,
@@ -1381,138 +1454,268 @@ pub async fn sync_vault_s3(
                             },
                         );
                         skipped += 1;
-                    } else {
-                        let effective_strategy = if is_auto_merge_metadata_path(&rel) {
-                            SyncConflictStrategy::NewestWins
-                        } else {
-                            config.conflict_strategy
-                        };
+                        return Ok(());
+                    }
 
-                        match effective_strategy {
-                            SyncConflictStrategy::NewestWins => {
-                                match decide_timestamp_winner(*local_mtime, remote_mtime) {
-                                    TimestampWinner::Remote => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &local_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        fs::write(local_path, &remote_bytes)
-                                            .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
-                                        let mtime = set_file_mtime_unix(local_path, remote_mtime);
-                                        state.entries.insert(
-                                            state_key,
-                                            S3BackupRecord {
-                                                local_mtime: mtime,
-                                                local_size: remote_bytes.len() as u64,
-                                                local_md5: remote_md5,
-                                                remote_etag: etag,
-                                                remote_mtime: rem.last_modified_unix,
-                                            },
-                                        );
-                                        downloaded += 1;
-                                        any_local_changed = true;
-                                        if details.len() < 40 {
-                                            details.push(if archived {
-                                                format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
-                                            } else {
-                                                format!("↓ 云端较新，已更新本地 {rel}")
-                                            });
-                                        }
+                    if let Some(merged_bytes) =
+                        merge_docrun_metadata_json(&rel, &local_bytes, &remote_bytes)
+                    {
+                        let merged_md5 = md5_hex(&merged_bytes);
+                        let merged_len = merged_bytes.len() as u64;
+                        let target_ts = (*local_mtime).max(remote_mtime).max(now_unix());
+                        let local_updated = merged_md5 != local_md5;
+                        if local_updated {
+                            fs::write(local_path, &merged_bytes)
+                                .map_err(|e| format!("写入合并后的本地状态失败 ({rel}): {e}"))?;
+                            let _ = set_file_mtime_unix(local_path, target_ts);
+                            any_local_changed = true;
+                        }
+                        if merged_md5 != remote_md5 {
+                            let (new_etag, server_lm) = upload_s3_object(
+                                &client,
+                                &endpoint,
+                                config,
+                                &rel,
+                                &object_key,
+                                merged_bytes,
+                                target_ts,
+                            )
+                            .await?;
+                            state.entries.insert(
+                                state_key.clone(),
+                                S3BackupRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_etag: new_etag,
+                                    remote_mtime: server_lm,
+                                },
+                            );
+                            uploaded += 1;
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        } else {
+                            state.entries.insert(
+                                state_key.clone(),
+                                S3BackupRecord {
+                                    local_mtime: target_ts,
+                                    local_size: merged_len,
+                                    local_md5: merged_md5,
+                                    remote_etag: etag,
+                                    remote_mtime: rem.last_modified_unix,
+                                },
+                            );
+                            if local_updated {
+                                downloaded += 1;
+                            }
+                        }
+                        mutations_since_save += 1;
+                        if details.len() < 40 {
+                            details.push(format!("⇄ 智能合并双端状态 {rel}"));
+                        }
+                        return Ok(());
+                    }
+
+                    let effective_strategy = if is_auto_merge_metadata_path(&rel) {
+                        SyncConflictStrategy::NewestWins
+                    } else {
+                        config.conflict_strategy
+                    };
+
+                    match effective_strategy {
+                        SyncConflictStrategy::NewestWins => {
+                            match decide_timestamp_winner(*local_mtime, remote_mtime) {
+                                TimestampWinner::Remote => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &local_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
                                     }
-                                    TimestampWinner::Local => {
-                                        let archived = archive_overwritten_markdown(
-                                            vault_root,
-                                            &rel,
-                                            &remote_bytes,
-                                        );
-                                        if archived {
-                                            archived_history += 1;
-                                        }
-                                        let (new_etag, server_lm) = upload_s3_object(
-                                            &client,
-                                            &endpoint,
-                                            config,
-                                            &rel,
-                                            &object_key,
-                                            local_bytes,
-                                            *local_mtime,
-                                        )
-                                        .await?;
-                                        state.entries.insert(
-                                            state_key,
-                                            S3BackupRecord {
-                                                local_mtime: *local_mtime,
-                                                local_size: *local_size,
-                                                local_md5,
-                                                remote_etag: new_etag,
-                                                remote_mtime: server_lm,
-                                            },
-                                        );
-                                        uploaded += 1;
-                                        if details.len() < 40 {
-                                            details.push(if archived {
-                                                format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
-                                            } else {
-                                                format!("↑ 本地较新，已更新云端 {rel}")
-                                            });
-                                        }
+                                    fs::write(local_path, &remote_bytes)
+                                        .map_err(|e| format!("更新本地文件失败 ({rel}): {e}"))?;
+                                    let mtime = set_file_mtime_unix(local_path, remote_mtime);
+                                    state.entries.insert(
+                                        state_key.clone(),
+                                        S3BackupRecord {
+                                            local_mtime: mtime,
+                                            local_size: remote_bytes.len() as u64,
+                                            local_md5: remote_md5,
+                                            remote_etag: etag,
+                                            remote_mtime: rem.last_modified_unix,
+                                        },
+                                    );
+                                    downloaded += 1;
+                                    any_local_changed = true;
+                                    mutations_since_save += 1;
+                                    if details.len() < 40 {
+                                        details.push(if archived {
+                                            format!("↓ 云端较新，已更新本地 {rel}（本地旧版已存历史）")
+                                        } else {
+                                            format!("↓ 云端较新，已更新本地 {rel}")
+                                        });
+                                    }
+                                }
+                                TimestampWinner::Local => {
+                                    let archived = archive_overwritten_markdown(
+                                        vault_root,
+                                        &rel,
+                                        &remote_bytes,
+                                    );
+                                    if archived {
+                                        archived_history += 1;
+                                    }
+                                    let (new_etag, server_lm) = upload_s3_object(
+                                        &client,
+                                        &endpoint,
+                                        config,
+                                        &rel,
+                                        &object_key,
+                                        local_bytes,
+                                        *local_mtime,
+                                    )
+                                    .await?;
+                                    state.entries.insert(
+                                        state_key.clone(),
+                                        S3BackupRecord {
+                                            local_mtime: *local_mtime,
+                                            local_size: *local_size,
+                                            local_md5,
+                                            remote_etag: new_etag,
+                                            remote_mtime: server_lm,
+                                        },
+                                    );
+                                    uploaded += 1;
+                                    mutations_since_save += 1;
+                                    if details.len() < 40 {
+                                        details.push(if archived {
+                                            format!("↑ 本地较新，已更新云端 {rel}（云端旧版已存历史）")
+                                        } else {
+                                            format!("↑ 本地较新，已更新云端 {rel}")
+                                        });
                                     }
                                 }
                             }
-                            SyncConflictStrategy::KeepConflict => {
-                                let conflict_rel = make_s3_conflict_rel_path(&rel);
-                                let conflict_path = vault_root.join(&conflict_rel);
-                                if let Some(parent) = conflict_path.parent() {
-                                    fs::create_dir_all(parent).ok();
-                                }
-                                fs::write(&conflict_path, &remote_bytes)
-                                    .map_err(|e| format!("写入冲突副本失败 ({conflict_rel}): {e}"))?;
-                                let (new_etag, server_lm) = upload_s3_object(
-                                    &client,
-                                    &endpoint,
-                                    config,
-                                    &rel,
-                                    &object_key,
-                                    local_bytes,
-                                    *local_mtime,
-                                )
-                                .await?;
-                                state.entries.insert(
-                                    state_key,
-                                    S3BackupRecord {
-                                        local_mtime: *local_mtime,
-                                        local_size: *local_size,
-                                        local_md5,
-                                        remote_etag: new_etag,
-                                        remote_mtime: server_lm,
-                                    },
-                                );
-                                conflicts += 1;
-                                any_local_changed = true;
-                                if details.len() < 40 {
-                                    details.push(format!(
-                                        "⚠ 双端冲突 {rel} → 已保留云端副本 {conflict_rel}"
-                                    ));
-                                }
+                        }
+                        SyncConflictStrategy::KeepConflict => {
+                            let conflict_rel = make_s3_conflict_rel_path(&rel);
+                            let conflict_path = vault_root.join(&conflict_rel);
+                            if let Some(parent) = conflict_path.parent() {
+                                fs::create_dir_all(parent).ok();
+                            }
+                            fs::write(&conflict_path, &remote_bytes)
+                                .map_err(|e| format!("写入冲突副本失败 ({conflict_rel}): {e}"))?;
+                            let (new_etag, server_lm) = upload_s3_object(
+                                &client,
+                                &endpoint,
+                                config,
+                                &rel,
+                                &object_key,
+                                local_bytes,
+                                *local_mtime,
+                            )
+                            .await?;
+                            state.entries.insert(
+                                state_key.clone(),
+                                S3BackupRecord {
+                                    local_mtime: *local_mtime,
+                                    local_size: *local_size,
+                                    local_md5,
+                                    remote_etag: new_etag,
+                                    remote_mtime: server_lm,
+                                },
+                            );
+                            conflicts += 1;
+                            any_local_changed = true;
+                            mutations_since_save += 1;
+                            if details.len() < 40 {
+                                details.push(format!(
+                                    "⚠ 双端冲突 {rel} → 已保留云端副本 {conflict_rel}"
+                                ));
                             }
                         }
                     }
                 }
             }
-            (None, None) => {}
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = step_result {
+            fatal_err = Some(err);
+            break;
+        }
+        if mutations_since_save >= 10 {
+            let _ = save_s3_sync_state(vault_root, &state);
+            mutations_since_save = 0;
         }
     }
 
-    save_s3_sync_state(vault_root, &state)?;
+    let mut orphan_detected = 0usize;
+    let mut orphan_cleaned = 0usize;
+
+    if fatal_err.is_none() && !guard_remote_wipe {
+        let orphan_res = evaluate_post_sync_orphans(vault_root, config.auto_clean_orphans, 15);
+        if !orphan_res.cleaned_rel_paths.is_empty() {
+            orphan_cleaned = orphan_res.cleaned_rel_paths.len();
+            deleted_local += orphan_cleaned;
+            let mut cloud_deleted_count = 0usize;
+            for rel in &orphan_res.cleaned_rel_paths {
+                let object_key = if sync_prefix.is_empty() {
+                    rel.clone()
+                } else {
+                    format!("{sync_prefix}/{rel}")
+                };
+                let state_key = format!(
+                    "{}::{}::{object_key}",
+                    config.bucket.trim(),
+                    config.endpoint_url.trim()
+                );
+                let on_cloud =
+                    remote_files.contains_key(rel) || state.entries.contains_key(&state_key);
+                if on_cloud
+                    && delete_s3_object(&client, &endpoint, config, &object_key)
+                        .await
+                        .is_ok()
+                {
+                    cloud_deleted_count += 1;
+                    deleted_remote += 1;
+                }
+                state.entries.remove(&state_key);
+            }
+            details.push(format!(
+                "🧹 同步自动清理孤儿图片/附件 {orphan_cleaned} 个（释放 {}，云端同步删除 {cloud_deleted_count} 个）",
+                format_compact_bytes(orphan_res.cleaned_bytes)
+            ));
+        } else if orphan_res.detected_count > 0 {
+            orphan_detected = orphan_res.detected_count;
+            details.push(format!(
+                "ℹ 检测到 {orphan_detected} 个未引用的孤儿图片/附件（共 {}），可在「设置 → 云同步」一键清理",
+                format_compact_bytes(orphan_res.detected_bytes)
+            ));
+        }
+    }
+
+    let _ = save_s3_sync_state(vault_root, &state);
     if any_local_changed {
         let _ = rebuild_vault_index(vault_root);
     }
 
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+
+    let total_deleted = deleted_local + deleted_remote;
     let mut summary = format!("S3 同步完成：上传 {uploaded}、下载 {downloaded}");
+    if total_deleted > 0 {
+        summary.push_str(&format!("、删除 {total_deleted}"));
+    }
+    if orphan_cleaned > 0 {
+        summary.push_str(&format!("、清理孤儿图 {orphan_cleaned}"));
+    }
     if archived_history > 0 {
         summary.push_str(&format!("、旧版入历史 {archived_history}"));
     }
@@ -1520,11 +1723,18 @@ pub async fn sync_vault_s3(
         summary.push_str(&format!("、冲突副本 {conflicts}"));
     }
     summary.push_str(&format!("、跳过 {skipped}"));
+    if orphan_detected > 0 {
+        summary.push_str(&format!("（发现 {orphan_detected} 个孤儿图可清理）"));
+    }
 
     Ok(S3SyncReport {
         ok: true,
         uploaded,
         downloaded,
+        deleted_local,
+        deleted_remote,
+        orphan_detected,
+        orphan_cleaned,
         conflicts,
         skipped,
         summary,
@@ -1589,6 +1799,7 @@ mod tests {
             force_path_style: true,
             sync_ebook_files: false,
             conflict_strategy: SyncConflictStrategy::default(),
+            auto_clean_orphans: false,
         };
         let ep = validate_s3_config(&cfg_r2).unwrap();
         let t1 = resolve_s3_target(&ep, &cfg_r2, Some("DocRunBackups/中文 笔记.md"), &[]).unwrap();
@@ -1628,5 +1839,29 @@ mod tests {
         assert!(!should_backup_rel_path("notes/a.s3-conflict-1797850000.md", false));
         assert!(!should_backup_rel_path("notes/a.baidu-conflict-1797850000.md", false));
         assert!(should_backup_rel_path("notes/a.md", false));
+        assert!(should_backup_rel_path(".docrun/reader/rss_feeds.json", false));
+        assert!(should_backup_rel_path(".docrun/books/b1/progress.json", false));
+        assert!(should_backup_rel_path(".docrun/books/b1/source.epub", true));
+
+        // ETag match + size match must NOT trigger false `remote_changed` even with 60s clock skew
+        let prev = S3BackupRecord {
+            local_mtime: 1_700_000_000,
+            local_size: 42,
+            local_md5: "900150983cd24fb0d6963f7d28e17f72".into(),
+            remote_etag: "900150983cd24fb0d6963f7d28e17f72".into(),
+            remote_mtime: 1_700_000_000,
+        };
+        let same_etag_skewed_lm = S3ObjectInfo {
+            key: "DocRunVault/Welcome.md".into(),
+            size: 42,
+            etag: "900150983cd24fb0d6963f7d28e17f72".into(),
+            last_modified_unix: 1_700_000_060,
+        };
+        assert!(!s3_remote_changed(&prev, &same_etag_skewed_lm));
+        let diff_etag = S3ObjectInfo {
+            etag: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ..same_etag_skewed_lm
+        };
+        assert!(s3_remote_changed(&prev, &diff_etag));
     }
 }

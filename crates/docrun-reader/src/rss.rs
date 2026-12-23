@@ -610,6 +610,60 @@ pub fn parse_feed_xml(xml: &str, feed_url: &str) -> Result<ParsedFeed, ReaderErr
     })
 }
 
+/// Decode raw RSS/Atom/HTML HTTP response bytes respecting BOM, XML `encoding="..."`,
+/// HTTP `Content-Type` charset, and GB18030 fallback for legacy Chinese feeds.
+pub fn decode_feed_bytes(bytes: &[u8], content_type: Option<&str>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (decoded, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return decoded.into_owned();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (decoded, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return decoded.into_owned();
+    }
+
+    // XML prolog encoding="..." takes priority over generic HTTP headers (e.g. ZOL GB2312 RSS).
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+    let xml_enc_re =
+        Regex::new(r#"(?i)<\?xml\b[^>]*\bencoding\s*=\s*["']([^"'\s]+)["']"#).unwrap();
+    if let Some(cap) = xml_enc_re.captures(&head) {
+        let label = cap[1].trim();
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (decoded, _, _) = enc.decode(bytes);
+            return decoded.into_owned();
+        }
+    }
+
+    // Fall back to HTTP Content-Type charset=...
+    if let Some(ct) = content_type {
+        let ct_re = Regex::new(r#"(?i)\bcharset\s*=\s*["']?([^"';\s]+)"#).unwrap();
+        if let Some(cap) = ct_re.captures(ct) {
+            let label = cap[1].trim();
+            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                let (decoded, _, _) = enc.decode(bytes);
+                return decoded.into_owned();
+            }
+        }
+    }
+
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+
+    let (gb_decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+    if !had_errors {
+        return gb_decoded.into_owned();
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 async fn fetch_and_parse_feed(raw_url: &str) -> Result<ParsedFeed, ReaderError> {
     let parsed_url = validate_http_url(raw_url)?;
     let client = build_client()?;
@@ -625,12 +679,17 @@ async fn fetch_and_parse_feed(raw_url: &str) -> Result<ParsedFeed, ReaderError> 
         .await
         .map_err(|e| ReaderError::Http(e.to_string()))?;
 
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let final_url = resp.url().to_string();
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| ReaderError::Http(e.to_string()))?;
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let body = decode_feed_bytes(&bytes, content_type.as_deref());
 
     // Try direct RSS/Atom parse first
     if let Ok(feed) = parse_feed_xml(&body, &final_url) {
@@ -649,12 +708,17 @@ async fn fetch_and_parse_feed(raw_url: &str) -> Result<ParsedFeed, ReaderError> 
             .send()
             .await
             .map_err(|e| ReaderError::Http(e.to_string()))?;
+        let ct2 = resp2
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let final2 = resp2.url().to_string();
         let bytes2 = resp2
             .bytes()
             .await
             .map_err(|e| ReaderError::Http(e.to_string()))?;
-        let body2 = String::from_utf8_lossy(&bytes2).into_owned();
+        let body2 = decode_feed_bytes(&bytes2, ct2.as_deref());
         return parse_feed_xml(&body2, &final2);
     }
 
@@ -1234,5 +1298,27 @@ mod tests {
         // Clearing category to None
         let cleared = update_rss_feed(tmp.path(), "f1", None, Some(None)).unwrap();
         assert_eq!(cleared.feeds[0].category, None);
+    }
+
+    #[test]
+    fn test_decode_feed_bytes_gb2312_and_utf8_bom() {
+        // GB2312 XML prolog (like ZOL RSS) with generic application/xml header
+        let xml_utf8 = "<?xml version=\"1.0\" encoding=\"gb2312\"?><rss version=\"2.0\"><channel><title>中关村在线新闻</title><item><title>科技快讯</title><link>https://news.zol.com.cn/1.html</link><pubDate>2026-12-23 10:20:18</pubDate></item></channel></rss>";
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode(xml_utf8);
+        let decoded = decode_feed_bytes(&gb_bytes, Some("application/xml"));
+        let parsed = parse_feed_xml(&decoded, "https://rss.zol.com.cn/news.xml").unwrap();
+        assert_eq!(parsed.title, "中关村在线新闻");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].title, "科技快讯");
+        assert!(parsed.entries[0].published_unix > 1_700_000_000);
+
+        // UTF-8 BOM (like cnblogs Atom)
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(
+            r#"<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>博客园</title></feed>"#.as_bytes(),
+        );
+        let bom_decoded = decode_feed_bytes(&bom_bytes, Some("application/xml"));
+        let atom = parse_feed_xml(&bom_decoded, "https://feed.cnblogs.com/blog/sitehome/rss").unwrap();
+        assert_eq!(atom.title, "博客园");
     }
 }

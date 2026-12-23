@@ -1,8 +1,13 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use docrun_vault::record_note_revision;
+use docrun_reader::{
+    EbookAnnotation, EbookAnnotationsState, EbookBookmark, EbookProgressState,
+    HighlightAnnotation, RssFeed, RssItem, RssState, SavedArticle,
+};
+use docrun_vault::{clean_orphan_assets, find_orphan_assets, move_to_trash, record_note_revision};
 use serde::{Deserialize, Serialize};
 
 /// Conflict resolution strategy when both local and remote copies differ.
@@ -54,9 +59,522 @@ pub fn is_conflict_copy_path(rel: &str) -> bool {
 }
 
 /// Machine-generated metadata files under `.docrun/` (RSS cache, ebook progress/annotations, etc.)
-/// should always resolve cleanly by newest timestamp rather than generating `.conflict-*.json` clutter.
+/// should always resolve cleanly by smart JSON merge or newest timestamp rather than generating `.conflict-*.json` clutter.
 pub fn is_auto_merge_metadata_path(rel: &str) -> bool {
     rel.starts_with(".docrun/") && rel.to_ascii_lowercase().ends_with(".json")
+}
+
+/// Unified authoritative filter deciding which vault-relative POSIX paths participate in
+/// cloud sync and cloud backup across Baidu Netdisk, S3/R2, and WebDAV.
+pub fn should_sync_rel_path(rel: &str, sync_ebook_files: bool) -> bool {
+    if rel.is_empty() || is_conflict_copy_path(rel) {
+        return false;
+    }
+    let filename = rel.rsplit('/').next().unwrap_or(rel);
+    if filename.ends_with(".tmp") || filename.contains(".docrun.tmp.") {
+        return false;
+    }
+
+    if rel == ".git"
+        || rel.starts_with(".git/")
+        || rel.starts_with(".docrun/backups/")
+        || rel.starts_with(".docrun/trash/")
+        || rel.starts_with(".docrun/history/")
+        || rel.starts_with(".docrun/reader/images/")
+        || rel == ".docrun/index.db"
+        || rel == ".docrun/index.db-wal"
+        || rel == ".docrun/index.db-shm"
+        || rel == ".docrun/index.sqlite"
+        || rel == ".docrun/index.sqlite-wal"
+        || rel == ".docrun/index.sqlite-shm"
+        || rel == ".docrun/webdav_sync_state.json"
+        || rel == ".docrun/webdav_backup_state.json"
+        || rel == ".docrun/baidu_pan_sync_state.json"
+        || rel == ".docrun/baidu_pan_backup_state.json"
+        || rel == ".docrun/s3_sync_state.json"
+        || rel == ".docrun/s3_backup_state.json"
+    {
+        return false;
+    }
+
+    // Native bookshelf: `.docrun/books/<book_id>/...`
+    if let Some(rest) = rel.strip_prefix(".docrun/books/") {
+        if rest.starts_with('.') || rest.contains("/.") {
+            return false;
+        }
+        // Always sync reading progress & bookmarks/annotations
+        if rest.ends_with("/progress.json") || rest.ends_with("/annotations.json") {
+            return true;
+        }
+        // Full book sync (manifest, cover, source binary, extracted chapters for TXT/AZW3/MOBI)
+        if !sync_ebook_files {
+            return false;
+        }
+        return rest.ends_with("/manifest.json")
+            || rest.ends_with("/cover.jpg")
+            || rest.ends_with("/cover.jpeg")
+            || rest.ends_with("/cover.png")
+            || rest.ends_with("/cover.webp")
+            || rest.ends_with("/source.epub")
+            || rest.ends_with("/source.azw3")
+            || rest.ends_with("/source.mobi")
+            || rest.ends_with("/source.txt")
+            || rest.ends_with("/source.cbz")
+            || rest.ends_with("/source.pdf")
+            || (rest.contains("/chapters/") && rest.ends_with(".html"));
+    }
+
+    // Reader RSS subscriptions, saved clean web articles, and article highlights
+    if let Some(rest) = rel.strip_prefix(".docrun/reader/") {
+        if rest.starts_with("images/") || rest.starts_with('.') || rest.contains("/.") {
+            return false;
+        }
+        return rest == "rss_feeds.json"
+            || rest == "articles.json"
+            || (!rest.contains('/') && (rest.ends_with(".html") || rest.ends_with(".highlights.json")));
+    }
+
+    // Custom language runners
+    if rel.starts_with(".docrun/runners/") && rel.ends_with(".toml") {
+        return true;
+    }
+
+    if rel.starts_with(".docrun/") {
+        return false;
+    }
+
+    // Exclude any other hidden dot-files / dot-folders in the vault
+    if rel.split('/').any(|seg| seg.starts_with('.')) {
+        return false;
+    }
+
+    true
+}
+
+/// Guard against downloading orphan `progress.json` / `annotations.json` for books that do not
+/// exist locally when `sync_ebook_files` is turned off.
+pub fn should_download_book_rel_path(vault_root: &Path, rel: &str, sync_ebook_files: bool) -> bool {
+    if sync_ebook_files {
+        return true;
+    }
+    let Some(rest) = rel.strip_prefix(".docrun/books/") else {
+        return true;
+    };
+    let Some((book_id, _)) = rest.split_once('/') else {
+        return false;
+    };
+    vault_root
+        .join(".docrun")
+        .join("books")
+        .join(book_id)
+        .join("manifest.json")
+        .is_file()
+}
+
+/// 3-way sync action decided per file using `(local, remote, previous_baseline)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreeWayAction {
+    Skip,
+    UploadLocal,
+    DownloadRemote,
+    DeleteLocal,
+    DeleteRemote,
+    ResolveDiverged,
+}
+
+/// Safety guard: if a previously populated remote root suddenly reports 0 files while all
+/// previously synced files (3+) still exist locally, refuse to mass-delete the local vault.
+pub fn should_guard_remote_wipe(
+    remote_count: usize,
+    scoped_prev_count: usize,
+    local_matching_prev_count: usize,
+) -> bool {
+    remote_count == 0 && scoped_prev_count >= 3 && local_matching_prev_count == scoped_prev_count
+}
+
+/// Pure 3-way decision function for a single path.
+pub fn decide_three_way_action(
+    has_local: bool,
+    has_remote: bool,
+    has_prev: bool,
+    local_changed: bool,
+    remote_changed: bool,
+    guard_remote_wipe: bool,
+) -> ThreeWayAction {
+    match (has_local, has_remote) {
+        (true, false) => {
+            if has_prev && !guard_remote_wipe {
+                if local_changed {
+                    // Deleted on another device, but edited locally: preserve local edit
+                    ThreeWayAction::UploadLocal
+                } else {
+                    // Deleted on another device and untouched locally: propagate deletion
+                    ThreeWayAction::DeleteLocal
+                }
+            } else {
+                ThreeWayAction::UploadLocal
+            }
+        }
+        (false, true) => {
+            if has_prev {
+                if remote_changed {
+                    // Deleted locally, but edited on another device: restore remote edit
+                    ThreeWayAction::DownloadRemote
+                } else {
+                    // Deleted/renamed locally and untouched remotely: propagate deletion
+                    ThreeWayAction::DeleteRemote
+                }
+            } else {
+                ThreeWayAction::DownloadRemote
+            }
+        }
+        (true, true) => match (local_changed, remote_changed) {
+            (false, false) => ThreeWayAction::Skip,
+            (true, false) => ThreeWayAction::UploadLocal,
+            (false, true) => ThreeWayAction::DownloadRemote,
+            (true, true) => ThreeWayAction::ResolveDiverged,
+        },
+        (false, false) => ThreeWayAction::Skip,
+    }
+}
+
+/// Safely remove a locally synced file whose cloud counterpart was deleted on another device.
+/// Markdown notes are moved to `.docrun/trash/` (recoverable via Recycle Bin); internal/asset
+/// files are deleted directly and now-empty subdirectories are pruned cleanly.
+pub fn safe_delete_local_synced_file(vault_root: &Path, rel: &str) -> Result<bool, String> {
+    let full = vault_root.join(rel);
+    if !full.is_file() {
+        return Ok(false);
+    }
+
+    if !rel.starts_with(".docrun/") && rel.to_ascii_lowercase().ends_with(".md") {
+        move_to_trash(vault_root, rel)
+            .map_err(|e| format!("将远端已删除的笔记移入回收站失败 ({rel}): {e}"))?;
+    } else {
+        fs::remove_file(&full).map_err(|e| format!("删除本地同步文件失败 ({rel}): {e}"))?;
+    }
+
+    // Prune empty parent directories safely without touching protected roots
+    let protected: [&Path; 6] = [
+        vault_root,
+        &vault_root.join(".docrun"),
+        &vault_root.join(".docrun/books"),
+        &vault_root.join(".docrun/reader"),
+        &vault_root.join(".docrun/runners"),
+        &vault_root.join("assets"),
+    ];
+    let mut cur = full.parent().map(|p| p.to_path_buf());
+    while let Some(dir) = cur {
+        if protected.iter().any(|p| *p == dir.as_path()) || !dir.starts_with(vault_root) {
+            break;
+        }
+        let is_empty = fs::read_dir(&dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            break;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        cur = dir.parent().map(|p| p.to_path_buf());
+    }
+
+    Ok(true)
+}
+
+/// Smart semantic JSON merge for multi-device DocRun state files under `.docrun/` so concurrent
+/// reading/subscribing/annotating on two devices merges cleanly without losing either side's state.
+pub fn merge_docrun_metadata_json(
+    rel: &str,
+    local_bytes: &[u8],
+    remote_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if rel == ".docrun/reader/rss_feeds.json" {
+        return merge_rss_state_json(local_bytes, remote_bytes);
+    }
+    if rel.starts_with(".docrun/books/") && rel.ends_with("/progress.json") {
+        return merge_ebook_progress_json(local_bytes, remote_bytes);
+    }
+    if rel.starts_with(".docrun/books/") && rel.ends_with("/annotations.json") {
+        return merge_ebook_annotations_json(local_bytes, remote_bytes);
+    }
+    if rel == ".docrun/reader/articles.json" {
+        return merge_saved_articles_json(local_bytes, remote_bytes);
+    }
+    if rel.starts_with(".docrun/reader/") && rel.ends_with(".highlights.json") {
+        return merge_article_highlights_json(local_bytes, remote_bytes);
+    }
+    None
+}
+
+fn norm_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn merge_rss_state_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: RssState = serde_json::from_slice(local_bytes).ok()?;
+    let remote: RssState = serde_json::from_slice(remote_bytes).ok()?;
+
+    // 1. Merge feeds by normalized feed URL (remapping duplicate IDs for the same feed URL)
+    let mut feed_by_url: BTreeMap<String, RssFeed> = BTreeMap::new();
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+
+    for feed in local.feeds.into_iter().chain(remote.feeds.into_iter()) {
+        let url_key = norm_url_key(&feed.url);
+        let key = if url_key.is_empty() {
+            feed.id.clone()
+        } else {
+            url_key
+        };
+        if let Some(existing) = feed_by_url.get_mut(&key) {
+            let canonical_id = existing.id.clone();
+            if feed.id != canonical_id {
+                id_remap.insert(feed.id.clone(), canonical_id.clone());
+            }
+            if feed.last_fetched_unix > existing.last_fetched_unix {
+                let kept_category = feed.category.or_else(|| existing.category.clone());
+                let kept_title = if feed.title.trim().is_empty() {
+                    existing.title.clone()
+                } else {
+                    feed.title
+                };
+                existing.title = kept_title;
+                existing.site_url = feed.site_url.or_else(|| existing.site_url.clone());
+                existing.description = feed.description.or_else(|| existing.description.clone());
+                existing.category = kept_category;
+                existing.last_fetched_unix = feed.last_fetched_unix;
+                existing.last_error = feed.last_error;
+            } else if existing.category.is_none() && feed.category.is_some() {
+                existing.category = feed.category;
+            }
+        } else {
+            id_remap.insert(feed.id.clone(), feed.id.clone());
+            feed_by_url.insert(key, feed);
+        }
+    }
+
+    let valid_feed_ids: HashMap<String, String> = feed_by_url
+        .values()
+        .map(|f| (f.id.clone(), f.title.clone()))
+        .collect();
+
+    // 2. Merge items by (canonical_feed_id, normalized_link_or_id), OR-ing is_read & is_starred
+    let mut items_map: HashMap<(String, String), RssItem> = HashMap::new();
+    for mut item in local.items.into_iter().chain(remote.items.into_iter()) {
+        let canonical_feed_id = id_remap
+            .get(&item.feed_id)
+            .cloned()
+            .unwrap_or_else(|| item.feed_id.clone());
+        if !valid_feed_ids.contains_key(&canonical_feed_id) {
+            continue;
+        }
+        item.feed_id = canonical_feed_id.clone();
+        if let Some(ft) = valid_feed_ids.get(&canonical_feed_id) {
+            if item.feed_title.trim().is_empty() {
+                item.feed_title = ft.clone();
+            }
+        }
+        let dedup = if !item.link.trim().is_empty() {
+            norm_url_key(&item.link)
+        } else {
+            item.id.clone()
+        };
+        let key = (canonical_feed_id, dedup);
+        if let Some(existing) = items_map.get_mut(&key) {
+            existing.is_read = existing.is_read || item.is_read;
+            existing.is_starred = existing.is_starred || item.is_starred;
+            if item.published_unix > existing.published_unix {
+                existing.published_unix = item.published_unix;
+                if item.published.is_some() {
+                    existing.published = item.published;
+                }
+            }
+            let new_html_len = item.content_html.as_deref().map(str::len).unwrap_or(0);
+            let old_html_len = existing.content_html.as_deref().map(str::len).unwrap_or(0);
+            if new_html_len > old_html_len {
+                existing.content_html = item.content_html;
+            }
+            if item.summary.len() > existing.summary.len() {
+                existing.summary = item.summary;
+            }
+        } else {
+            items_map.insert(key, item);
+        }
+    }
+
+    let mut all_items: Vec<RssItem> = items_map.into_values().collect();
+    all_items.sort_by(|a, b| {
+        b.published_unix
+            .cmp(&a.published_unix)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    // Cap per-feed items to 120 (always keeping starred items)
+    let mut per_feed_count: HashMap<String, usize> = HashMap::new();
+    let mut kept_items = Vec::with_capacity(all_items.len());
+    for item in all_items {
+        let c = per_feed_count.entry(item.feed_id.clone()).or_insert(0);
+        if item.is_starred || *c < 120 {
+            *c += 1;
+            kept_items.push(item);
+        }
+    }
+
+    let mut unread_counts: HashMap<String, usize> = HashMap::new();
+    for item in &kept_items {
+        if !item.is_read {
+            *unread_counts.entry(item.feed_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut feeds: Vec<RssFeed> = feed_by_url
+        .into_values()
+        .map(|mut f| {
+            f.unread_count = unread_counts.get(&f.id).copied().unwrap_or(0);
+            f
+        })
+        .collect();
+    feeds.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.url.cmp(&b.url)));
+
+    let merged = RssState {
+        feeds,
+        items: kept_items,
+    };
+    serde_json::to_vec_pretty(&merged).ok()
+}
+
+fn merge_ebook_progress_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: EbookProgressState = serde_json::from_slice(local_bytes).ok()?;
+    let remote: EbookProgressState = serde_json::from_slice(remote_bytes).ok()?;
+
+    let mut winner = if remote.last_read_unix > local.last_read_unix {
+        remote.clone()
+    } else if local.last_read_unix > remote.last_read_unix {
+        local.clone()
+    } else if (remote.current_chapter, (remote.current_progress * 10000.0) as i64)
+        > (local.current_chapter, (local.current_progress * 10000.0) as i64)
+    {
+        remote.clone()
+    } else {
+        local.clone()
+    };
+    winner.reading_secs = local.reading_secs.max(remote.reading_secs);
+    serde_json::to_vec(&winner).ok()
+}
+
+fn merge_ebook_annotations_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: EbookAnnotationsState = serde_json::from_slice(local_bytes).ok()?;
+    let remote: EbookAnnotationsState = serde_json::from_slice(remote_bytes).ok()?;
+
+    let mut bm_map: HashMap<String, EbookBookmark> = HashMap::new();
+    for bm in local.bookmarks.into_iter().chain(remote.bookmarks.into_iter()) {
+        let key = if bm.id.trim().is_empty() {
+            format!("{}:{}", bm.chapter_index, bm.excerpt)
+        } else {
+            bm.id.clone()
+        };
+        bm_map
+            .entry(key)
+            .and_modify(|e| {
+                if bm.created_at_unix > e.created_at_unix {
+                    *e = bm.clone();
+                }
+            })
+            .or_insert(bm);
+    }
+    let mut bookmarks: Vec<EbookBookmark> = bm_map.into_values().collect();
+    bookmarks.sort_by(|a, b| {
+        b.created_at_unix
+            .cmp(&a.created_at_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut an_map: HashMap<String, EbookAnnotation> = HashMap::new();
+    for an in local.annotations.into_iter().chain(remote.annotations.into_iter()) {
+        let key = if an.id.trim().is_empty() {
+            format!("{}:{}", an.chapter_index, an.quote)
+        } else {
+            an.id.clone()
+        };
+        an_map
+            .entry(key)
+            .and_modify(|e| {
+                if an.created_at_unix > e.created_at_unix
+                    || (e.note.trim().is_empty() && !an.note.trim().is_empty())
+                {
+                    *e = an.clone();
+                }
+            })
+            .or_insert(an);
+    }
+    let mut annotations: Vec<EbookAnnotation> = an_map.into_values().collect();
+    annotations.sort_by(|a, b| {
+        b.created_at_unix
+            .cmp(&a.created_at_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    serde_json::to_vec_pretty(&EbookAnnotationsState {
+        bookmarks,
+        annotations,
+    })
+    .ok()
+}
+
+fn merge_saved_articles_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: Vec<SavedArticle> = serde_json::from_slice(local_bytes).ok()?;
+    let remote: Vec<SavedArticle> = serde_json::from_slice(remote_bytes).ok()?;
+
+    let mut by_key: HashMap<String, SavedArticle> = HashMap::new();
+    for art in local.into_iter().chain(remote.into_iter()) {
+        let key = if !art.id.trim().is_empty() {
+            art.id.clone()
+        } else {
+            norm_url_key(&art.source_url)
+        };
+        by_key
+            .entry(key)
+            .and_modify(|e| {
+                if art.saved_at_unix > e.saved_at_unix {
+                    *e = art.clone();
+                }
+            })
+            .or_insert(art);
+    }
+    let mut merged: Vec<SavedArticle> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.saved_at_unix
+            .cmp(&a.saved_at_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    serde_json::to_vec_pretty(&merged).ok()
+}
+
+fn merge_article_highlights_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: Vec<HighlightAnnotation> = serde_json::from_slice(local_bytes).ok()?;
+    let remote: Vec<HighlightAnnotation> = serde_json::from_slice(remote_bytes).ok()?;
+
+    let mut by_id: HashMap<String, HighlightAnnotation> = HashMap::new();
+    for hl in local.into_iter().chain(remote.into_iter()) {
+        by_id
+            .entry(hl.id.clone())
+            .and_modify(|e| {
+                if hl.created_at_unix > e.created_at_unix
+                    || (e.note.is_none() && hl.note.is_some())
+                {
+                    *e = hl.clone();
+                }
+            })
+            .or_insert(hl);
+    }
+    let mut merged: Vec<HighlightAnnotation> = by_id.into_values().collect();
+    merged.sort_by(|a, b| {
+        a.created_at_unix
+            .cmp(&b.created_at_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    serde_json::to_vec_pretty(&merged).ok()
 }
 
 /// Set a downloaded file's filesystem `mtime` to match the remote timestamp (`unix_secs`),
@@ -234,6 +752,90 @@ pub fn format_utc_backup_stamp(unix_secs: u64) -> String {
     format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}")
 }
 
+/// Summary of the post-sync orphan image/asset scan (runs ONLY after all remote/local notes are synced).
+#[derive(Debug, Clone, Default)]
+pub struct PostSyncOrphanSummary {
+    /// Purely unreferenced orphan files detected (excluding trash-only & freshly pasted grace-window files).
+    pub detected_count: usize,
+    pub detected_bytes: u64,
+    /// Relative paths cleaned locally when `auto_clean == true` (caller should also delete these remotely).
+    pub cleaned_rel_paths: Vec<String>,
+    pub cleaned_bytes: u64,
+}
+
+/// Format a byte count into a compact human-readable string (`512 B`, `42.5 KB`, `3.2 MB`).
+pub fn format_compact_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.2} MB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+/// Scan vault for orphan images/assets AFTER a completed sync pass (so all notes from both sides exist locally).
+/// - Always excludes files still referenced by `.docrun/trash/` (`in_trash_only == true`).
+/// - Applies `min_age_secs` grace period so an in-flight screenshot paste is never falsely flagged or deleted.
+/// - When `auto_clean == true`, removes those confirmed dead orphans locally and returns their paths so the
+///   sync provider can immediately delete them from the cloud in the same sync pass.
+pub fn evaluate_post_sync_orphans(
+    vault_root: &Path,
+    auto_clean: bool,
+    min_age_secs: u64,
+) -> PostSyncOrphanSummary {
+    let Ok(orphans) = find_orphan_assets(vault_root) else {
+        return PostSyncOrphanSummary::default();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let candidates: Vec<_> = orphans
+        .into_iter()
+        .filter(|o| {
+            !o.in_trash_only
+                && (min_age_secs == 0
+                    || o.modified_unix == 0
+                    || now.saturating_sub(o.modified_unix) >= min_age_secs)
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return PostSyncOrphanSummary::default();
+    }
+
+    if !auto_clean {
+        let detected_bytes: u64 = candidates.iter().map(|o| o.byte_size).sum();
+        return PostSyncOrphanSummary {
+            detected_count: candidates.len(),
+            detected_bytes,
+            cleaned_rel_paths: Vec::new(),
+            cleaned_bytes: 0,
+        };
+    }
+
+    let rels: Vec<String> = candidates.iter().map(|o| o.rel_path.clone()).collect();
+    match clean_orphan_assets(vault_root, &rels) {
+        Ok(res) => PostSyncOrphanSummary {
+            detected_count: 0,
+            detected_bytes: 0,
+            cleaned_rel_paths: rels,
+            cleaned_bytes: res.freed_bytes,
+        },
+        Err(_) => {
+            let detected_bytes: u64 = candidates.iter().map(|o| o.byte_size).sum();
+            PostSyncOrphanSummary {
+                detected_count: candidates.len(),
+                detected_bytes,
+                cleaned_rel_paths: Vec::new(),
+                cleaned_bytes: 0,
+            }
+        }
+    }
+}
+
 /// Format a Unix epoch timestamp (UTC) as AWS SigV4 `(amz_date, date_stamp)`
 /// e.g. `("20261221T143005Z", "20261221")`.
 pub fn format_utc_amz_date_and_stamp(unix_secs: u64) -> (String, String) {
@@ -317,9 +919,320 @@ mod tests {
         // Non-markdown metadata should not create markdown note history
         assert!(!archive_overwritten_markdown(
             &dir,
-            ".docrun/reader/rss.json",
+            ".docrun/reader/rss_feeds.json",
             b"{}"
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unified_should_sync_rel_path() {
+        // Notes, assets, runners
+        assert!(should_sync_rel_path("Welcome.md", false));
+        assert!(should_sync_rel_path("notes/rust/async.md", false));
+        assert!(should_sync_rel_path("assets/diagram.png", false));
+        assert!(should_sync_rel_path(".docrun/runners/lua.toml", false));
+
+        // Actual RSS, saved web articles & highlights paths
+        assert!(should_sync_rel_path(".docrun/reader/rss_feeds.json", false));
+        assert!(should_sync_rel_path(".docrun/reader/articles.json", false));
+        assert!(should_sync_rel_path(".docrun/reader/abc-123.html", false));
+        assert!(should_sync_rel_path(
+            ".docrun/reader/abc-123.highlights.json",
+            false
+        ));
+        assert!(!should_sync_rel_path(
+            ".docrun/reader/images/cached.png",
+            true
+        ));
+
+        // Actual bookshelf path (`.docrun/books/<id>/...`)
+        assert!(should_sync_rel_path(
+            ".docrun/books/book-1/progress.json",
+            false
+        ));
+        assert!(should_sync_rel_path(
+            ".docrun/books/book-1/annotations.json",
+            false
+        ));
+        assert!(!should_sync_rel_path(
+            ".docrun/books/book-1/manifest.json",
+            false
+        ));
+        assert!(!should_sync_rel_path(
+            ".docrun/books/book-1/source.epub",
+            false
+        ));
+        assert!(should_sync_rel_path(
+            ".docrun/books/book-1/manifest.json",
+            true
+        ));
+        assert!(should_sync_rel_path(
+            ".docrun/books/book-1/source.epub",
+            true
+        ));
+        assert!(should_sync_rel_path(
+            ".docrun/books/book-1/chapters/0001.html",
+            true
+        ));
+
+        // Excluded caches, state files, conflict copies, temp files
+        assert!(!should_sync_rel_path(".docrun/index.sqlite", true));
+        assert!(!should_sync_rel_path(".docrun/baidu_pan_sync_state.json", true));
+        assert!(!should_sync_rel_path(".docrun/s3_sync_state.json", true));
+        assert!(!should_sync_rel_path(".docrun/webdav_sync_state.json", true));
+        assert!(!should_sync_rel_path(".docrun/trash/abc/payload", true));
+        assert!(!should_sync_rel_path(".docrun/history/abc.json", true));
+        assert!(!should_sync_rel_path(".docrun/backups/snap.zip", true));
+        assert!(!should_sync_rel_path(
+            "notes/test.baidu-conflict-1797850123.md",
+            true
+        ));
+        assert!(!should_sync_rel_path(".docrun/reader/rss_feeds.json.tmp", true));
+        assert!(!should_sync_rel_path(".Welcome.md.docrun.tmp.123.1", true));
+        assert!(!should_sync_rel_path(".git/HEAD", true));
+    }
+
+    #[test]
+    fn test_three_way_decisions_and_wipe_guard() {
+        // Brand new local / remote
+        assert_eq!(
+            decide_three_way_action(true, false, false, true, false, false),
+            ThreeWayAction::UploadLocal
+        );
+        assert_eq!(
+            decide_three_way_action(false, true, false, false, true, false),
+            ThreeWayAction::DownloadRemote
+        );
+
+        // Local deleted, remote unchanged -> delete remote
+        assert_eq!(
+            decide_three_way_action(false, true, true, true, false, false),
+            ThreeWayAction::DeleteRemote
+        );
+        // Local deleted, remote modified -> restore remote so other device's edit isn't lost
+        assert_eq!(
+            decide_three_way_action(false, true, true, true, true, false),
+            ThreeWayAction::DownloadRemote
+        );
+
+        // Remote deleted, local unchanged -> delete local
+        assert_eq!(
+            decide_three_way_action(true, false, true, false, true, false),
+            ThreeWayAction::DeleteLocal
+        );
+        // Remote deleted, local modified -> keep & re-upload local
+        assert_eq!(
+            decide_three_way_action(true, false, true, true, true, false),
+            ThreeWayAction::UploadLocal
+        );
+        // Remote wipe guard active -> refuse to delete local, re-upload instead
+        assert_eq!(
+            decide_three_way_action(true, false, true, false, true, true),
+            ThreeWayAction::UploadLocal
+        );
+
+        assert!(should_guard_remote_wipe(0, 5, 5));
+        assert!(!should_guard_remote_wipe(1, 5, 4));
+        assert!(!should_guard_remote_wipe(0, 2, 2));
+    }
+
+    #[test]
+    fn test_safe_delete_local_moves_md_to_trash() {
+        let dir = std::env::temp_dir().join(format!(
+            "docrun-sync-del-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/note.md"), "# Bye").unwrap();
+
+        let removed = safe_delete_local_synced_file(&dir, "sub/note.md").unwrap();
+        assert!(removed);
+        assert!(!dir.join("sub/note.md").exists());
+        assert!(!dir.join("sub").exists()); // empty folder pruned
+        let trash = docrun_vault::list_trash_items(&dir).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].original_rel_path, "sub/note.md");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_smart_json_merge_rss_and_ebook_progress() {
+        let rss_a = RssState {
+            feeds: vec![RssFeed {
+                id: "f-local".into(),
+                url: "https://example.com/feed.xml".into(),
+                title: "Example".into(),
+                site_url: None,
+                description: None,
+                category: Some("Tech".into()),
+                last_fetched_unix: 100,
+                last_error: None,
+                unread_count: 1,
+            }],
+            items: vec![
+                RssItem {
+                    id: "i1".into(),
+                    feed_id: "f-local".into(),
+                    feed_title: "Example".into(),
+                    title: "Post 1".into(),
+                    link: "https://example.com/p1".into(),
+                    author: None,
+                    published: None,
+                    published_unix: 200,
+                    summary: "s1".into(),
+                    content_html: None,
+                    is_read: true,
+                    is_starred: false,
+                },
+                RssItem {
+                    id: "i2".into(),
+                    feed_id: "f-local".into(),
+                    feed_title: "Example".into(),
+                    title: "Post 2".into(),
+                    link: "https://example.com/p2".into(),
+                    author: None,
+                    published: None,
+                    published_unix: 190,
+                    summary: "s2".into(),
+                    content_html: None,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ],
+        };
+        let rss_b = RssState {
+            feeds: vec![
+                RssFeed {
+                    id: "f-remote".into(),
+                    url: "https://example.com/feed.xml/".into(),
+                    title: "Example Blog".into(),
+                    site_url: None,
+                    description: None,
+                    category: None,
+                    last_fetched_unix: 200,
+                    last_error: None,
+                    unread_count: 1,
+                },
+                RssFeed {
+                    id: "f-2".into(),
+                    url: "https://rust-lang.org/feed.xml".into(),
+                    title: "Rust".into(),
+                    site_url: None,
+                    description: None,
+                    category: None,
+                    last_fetched_unix: 150,
+                    last_error: None,
+                    unread_count: 0,
+                },
+            ],
+            items: vec![RssItem {
+                id: "i1-r".into(),
+                feed_id: "f-remote".into(),
+                feed_title: "Example Blog".into(),
+                title: "Post 1".into(),
+                link: "https://example.com/p1".into(),
+                author: None,
+                published: None,
+                published_unix: 200,
+                summary: "s1 longer".into(),
+                content_html: Some("<p>full</p>".into()),
+                is_read: false,
+                is_starred: true,
+            }],
+        };
+
+        let merged_bytes = merge_docrun_metadata_json(
+            ".docrun/reader/rss_feeds.json",
+            &serde_json::to_vec(&rss_a).unwrap(),
+            &serde_json::to_vec(&rss_b).unwrap(),
+        )
+        .unwrap();
+        let merged: RssState = serde_json::from_slice(&merged_bytes).unwrap();
+        assert_eq!(merged.feeds.len(), 2);
+        let p1 = merged.items.iter().find(|i| i.link == "https://example.com/p1").unwrap();
+        assert!(p1.is_read);
+        assert!(p1.is_starred);
+        assert_eq!(p1.content_html.as_deref(), Some("<p>full</p>"));
+
+        let prog_a = EbookProgressState {
+            book_id: "b1".into(),
+            current_chapter: 2,
+            current_progress: 0.4,
+            last_read_unix: 1000,
+            reading_secs: 900,
+        };
+        let prog_b = EbookProgressState {
+            book_id: "b1".into(),
+            current_chapter: 4,
+            current_progress: 0.7,
+            last_read_unix: 1200,
+            reading_secs: 600,
+        };
+        let merged_prog_bytes = merge_docrun_metadata_json(
+            ".docrun/books/b1/progress.json",
+            &serde_json::to_vec(&prog_a).unwrap(),
+            &serde_json::to_vec(&prog_b).unwrap(),
+        )
+        .unwrap();
+        let merged_prog: EbookProgressState = serde_json::from_slice(&merged_prog_bytes).unwrap();
+        assert_eq!(merged_prog.current_chapter, 4);
+        assert_eq!(merged_prog.reading_secs, 900);
+    }
+
+    #[test]
+    fn test_evaluate_post_sync_orphans_respects_trash_and_grace_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "docrun-sync-orphan-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join("clippings/assets/old-post")).unwrap();
+
+        let used = dir.join("assets/used.png");
+        let dead = dir.join("assets/dead.png");
+        let fresh = dir.join("assets/fresh.png");
+        let clip_dead = dir.join("clippings/assets/old-post/img-01.webp");
+        let trash_img = dir.join("assets/in-trash.png");
+
+        fs::write(&used, b"used-bytes").unwrap();
+        fs::write(&dead, b"dead-bytes-12345").unwrap();
+        fs::write(&fresh, b"fresh-paste").unwrap();
+        fs::write(&clip_dead, b"clip-dead").unwrap();
+        fs::write(&trash_img, b"trash-ref").unwrap();
+
+        // Age `dead`, `clip_dead`, and `trash_img` back 1 hour; keep `fresh` at current timestamp
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3600);
+        set_file_mtime_unix(&dead, old_ts);
+        set_file_mtime_unix(&clip_dead, old_ts);
+        set_file_mtime_unix(&trash_img, old_ts);
+
+        docrun_vault::write_note(&dir, "active.md", "![ok](assets/used.png)").unwrap();
+        docrun_vault::write_note(&dir, "trashed.md", "![t](assets/in-trash.png)").unwrap();
+        docrun_vault::move_to_trash(&dir, "trashed.md").unwrap();
+
+        // 1. Scan-only mode (`auto_clean = false`, 15s grace): detects only `dead` & `clip_dead`
+        let scan = evaluate_post_sync_orphans(&dir, false, 15);
+        assert_eq!(scan.detected_count, 2);
+        assert!(scan.cleaned_rel_paths.is_empty());
+        assert!(dead.exists());
+        assert!(clip_dead.exists());
+
+        // 2. Auto-clean mode (`auto_clean = true`, 15s grace): cleans dead orphans, spares fresh & trash-ref & used
+        let clean = evaluate_post_sync_orphans(&dir, true, 15);
+        assert_eq!(clean.detected_count, 0);
+        assert_eq!(clean.cleaned_rel_paths.len(), 2);
+        assert!(!dead.exists());
+        assert!(!clip_dead.exists());
+        assert!(used.exists());
+        assert!(fresh.exists());
+        assert!(trash_img.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

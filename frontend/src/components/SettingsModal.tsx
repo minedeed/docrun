@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   Check,
@@ -37,6 +37,7 @@ import {
   fetchRunners,
   listCustomRunners,
   listSystemFonts,
+  loadVaultAssetBlobUrl,
   onBaiduOAuthResult,
   openExternalUrl,
   saveCustomRunner,
@@ -117,7 +118,10 @@ type SettingsTab =
 interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
+  autoScanOrphansNonce?: number;
   onClose: () => void;
+  onBeforeSync?: () => Promise<void>;
+  onTriggerCloudSync?: () => Promise<void>;
   onVaultRestored: () => Promise<void>;
   onOpenCompanion: () => void;
   onShowToast: (msg: string) => void;
@@ -296,7 +300,10 @@ function loadSavedWebDavConfig(): WebDavConfig {
 export default function SettingsModal({
   open,
   initialTab = "general",
+  autoScanOrphansNonce = 0,
   onClose,
+  onBeforeSync,
+  onTriggerCloudSync,
   onVaultRestored,
   onOpenCompanion,
   onShowToast,
@@ -358,6 +365,13 @@ export default function SettingsModal({
   // Orphan assets cleanup & batch export state
   const [orphanAssets, setOrphanAssets] = useState<OrphanAssetInfo[] | null>(null);
   const [orphanBusy, setOrphanBusy] = useState(false);
+  const [orphanSelected, setOrphanSelected] = useState<Set<string>>(new Set());
+  const [orphanConfirmMode, setOrphanConfirmMode] = useState<
+    null | "local" | "sync"
+  >(null);
+  const [orphanThumbs, setOrphanThumbs] = useState<Record<string, string>>({});
+  const orphanThumbsRef = useRef<Record<string, string>>({});
+  const lastAutoScanNonceRef = useRef(0);
   const [bundleExportBusy, setBundleExportBusy] = useState(false);
 
   // Custom Runner TOML manager state
@@ -515,17 +529,29 @@ export default function SettingsModal({
     setS3Busy(true);
     setS3Log(null);
     try {
+      await onBeforeSync?.();
       const report = await vaultS3Sync(
         {
           ...s3Config,
           conflict_strategy: settings.syncConflictStrategy,
+          auto_clean_orphans: settings.autoCleanOrphansOnSync,
         },
         settings.s3SyncPrefix || "DocRunVault"
       );
       const logLines = [report.summary, ...report.details].join("\n");
       setS3Log(logLines);
-      if (report.downloaded > 0 || report.conflicts > 0) {
+      if (
+        report.downloaded > 0 ||
+        report.conflicts > 0 ||
+        (report.deleted_local ?? 0) > 0
+      ) {
         await onVaultRestored();
+      }
+      if ((report.orphan_detected ?? 0) > 0) {
+        void handleScanOrphans();
+      } else if ((report.orphan_cleaned ?? 0) > 0) {
+        setOrphanAssets([]);
+        setOrphanSelected(new Set());
       }
       onShowToast(report.summary);
     } catch (err) {
@@ -553,14 +579,26 @@ export default function SettingsModal({
     setWebdavBusy(true);
     setWebdavLog(null);
     try {
+      await onBeforeSync?.();
       const report = await vaultWebdavSync({
         ...webdavConfig,
         conflict_strategy: settings.syncConflictStrategy,
+        auto_clean_orphans: settings.autoCleanOrphansOnSync,
       });
       const logLines = [report.summary, ...report.details].join("\n");
       setWebdavLog(logLines);
-      if (report.downloaded > 0 || report.conflicts > 0) {
+      if (
+        report.downloaded > 0 ||
+        report.conflicts > 0 ||
+        (report.deleted_local ?? 0) > 0
+      ) {
         await onVaultRestored();
+      }
+      if ((report.orphan_detected ?? 0) > 0) {
+        void handleScanOrphans();
+      } else if ((report.orphan_cleaned ?? 0) > 0) {
+        setOrphanAssets([]);
+        setOrphanSelected(new Set());
       }
       onShowToast(report.summary);
     } catch (err) {
@@ -912,9 +950,11 @@ export default function SettingsModal({
     setBaiduBusy(true);
     setBaiduLog(null);
     try {
+      await onBeforeSync?.();
       const report = await vaultBaiduSync({
         ...baiduConfig,
         conflict_strategy: settings.syncConflictStrategy,
+        auto_clean_orphans: settings.autoCleanOrphansOnSync,
       });
       if (report.refreshed_token) {
         updateBaiduField({
@@ -926,8 +966,18 @@ export default function SettingsModal({
       }
       const logLines = [report.summary, ...report.details].join("\n");
       setBaiduLog(logLines);
-      if (report.downloaded > 0 || report.conflicts > 0) {
+      if (
+        report.downloaded > 0 ||
+        report.conflicts > 0 ||
+        (report.deleted_local ?? 0) > 0
+      ) {
         await onVaultRestored();
+      }
+      if ((report.orphan_detected ?? 0) > 0) {
+        void handleScanOrphans();
+      } else if ((report.orphan_cleaned ?? 0) > 0) {
+        setOrphanAssets([]);
+        setOrphanSelected(new Set());
       }
       onShowToast(report.summary);
     } catch (err) {
@@ -1135,41 +1185,113 @@ export default function SettingsModal({
     }
   };
 
-  const handleScanOrphans = async () => {
+  const revokeAllOrphanThumbs = useCallback(() => {
+    for (const url of Object.values(orphanThumbsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
+    orphanThumbsRef.current = {};
+    setOrphanThumbs({});
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      revokeAllOrphanThumbs();
+      setOrphanConfirmMode(null);
+    }
+    return () => {
+      revokeAllOrphanThumbs();
+    };
+  }, [open, revokeAllOrphanThumbs]);
+
+  const handleScanOrphans = useCallback(async () => {
     setOrphanBusy(true);
+    setOrphanConfirmMode(null);
+    revokeAllOrphanThumbs();
     try {
       const items = await vaultFindOrphanAssets();
       setOrphanAssets(items);
+      // Auto-select purely unreferenced orphans; leave trash-only items unchecked for safety
+      const initialSel = new Set(
+        items.filter((a) => !a.in_trash_only).map((a) => a.rel_path)
+      );
+      setOrphanSelected(initialSel);
+      const deadCount = items.filter((a) => !a.in_trash_only).length;
+      const trashCount = items.length - deadCount;
       onShowToast(
         items.length === 0
-          ? "扫描完成，assets/ 目录非常干净，没有孤立附件"
-          : `发现 ${items.length} 个未被任何笔记引用的孤立附件`
+          ? "扫描完成，没有发现未引用的孤儿图片或附件"
+          : trashCount > 0
+            ? `发现 ${items.length} 个孤儿文件（彻底孤立 ${deadCount}，仅回收站引用 ${trashCount}）`
+            : `发现 ${items.length} 个未被任何笔记引用的孤儿图片/附件`
+      );
+      // Lazily load image thumbnails for up to 60 items so users can visually verify
+      const imageItems = items
+        .filter(
+          (a) =>
+            a.is_image ||
+            /\.(png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i.test(a.rel_path)
+        )
+        .slice(0, 60);
+      void Promise.all(
+        imageItems.map(async (item) => {
+          const url = await loadVaultAssetBlobUrl(item.rel_path);
+          if (!url) return;
+          orphanThumbsRef.current[item.rel_path] = url;
+          setOrphanThumbs((prev) => ({ ...prev, [item.rel_path]: url }));
+        })
       );
     } catch (err) {
       onShowToast(`扫描失败：${String(err)}`);
     } finally {
       setOrphanBusy(false);
     }
-  };
+  }, [onShowToast, revokeAllOrphanThumbs]);
 
-  const handleCleanOrphans = async () => {
-    if (!orphanAssets || orphanAssets.length === 0) return;
+  useEffect(() => {
     if (
-      !window.confirm(
-        `确定永久删除这 ${orphanAssets.length} 个未被引用的附件文件吗？`
-      )
+      open &&
+      autoScanOrphansNonce > 0 &&
+      autoScanOrphansNonce !== lastAutoScanNonceRef.current
     ) {
-      return;
+      lastAutoScanNonceRef.current = autoScanOrphansNonce;
+      void handleScanOrphans();
     }
+  }, [open, autoScanOrphansNonce, handleScanOrphans]);
+
+  const handleCleanOrphans = async (andSyncCloud: boolean) => {
+    if (!orphanAssets || orphanSelected.size === 0) return;
+    const targets = orphanAssets
+      .filter((a) => orphanSelected.has(a.rel_path))
+      .map((a) => a.rel_path);
+    if (targets.length === 0) return;
+
     setOrphanBusy(true);
+    setOrphanConfirmMode(null);
     try {
-      const res = await vaultCleanOrphanAssets(
-        orphanAssets.map((a) => a.rel_path)
+      const res = await vaultCleanOrphanAssets(targets);
+      const removedSet = new Set(targets);
+      for (const p of targets) {
+        const url = orphanThumbsRef.current[p];
+        if (url) {
+          URL.revokeObjectURL(url);
+          delete orphanThumbsRef.current[p];
+        }
+      }
+      setOrphanThumbs({ ...orphanThumbsRef.current });
+      setOrphanAssets((prev) =>
+        prev ? prev.filter((a) => !removedSet.has(a.rel_path)) : []
       );
-      setOrphanAssets([]);
+      setOrphanSelected((prev) => {
+        const next = new Set(prev);
+        for (const p of targets) next.delete(p);
+        return next;
+      });
       onShowToast(
-        `已清理 ${res.deleted_count} 个孤立附件，释放 ${formatBytes(res.freed_bytes)}`
+        `已清理 ${res.deleted_count} 个孤儿图片/附件，释放 ${formatBytes(res.freed_bytes)}`
       );
+      if (andSyncCloud && onTriggerCloudSync) {
+        await onTriggerCloudSync();
+      }
     } catch (err) {
       onShowToast(`清理失败：${String(err)}`);
     } finally {
@@ -2462,56 +2584,145 @@ export default function SettingsModal({
                     </div>
                   )}
 
-                  {/* Conflict / Version Strategy (applies to Baidu Netdisk, WebDAV & S3) */}
-                  {(settings.syncProvider === "baidu" ||
-                    settings.syncProvider === "webdav" ||
-                    settings.syncProvider === "s3") && (
-                    <div className="flex flex-col gap-2 rounded-lg border border-slate-800/80 bg-slate-950/45 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-medium text-slate-200">
-                          {isEn ? "Version Conflict Strategy" : "双端版本冲突策略"}
+                  {/* Conflict / Version Strategy + Auto-Sync Schedule */}
+                  {settings.syncProvider !== "none" && (
+                    <div className="space-y-2.5 rounded-lg border border-slate-800/80 bg-slate-950/45 px-3 py-2.5">
+                      {(settings.syncProvider === "baidu" ||
+                        settings.syncProvider === "webdav" ||
+                        settings.syncProvider === "s3") && (
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-slate-200">
+                              {isEn ? "Version Conflict Strategy" : "双端版本冲突策略"}
+                            </div>
+                            <p className="mt-0.5 text-[10px] leading-relaxed text-slate-400">
+                              {settings.syncConflictStrategy === "newest_wins"
+                                ? isEn
+                                  ? "Newer timestamp wins (RSS/ebook progress merges automatically); deletions propagate safely (notes move to Trash) and overwritten notes archive to History."
+                                  : "按最新修改时间自动更新（RSS/阅读进度与批注智能合并），删除与重命名双向同步（笔记安全移入回收站），旧版自动存入「历史版本」。"
+                                : isEn
+                                  ? "Keeps a .conflict copy alongside the note when both sides diverge (internal JSON metadata still merges automatically)."
+                                  : "双端同时修改同一篇笔记时额外保存 conflict 副本供手动对比（RSS / 阅读进度与批注仍自动智能合并）。"}
+                            </p>
+                          </div>
+                          <div className="inline-flex shrink-0 self-start rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px] sm:self-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateSettings({
+                                  syncConflictStrategy: "newest_wins",
+                                })
+                              }
+                              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                                settings.syncConflictStrategy === "newest_wins"
+                                  ? "bg-sky-500/20 text-sky-300"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {isEn ? "Newest Wins" : "按最新时间覆盖"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateSettings({
+                                  syncConflictStrategy: "keep_conflict",
+                                })
+                              }
+                              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                                settings.syncConflictStrategy === "keep_conflict"
+                                  ? "bg-sky-500/20 text-sky-300"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {isEn ? "Keep Copy" : "保留冲突副本"}
+                            </button>
+                          </div>
                         </div>
-                        <p className="mt-0.5 text-[10px] leading-relaxed text-slate-400">
-                          {settings.syncConflictStrategy === "newest_wins"
-                            ? isEn
-                              ? "Newer timestamp automatically wins (no conflict clutter); superseded Markdown notes are safely archived to local History."
-                              : "按文件最新修改时间自动更新，不产生 conflict 文件；被覆盖的 Markdown 旧版自动归档进本机「历史版本」随时可找回。"
-                            : isEn
-                              ? "Keeps a .conflict copy alongside the note when both sides diverge (internal JSON metadata still updates by timestamp)."
-                              : "双端同时修改同一篇笔记时额外保存一份 conflict 副本供手动对比（RSS / 阅读进度等元数据仍按最新时间自动更新）。"}
-                        </p>
-                      </div>
-                      <div className="inline-flex shrink-0 self-start rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px] sm:self-center">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateSettings({
-                              syncConflictStrategy: "newest_wins",
-                            })
-                          }
-                          className={`rounded-md px-2.5 py-1 font-medium transition ${
-                            settings.syncConflictStrategy === "newest_wins"
-                              ? "bg-sky-500/20 text-sky-300"
-                              : "text-slate-400 hover:text-slate-200"
-                          }`}
-                        >
-                          {isEn ? "Newest Wins" : "按最新时间覆盖"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateSettings({
-                              syncConflictStrategy: "keep_conflict",
-                            })
-                          }
-                          className={`rounded-md px-2.5 py-1 font-medium transition ${
-                            settings.syncConflictStrategy === "keep_conflict"
-                              ? "bg-sky-500/20 text-sky-300"
-                              : "text-slate-400 hover:text-slate-200"
-                          }`}
-                        >
-                          {isEn ? "Keep Copy" : "保留冲突副本"}
-                        </button>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={settings.autoSyncOnOpen}
+                              onChange={(e) =>
+                                updateSettings({ autoSyncOnOpen: e.target.checked })
+                              }
+                              className="h-3.5 w-3.5 accent-sky-500"
+                            />
+                            <span>{isEn ? "Auto-sync on launch" : "打开应用自动同步"}</span>
+                          </label>
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={settings.autoSyncAfterSave}
+                              onChange={(e) =>
+                                updateSettings({
+                                  autoSyncAfterSave: e.target.checked,
+                                })
+                              }
+                              className="h-3.5 w-3.5 accent-sky-500"
+                            />
+                            <span>{isEn ? "Auto-sync after save" : "保存后静默同步"}</span>
+                          </label>
+                          {(settings.syncProvider === "baidu" ||
+                            settings.syncProvider === "webdav" ||
+                            settings.syncProvider === "s3") && (
+                            <label
+                              className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300"
+                              title={
+                                isEn
+                                  ? "Every sync automatically scans for unreferenced orphan images after syncing notes. Enable this to auto-delete confirmed dead orphans locally and on the cloud (trash-referenced & freshly pasted images are always protected)."
+                                  : "每次同步完成后都会自动扫描孤儿图片；关闭本项时仅扫描提醒不删除，开启后将自动清理彻底孤立图片并同步从云端删除（回收站引用与刚粘贴的图片始终受保护）。"
+                              }
+                            >
+                              <input
+                                type="checkbox"
+                                checked={settings.autoCleanOrphansOnSync}
+                                onChange={(e) =>
+                                  updateSettings({
+                                    autoCleanOrphansOnSync: e.target.checked,
+                                  })
+                                }
+                                className="h-3.5 w-3.5 accent-amber-500"
+                              />
+                              <span>
+                                {isEn
+                                  ? "Auto-clean dead orphans on sync"
+                                  : "同步时自动清理孤儿图片（含云端）"}
+                              </span>
+                            </label>
+                          )}
+                        </div>
+                        <div className="inline-flex items-center gap-1.5 text-slate-400">
+                          <span className="text-[10px]">
+                            {isEn ? "Background interval:" : "定时同步："}
+                          </span>
+                          <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[10px]">
+                            {[
+                              { mins: 0, label: isEn ? "Off" : "关闭" },
+                              { mins: 5, label: "5m" },
+                              { mins: 10, label: "10m" },
+                              { mins: 30, label: "30m" },
+                            ].map((item) => (
+                              <button
+                                key={item.mins}
+                                type="button"
+                                onClick={() =>
+                                  updateSettings({ autoSyncIntervalMins: item.mins })
+                                }
+                                className={`rounded px-2 py-0.5 font-medium transition ${
+                                  settings.autoSyncIntervalMins === item.mins
+                                    ? "bg-sky-500/20 text-sky-300"
+                                    : "text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                {item.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -2994,28 +3205,43 @@ export default function SettingsModal({
                           className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
                         />
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
-                          onClick={() => void handleWebdavSync()}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 font-medium text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
-                        >
-                          {webdavBusy ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <RefreshCw className="h-3.5 w-3.5" />
-                          )}
-                          <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
-                          onClick={() => void handleWebdavTest()}
-                          className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-                        >
-                          {isEn ? "Test Connection" : "测试连接"}
-                        </button>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                            onClick={() => void handleWebdavSync()}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 font-medium text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
+                          >
+                            {webdavBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
+                            <span>{isEn ? "Sync Now" : "立即双向同步"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={webdavBusy || !webdavConfig.endpoint_url.trim()}
+                            onClick={() => void handleWebdavTest()}
+                            className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                          >
+                            {isEn ? "Test Connection" : "测试连接"}
+                          </button>
+                        </div>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(webdavConfig.sync_ebook_files)}
+                            onChange={(e) =>
+                              updateWebdavField({
+                                sync_ebook_files: e.target.checked,
+                              })
+                            }
+                            className="h-3.5 w-3.5 accent-sky-500"
+                          />
+                          <span>同步电子书原文件</span>
+                        </label>
                       </div>
                       {webdavLog && (
                         <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
@@ -3350,6 +3576,211 @@ export default function SettingsModal({
                       {isEn ? "Open Multi-Backup →" : "前往多端备份 →"}
                     </button>
                   </div>
+                </section>
+
+                {/* Orphan Images & Unused Assets Cleanup (Sync-Aware) */}
+                <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-semibold text-slate-100">
+                        <ImageOff className="h-4 w-4 text-amber-400" />
+                        <span>
+                          {isEn
+                            ? "Orphan Images & Unused Assets"
+                            : "孤儿图片与未引用附件清理"}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[10px] text-slate-400">
+                        {isEn
+                          ? "Scans assets/, clippings/assets/, and standalone vault images not referenced by any active note. Cleaning + syncing also deletes them from the cloud."
+                          : "扫描 assets/、clippings/assets/ 及所有子目录中未被任何笔记引用的图片与附件；清理后可一键同步删除云端对应残留。"}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={orphanBusy}
+                      onClick={() => void handleScanOrphans()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {orphanBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Search className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isEn ? "Scan Orphan Images" : "扫描孤儿图片"}</span>
+                    </button>
+                  </div>
+
+                  {orphanAssets !== null && (
+                    <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-[11px]">
+                      {orphanAssets.length === 0 ? (
+                        <div className="text-emerald-300">
+                          ✓ 笔记库非常干净，未发现任何孤儿图片或未引用附件。
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-amber-300">
+                              发现 {orphanAssets.length} 个未引用文件（已选{" "}
+                              {orphanSelected.size} 个，共{" "}
+                              {formatBytes(
+                                orphanAssets
+                                  .filter((a) => orphanSelected.has(a.rel_path))
+                                  .reduce((acc, a) => acc + a.byte_size, 0)
+                              )}
+                              ）
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOrphanSelected(
+                                    new Set(
+                                      orphanAssets
+                                        .filter((a) => !a.in_trash_only)
+                                        .map((a) => a.rel_path)
+                                    )
+                                  )
+                                }
+                                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                              >
+                                仅选彻底孤立
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOrphanSelected(
+                                    orphanSelected.size === orphanAssets.length
+                                      ? new Set()
+                                      : new Set(orphanAssets.map((a) => a.rel_path))
+                                  )
+                                }
+                                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                              >
+                                {orphanSelected.size === orphanAssets.length
+                                  ? "取消全选"
+                                  : "全选"}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                            {orphanAssets.map((a) => {
+                              const checked = orphanSelected.has(a.rel_path);
+                              const thumb = orphanThumbs[a.rel_path];
+                              return (
+                                <label
+                                  key={a.rel_path}
+                                  className={`flex cursor-pointer items-center gap-2.5 rounded-md border px-2 py-1.5 transition ${
+                                    checked
+                                      ? "border-amber-500/35 bg-amber-500/5"
+                                      : "border-slate-800/80 bg-slate-900/40 opacity-75"
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      setOrphanConfirmMode(null);
+                                      setOrphanSelected((prev) => {
+                                        const next = new Set(prev);
+                                        if (e.target.checked) next.add(a.rel_path);
+                                        else next.delete(a.rel_path);
+                                        return next;
+                                      });
+                                    }}
+                                    className="h-3.5 w-3.5 shrink-0 accent-amber-500"
+                                  />
+                                  {thumb ? (
+                                    <img
+                                      src={thumb}
+                                      alt=""
+                                      className="h-9 w-9 shrink-0 rounded border border-slate-700/70 bg-slate-900 object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded border border-slate-800 bg-slate-900 text-slate-500">
+                                      <ImageOff className="h-3.5 w-3.5" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate font-mono text-[11px] text-slate-200">
+                                      {a.rel_path}
+                                    </div>
+                                    <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-500">
+                                      <span>{formatBytes(a.byte_size)}</span>
+                                      {a.in_trash_only && (
+                                        <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[9px] text-amber-300">
+                                          仅回收站笔记引用
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-800/80 pt-2">
+                            {orphanConfirmMode ? (
+                              <>
+                                <span className="mr-auto text-[11px] text-rose-300">
+                                  {orphanConfirmMode === "sync"
+                                    ? `确认永久删除这 ${orphanSelected.size} 个本地文件并同步删除云端？`
+                                    : `确认永久删除这 ${orphanSelected.size} 个本地文件？`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setOrphanConfirmMode(null)}
+                                  className="rounded-md border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={orphanBusy}
+                                  onClick={() =>
+                                    void handleCleanOrphans(
+                                      orphanConfirmMode === "sync"
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>确认永久删除</span>
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={orphanBusy || orphanSelected.size === 0}
+                                  onClick={() => setOrphanConfirmMode("local")}
+                                  className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2.5 py-1 text-rose-300 ring-1 ring-rose-500/35 hover:bg-rose-500/25 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>仅清理本地 ({orphanSelected.size})</span>
+                                </button>
+                                {settings.syncProvider !== "none" &&
+                                  onTriggerCloudSync && (
+                                    <button
+                                      type="button"
+                                      disabled={orphanBusy || orphanSelected.size === 0}
+                                      onClick={() => setOrphanConfirmMode("sync")}
+                                      className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                                    >
+                                      <RefreshCw className="h-3 w-3" />
+                                      <span>
+                                        清理并同步云端 ({orphanSelected.size})
+                                      </span>
+                                    </button>
+                                  )}
+                              </>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </section>
               </div>
             )}
@@ -4118,27 +4549,62 @@ export default function SettingsModal({
                     <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-[11px]">
                       {orphanAssets.length === 0 ? (
                         <div className="text-emerald-300">
-                          ✓ 所有 assets/ 中的附件均已被笔记引用，无需清理。
+                          ✓ 所有 assets/ 及子目录图片均已被笔记引用，无需清理。
                         </div>
                       ) : (
                         <>
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-amber-300">
-                              发现 {orphanAssets.length} 个未引用附件（共{" "}
+                              发现 {orphanAssets.length} 个未引用图片/附件（已选{" "}
+                              {orphanSelected.size} 个，共{" "}
                               {formatBytes(
-                                orphanAssets.reduce((acc, a) => acc + a.byte_size, 0)
+                                orphanAssets
+                                  .filter((a) => orphanSelected.has(a.rel_path))
+                                  .reduce((acc, a) => acc + a.byte_size, 0)
                               )}
                               ）
                             </span>
-                            <button
-                              type="button"
-                              disabled={orphanBusy}
-                              onClick={() => void handleCleanOrphans()}
-                              className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>一键清理全部</span>
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                              {orphanConfirmMode === "local" ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOrphanConfirmMode(null)}
+                                    className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={orphanBusy}
+                                    onClick={() => void handleCleanOrphans(false)}
+                                    className="inline-flex items-center gap-1 rounded bg-rose-600 px-2 py-0.5 text-white hover:bg-rose-500"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>确认删除</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setTab("sync")}
+                                    className="rounded border border-slate-700 px-2 py-0.5 text-sky-300 hover:bg-slate-800"
+                                  >
+                                    预览与云端清理 →
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={orphanBusy || orphanSelected.size === 0}
+                                    onClick={() => setOrphanConfirmMode("local")}
+                                    className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-1 text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30 disabled:opacity-40"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>清理选中 ({orphanSelected.size})</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
                           <div className="max-h-28 space-y-1 overflow-y-auto font-mono text-[10px] text-slate-400">
                             {orphanAssets.map((a) => (
@@ -4146,7 +4612,10 @@ export default function SettingsModal({
                                 key={a.rel_path}
                                 className="flex items-center justify-between gap-2"
                               >
-                                <span className="truncate">{a.rel_path}</span>
+                                <span className="truncate">
+                                  {a.rel_path}
+                                  {a.in_trash_only ? " [仅回收站引用]" : ""}
+                                </span>
                                 <span className="shrink-0">
                                   {formatBytes(a.byte_size)}
                                 </span>

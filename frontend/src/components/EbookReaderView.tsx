@@ -358,6 +358,7 @@ mark.docrun-book-hl {
   border-radius: 3px;
   padding: 0 2px;
   color: inherit;
+  cursor: pointer;
 }
 mark.docrun-book-hl-amber { background: ${isDark ? "rgba(251,191,36,0.28)" : "rgba(251,191,36,0.38)"}; }
 mark.docrun-book-hl-sky { background: ${isDark ? "rgba(56,189,248,0.28)" : "rgba(56,189,248,0.32)"}; }
@@ -544,8 +545,10 @@ interface EbookScrollChapterBlockProps {
     x: number,
     y: number,
     chapterTitle: string,
-    selectedText: string
+    selectedText: string,
+    clickedAnnId?: string | null
   ) => void;
+  onClickBookAnnotation: (annId: string, rect: DOMRect) => void;
 }
 
 /**
@@ -567,6 +570,7 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
   onRegisterBlock,
   onInternalHref,
   onChapterContextMenu,
+  onClickBookAnnotation,
 }: EbookScrollChapterBlockProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -575,6 +579,8 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
   onInternalHrefRef.current = onInternalHref;
   const onChapterContextMenuRef = useRef(onChapterContextMenu);
   onChapterContextMenuRef.current = onChapterContextMenu;
+  const onClickBookAnnotationRef = useRef(onClickBookAnnotation);
+  onClickBookAnnotationRef.current = onClickBookAnnotation;
 
   const pal = THEME_BOOK_COLORS[theme] ?? THEME_BOOK_COLORS.light;
 
@@ -625,6 +631,25 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
 
     const onShadowClick = (e: Event) => {
       const target = e.target as HTMLElement | null;
+      const markEl = target?.closest?.("mark[data-ebook-ann-id]") as HTMLElement | null;
+      if (markEl) {
+        const sRoot = shadow as ShadowRoot & {
+          getSelection?: () => Selection | null;
+        };
+        const sel =
+          sRoot.getSelection?.()?.toString().trim() ||
+          window.getSelection()?.toString().trim() ||
+          "";
+        if (!sel) {
+          const annId = markEl.getAttribute("data-ebook-ann-id");
+          if (annId) {
+            e.preventDefault();
+            e.stopPropagation();
+            onClickBookAnnotationRef.current(annId, markEl.getBoundingClientRect());
+            return;
+          }
+        }
+      }
       const anchor = target?.closest?.("a");
       if (!anchor) return;
       const ebookHref = anchor.getAttribute("data-ebook-href");
@@ -654,6 +679,10 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
       const me = e as MouseEvent;
       me.preventDefault();
       me.stopPropagation();
+      const target = me.target as HTMLElement | null;
+      const clickedAnnId =
+        target?.closest?.("mark[data-ebook-ann-id]")?.getAttribute("data-ebook-ann-id") ??
+        null;
       const sRoot = shadow as ShadowRoot & {
         getSelection?: () => Selection | null;
       };
@@ -665,7 +694,8 @@ const EbookScrollChapterBlock = memo(function EbookScrollChapterBlock({
         me.clientX,
         me.clientY,
         chapter.title,
-        sel.slice(0, 1200)
+        sel.slice(0, 1200),
+        clickedAnnId
       );
     };
     shadow.addEventListener("contextmenu", onShadowContextMenu);
@@ -1654,6 +1684,25 @@ export default function EbookReaderView({
 
     const onShadowClick = (e: Event) => {
       const target = e.target as HTMLElement | null;
+      const markEl = target?.closest?.("mark[data-ebook-ann-id]") as HTMLElement | null;
+      if (markEl) {
+        const sRoot = shadow as ShadowRoot & {
+          getSelection?: () => Selection | null;
+        };
+        const sel =
+          sRoot.getSelection?.()?.toString().trim() ||
+          window.getSelection()?.toString().trim() ||
+          "";
+        if (!sel) {
+          const annId = markEl.getAttribute("data-ebook-ann-id");
+          if (annId) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleClickBookAnnotationRef.current(annId, markEl.getBoundingClientRect());
+            return;
+          }
+        }
+      }
       const anchor = target?.closest?.("a");
       if (!anchor) return;
       const ebookHref = anchor.getAttribute("data-ebook-href");
@@ -1674,6 +1723,10 @@ export default function EbookReaderView({
       const me = e as MouseEvent;
       me.preventDefault();
       me.stopPropagation();
+      const target = me.target as HTMLElement | null;
+      const clickedAnnId =
+        target?.closest?.("mark[data-ebook-ann-id]")?.getAttribute("data-ebook-ann-id") ??
+        null;
       const sRoot = shadow as ShadowRoot & {
         getSelection?: () => Selection | null;
       };
@@ -1685,7 +1738,8 @@ export default function EbookReaderView({
         me.clientX,
         me.clientY,
         activeChapter.title,
-        sel.slice(0, 1200)
+        sel.slice(0, 1200),
+        clickedAnnId
       );
     };
     shadow.addEventListener("contextmenu", onShadowContextMenu);
@@ -1868,13 +1922,115 @@ export default function EbookReaderView({
     [applyPaginatedTransform, loadChapter]
   );
 
+  const [activeBookAnnPopup, setActiveBookAnnPopup] = useState<{
+    ann: EbookAnnotation;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [activeBookAnnEditing, setActiveBookAnnEditing] = useState(false);
+  const [activeBookAnnDraft, setActiveBookAnnDraft] = useState("");
+  const activeBookAnnPopupRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setActiveBookAnnPopup(null);
+    setActiveBookAnnEditing(false);
+  }, [activeBookId, activeChapterIdx]);
+
+  useEffect(() => {
+    if (!activeBookAnnPopup) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        activeBookAnnPopupRef.current &&
+        activeBookAnnPopupRef.current.contains(e.target as Node)
+      ) {
+        return;
+      }
+      setActiveBookAnnPopup(null);
+      setActiveBookAnnEditing(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setActiveBookAnnPopup(null);
+        setActiveBookAnnEditing(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [activeBookAnnPopup]);
+
+  const handleClickBookAnnotation = useCallback(
+    (annId: string, rect: DOMRect) => {
+      const ann = annotationsState.annotations.find((a) => a.id === annId);
+      if (!ann) return;
+      setActiveBookAnnEditing(false);
+      setActiveBookAnnDraft(ann.note ?? "");
+      setActiveBookAnnPopup({
+        ann,
+        x: Math.min(Math.max(rect.left + rect.width / 2, 160), window.innerWidth - 160),
+        y: Math.max(rect.top - 52, 56),
+      });
+    },
+    [annotationsState.annotations]
+  );
+  const handleClickBookAnnotationRef = useRef(handleClickBookAnnotation);
+  handleClickBookAnnotationRef.current = handleClickBookAnnotation;
+
   const openEbookContextMenu = useCallback(
-    (x: number, y: number, chapTitle: string, selText: string) => {
+    (
+      x: number,
+      y: number,
+      chapTitle: string,
+      selText: string,
+      clickedAnnId?: string | null
+    ) => {
       const book = activeBookRef.current;
       if (!book) return;
       const cur = activeChapterIdxRef.current;
       const quote = selText || selectedQuote;
       const items: ContextMenuItem[] = [];
+
+      if (clickedAnnId) {
+        const clickedAnn = annotationsState.annotations.find(
+          (a) => a.id === clickedAnnId
+        );
+        if (clickedAnn) {
+          items.push(
+            {
+              id: "ebook-edit-ann",
+              label: clickedAnn.note ? "编辑此批注" : "为此高亮添加批注",
+              icon: <Pencil className="h-3.5 w-3.5" />,
+              onClick: () => {
+                setActiveBookAnnDraft(clickedAnn.note ?? "");
+                setActiveBookAnnEditing(true);
+                setActiveBookAnnPopup({
+                  ann: clickedAnn,
+                  x: Math.min(Math.max(x, 160), window.innerWidth - 160),
+                  y: Math.max(y - 52, 56),
+                });
+              },
+            },
+            {
+              id: "ebook-del-ann",
+              label: "删除此高亮 / 批注",
+              icon: <Trash2 className="h-3.5 w-3.5" />,
+              danger: true,
+              dividerAfter: true,
+              onClick: () => {
+                void ebookDeleteAnnotation(book.id, clickedAnn.id)
+                  .then((st) => {
+                    setAnnotationsState(st);
+                    setActiveBookAnnPopup(null);
+                  })
+                  .catch(() => {});
+              },
+            }
+          );
+        }
+      }
 
       if (quote) {
         items.push(
@@ -1966,6 +2122,7 @@ export default function EbookReaderView({
       setEbookCtxMenu({ x, y, items });
     },
     [
+      annotationsState.annotations,
       autoScrollOn,
       handleTurnPage,
       onAppendQuoteToNote,
@@ -2780,6 +2937,7 @@ export default function EbookReaderView({
                   onRegisterBlock={registerScrollBlock}
                   onInternalHref={handleInternalHref}
                   onChapterContextMenu={openEbookContextMenu}
+                  onClickBookAnnotation={handleClickBookAnnotation}
                 />
               ))}
 
@@ -3636,6 +3794,129 @@ export default function EbookReaderView({
           <ChevronRight className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {activeBookAnnPopup && activeBook && (() => {
+        const ann = activeBookAnnPopup.ann;
+        const clampedX =
+          typeof window !== "undefined"
+            ? Math.max(176, Math.min(window.innerWidth - 176, activeBookAnnPopup.x))
+            : activeBookAnnPopup.x;
+        const clampedY =
+          typeof window !== "undefined"
+            ? Math.max(60, Math.min(window.innerHeight - 170, activeBookAnnPopup.y))
+            : activeBookAnnPopup.y;
+        return (
+          <div
+            ref={activeBookAnnPopupRef}
+            className="docrun-popover docrun-menu-pop fixed z-50 min-w-[230px] max-w-[320px] -translate-x-1/2 rounded-2xl border border-slate-700 px-3 py-2 text-xs backdrop-blur"
+            style={{ left: clampedX, top: clampedY }}
+          >
+            {ann.note && !activeBookAnnEditing && (
+              <div className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+                批注：{ann.note}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveBookAnnDraft(ann.note ?? "");
+                  setActiveBookAnnEditing((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
+              >
+                <Pencil className="h-3 w-3" />
+                <span>{ann.note ? "编辑批注" : "写批注"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const noteLine = ann.note ? `\n> 批注：${ann.note}` : "";
+                  onAppendQuoteToNote(
+                    `\n> ${ann.quote.replace(/\n+/g, "\n> ")}${noteLine}\n> —— 《${activeBook.title}》· ${ann.chapter_title || `第 ${ann.chapter_index + 1} 章`}\n`
+                  );
+                  setActiveBookAnnPopup(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+              >
+                <Quote className="h-3 w-3" />
+                <span>摘录</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void ebookDeleteAnnotation(activeBook.id, ann.id)
+                    .then((st) => {
+                      setAnnotationsState(st);
+                      setActiveBookAnnPopup(null);
+                      setActiveBookAnnEditing(false);
+                    })
+                    .catch(() => {});
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/30"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>删除</span>
+              </button>
+            </div>
+            {activeBookAnnEditing && (
+              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800 pt-2">
+                <input
+                  type="text"
+                  autoFocus
+                  value={activeBookAnnDraft}
+                  onChange={(e) => setActiveBookAnnDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Enter") {
+                      void ebookUpdateAnnotationNote(
+                        activeBook.id,
+                        ann.id,
+                        activeBookAnnDraft
+                      )
+                        .then((st) => {
+                          setAnnotationsState(st);
+                          const next = st.annotations.find((a) => a.id === ann.id);
+                          setActiveBookAnnPopup((prev) =>
+                            prev && next ? { ...prev, ann: next } : null
+                          );
+                          setActiveBookAnnEditing(false);
+                        })
+                        .catch(() => {});
+                    } else if (e.key === "Escape") {
+                      setActiveBookAnnEditing(false);
+                    }
+                  }}
+                  placeholder="输入批注想法，回车保存..."
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    void ebookUpdateAnnotationNote(
+                      activeBook.id,
+                      ann.id,
+                      activeBookAnnDraft
+                    )
+                      .then((st) => {
+                        setAnnotationsState(st);
+                        const next = st.annotations.find((a) => a.id === ann.id);
+                        setActiveBookAnnPopup((prev) =>
+                          prev && next ? { ...prev, ann: next } : null
+                        );
+                        setActiveBookAnnEditing(false);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="shrink-0 rounded bg-sky-500/25 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/35"
+                >
+                  保存
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <ContextMenu
         menu={ebookCtxMenu}

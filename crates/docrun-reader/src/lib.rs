@@ -592,6 +592,33 @@ pub fn add_highlight(
 ) -> Result<HighlightAnnotation, ReaderError> {
     let id = sanitize_id(article_id)?;
     let mut highlights = load_highlights(vault_root, &id)?;
+    let norm_quote = exact_quote.trim();
+
+    // Avoid stacking duplicate highlights on the exact same quote/context (update color & note in place)
+    if let Some(existing) = highlights.iter_mut().find(|h| {
+        h.exact_quote.trim() == norm_quote
+            && (h.prefix == prefix || h.prefix.is_empty() || prefix.is_empty())
+            && (h.suffix == suffix || h.suffix.is_empty() || suffix.is_empty())
+    }) {
+        existing.color = color;
+        if let Some(n) = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            existing.note = Some(n);
+        }
+        if !prefix.is_empty() {
+            existing.prefix = prefix;
+        }
+        if !suffix.is_empty() {
+            existing.suffix = suffix;
+        }
+        let cloned = existing.clone();
+        fs::create_dir_all(reader_storage_dir(vault_root))?;
+        fs::write(
+            highlights_file(vault_root, &id),
+            serde_json::to_string_pretty(&highlights)?,
+        )?;
+        return Ok(cloned);
+    }
+
     let item = HighlightAnnotation {
         id: Uuid::new_v4().to_string(),
         article_id: id.clone(),
@@ -599,7 +626,7 @@ pub fn add_highlight(
         prefix,
         suffix,
         color,
-        note,
+        note: note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         created_at_unix: now_unix(),
     };
     highlights.push(item.clone());
@@ -697,6 +724,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.note.as_deref(), Some("更新后的思考"));
+
+        // Re-highlighting the exact same quote should update in place instead of stacking duplicates
+        let dedup = add_highlight(
+            dir.path(),
+            &saved.meta.id,
+            "Hello Python".into(),
+            "".into(),
+            "".into(),
+            "sky".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(dedup.id, hl.id);
+        assert_eq!(dedup.color, "sky");
+        assert_eq!(dedup.note.as_deref(), Some("更新后的思考"));
+        assert_eq!(load_highlights(dir.path(), &saved.meta.id).unwrap().len(), 1);
 
         delete_highlight(dir.path(), &saved.meta.id, &hl.id).unwrap();
         assert!(load_highlights(dir.path(), &saved.meta.id).unwrap().is_empty());

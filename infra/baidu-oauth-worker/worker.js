@@ -13,6 +13,8 @@
  */
 
 import { FAVICON_SVG, HOME_HTML, PRIVACY_HTML, ROBOTS_TXT } from "./site.js";
+import { handleRssRequest } from "./rss.js";
+import { PRESETS_JSON } from "./presets.js";
 
 const BAIDU_AUTHORIZE_URL = "https://openapi.baidu.com/oauth/2.0/authorize";
 const BAIDU_TOKEN_URL = "https://openapi.baidu.com/oauth/2.0/token";
@@ -148,6 +150,11 @@ export default {
           "Cache-Control": "public, max-age=86400",
         },
       });
+    }
+
+    // --- DocRun Official RSS Bridge & Dynamic Presets (`https://docrun.ink/rss*`) ---
+    if (path === "/rss" || path.startsWith("/rss/")) {
+      return handleRssRequest(request, url, PRESETS_JSON);
     }
 
     if (request.method === "GET" && path === "/api/latest-release") {

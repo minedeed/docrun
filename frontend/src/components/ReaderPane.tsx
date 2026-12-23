@@ -81,6 +81,7 @@ import {
   rssUnsubscribe,
   rssUpdateFeed,
   type EbookBookMeta,
+  type HighlightAnnotation,
   type LoadedArticle,
   type RssItem,
   type RssState,
@@ -112,7 +113,13 @@ import {
   THEME_BY_ID,
   type AppTheme,
 } from "../lib/themes";
-import { CURATED_RSS_PRESETS, RSS_PRESET_TAGS } from "../lib/rssPresets";
+import {
+  RSS_PRESET_TAGS,
+  fetchRemoteRssPresets,
+  getCachedRssPresets,
+  isDocRunRssBridgeUrl,
+  type RssPresetItem,
+} from "../lib/rssPresets";
 import { useFitPager } from "../lib/useFitPager";
 import { BackPriority, useBackHandler } from "../lib/backStack";
 import { useIsCompactLayout } from "../lib/useCompactLayout";
@@ -126,6 +133,7 @@ interface SelectionPopup {
   suffix: string;
   x: number;
   y: number;
+  overlappingHighlightIds: string[];
 }
 
 export interface ReaderJumpTarget {
@@ -226,6 +234,11 @@ const ReaderPane = memo(function ReaderPane({
   const [rssStarredOnly, setRssStarredOnly] = useState(false);
   const [rssSearchQuery, setRssSearchQuery] = useState("");
   const [rssShowPresets, setRssShowPresets] = useState(false);
+  const [rssPresets, setRssPresets] = useState<RssPresetItem[]>(() =>
+    getCachedRssPresets()
+  );
+  const [rssPresetsSyncing, setRssPresetsSyncing] = useState(false);
+  const [rssPresetsNotice, setRssPresetsNotice] = useState<string | null>(null);
   const [rssPresetLang, setRssPresetLang] = useState<"all" | "zh" | "en">("all");
   const [rssPresetTag, setRssPresetTag] = useState<string>("全部");
   const [rssPresetQuery, setRssPresetQuery] = useState("");
@@ -309,6 +322,48 @@ const ReaderPane = memo(function ReaderPane({
   );
   const [popupNoteMode, setPopupNoteMode] = useState(false);
   const [popupNoteDraft, setPopupNoteDraft] = useState("");
+  const [activeHighlightPopup, setActiveHighlightPopup] = useState<{
+    highlight: HighlightAnnotation;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [activeHlEditing, setActiveHlEditing] = useState(false);
+  const [activeHlNoteDraft, setActiveHlNoteDraft] = useState("");
+  const activeHlPopupRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setActiveHighlightPopup(null);
+    setActiveHlEditing(false);
+    setSelectionPopup(null);
+  }, [article?.meta.id, panelView]);
+
+  useEffect(() => {
+    if (!activeHighlightPopup) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        activeHlPopupRef.current &&
+        activeHlPopupRef.current.contains(e.target as Node)
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("mark[data-highlight-id]")) return;
+      setActiveHighlightPopup(null);
+      setActiveHlEditing(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setActiveHighlightPopup(null);
+        setActiveHlEditing(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [activeHighlightPopup]);
   const [readerCtxMenu, setReaderCtxMenu] = useState<ContextMenuState | null>(
     null
   );
@@ -1090,7 +1145,34 @@ const ReaderPane = memo(function ReaderPane({
   // Intercept ALL link clicks inside the rendered Reader article so clicking links
   // NEVER navigates/hijacks the full Tauri app window.
   const handleArticleClick = (e: React.MouseEvent<HTMLElement>) => {
-    const anchor = (e.target as HTMLElement | null)?.closest("a");
+    const targetEl = e.target as HTMLElement | null;
+
+    // 1. Clicking an existing highlight <mark> opens inline inspector (edit / quote / delete)
+    const markEl = targetEl?.closest?.("mark[data-highlight-id]") as HTMLElement | null;
+    if (markEl && article) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        const hlId = markEl.getAttribute("data-highlight-id");
+        const hl = hlId ? article.highlights.find((h) => h.id === hlId) : null;
+        if (hl) {
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = markEl.getBoundingClientRect();
+          setSelectionPopup(null);
+          setPopupNoteMode(false);
+          setActiveHlEditing(false);
+          setActiveHlNoteDraft(hl.note ?? "");
+          setActiveHighlightPopup({
+            highlight: hl,
+            x: Math.min(Math.max(rect.left + rect.width / 2, 160), window.innerWidth - 160),
+            y: Math.max(rect.top - 52, 56),
+          });
+          return;
+        }
+      }
+    }
+
+    const anchor = targetEl?.closest("a");
     if (!anchor) return;
     const href = anchor.getAttribute("href")?.trim();
     if (!href) return;
@@ -1279,6 +1361,44 @@ const ReaderPane = memo(function ReaderPane({
       Math.min(fullText.length, range.endOffset + 24)
     );
 
+    // Detect any existing highlights overlapping the user's selection so they can delete directly
+    const overlapSet = new Set<string>();
+    const startMark = (
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as HTMLElement)
+        : range.startContainer.parentElement
+    )?.closest?.("mark[data-highlight-id]");
+    const endMark = (
+      range.endContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.endContainer as HTMLElement)
+        : range.endContainer.parentElement
+    )?.closest?.("mark[data-highlight-id]");
+    for (const m of [startMark, endMark]) {
+      const id = m?.getAttribute("data-highlight-id");
+      if (id) overlapSet.add(id);
+    }
+    containerEl
+      .querySelectorAll("mark[data-highlight-id]")
+      .forEach((m) => {
+        try {
+          if (range.intersectsNode(m)) {
+            const id = m.getAttribute("data-highlight-id");
+            if (id) overlapSet.add(id);
+          }
+        } catch {
+          // ignore range edge case
+        }
+      });
+    // Also catch any stacked duplicate highlights sharing the same exact quote
+    for (const h of article.highlights) {
+      const q = h.exact_quote.trim();
+      if (q && (q === text || text.includes(q))) {
+        overlapSet.add(h.id);
+      }
+    }
+
+    setActiveHighlightPopup(null);
+    setActiveHlEditing(false);
     setPopupNoteMode(false);
     setPopupNoteDraft("");
     setSelectionPopup({
@@ -1287,6 +1407,20 @@ const ReaderPane = memo(function ReaderPane({
       suffix,
       x: Math.min(Math.max(rect.left + rect.width / 2, 130), window.innerWidth - 150),
       y: Math.max(rect.top - 46, 52),
+      overlappingHighlightIds: Array.from(overlapSet),
+    });
+  };
+
+  const upsertArticleHighlight = (hl: HighlightAnnotation) => {
+    setArticle((prev) => {
+      if (!prev) return prev;
+      const exists = prev.highlights.some((h) => h.id === hl.id);
+      return {
+        ...prev,
+        highlights: exists
+          ? prev.highlights.map((h) => (h.id === hl.id ? hl : h))
+          : [...prev.highlights, hl],
+      };
     });
   };
 
@@ -1306,9 +1440,7 @@ const ReaderPane = memo(function ReaderPane({
         color,
         note: cleanNote,
       });
-      setArticle((prev) =>
-        prev ? { ...prev, highlights: [...prev.highlights, hl] } : prev
-      );
+      upsertArticleHighlight(hl);
       if (alsoQuoteToNote) {
         const baseQuote = formatQuoteMarkdown({
           quote: selectionPopup.quote,
@@ -1331,13 +1463,17 @@ const ReaderPane = memo(function ReaderPane({
     }
   };
 
-  const handleSaveEditedHighlightNote = async (highlightId: string) => {
+  const handleSaveEditedHighlightNote = async (
+    highlightId: string,
+    overrideNote?: string
+  ) => {
     if (!article) return;
+    const noteToSave = overrideNote !== undefined ? overrideNote : editingHlNote;
     try {
       const updated = await readerUpdateHighlightNote(
         article.meta.id,
         highlightId,
-        editingHlNote
+        noteToSave
       );
       setArticle((prev) =>
         prev
@@ -1349,24 +1485,63 @@ const ReaderPane = memo(function ReaderPane({
             }
           : prev
       );
+      setActiveHighlightPopup((prev) =>
+        prev && prev.highlight.id === highlightId
+          ? { ...prev, highlight: updated }
+          : prev
+      );
       setEditingHlId(null);
       setEditingHlNote("");
+      setActiveHlEditing(false);
+      onNotify?.("已保存批注想法");
     } catch (err) {
       setError(`更新批注失败: ${String(err)}`);
     }
   };
 
-  const handleRemoveHighlight = async (highlightId: string) => {
-    if (!article) return;
-    await readerDeleteHighlight(article.meta.id, highlightId);
-    setArticle((prev) =>
-      prev
-        ? {
-            ...prev,
-            highlights: prev.highlights.filter((h) => h.id !== highlightId),
-          }
-        : prev
+  const handleRemoveHighlights = async (highlightIds: string[]) => {
+    if (!article || highlightIds.length === 0) return;
+    const idSet = new Set(highlightIds);
+    // Also remove any legacy stacked duplicates sharing the exact same quote
+    const targetQuotes = new Set(
+      article.highlights
+        .filter((h) => idSet.has(h.id))
+        .map((h) => h.exact_quote.trim())
+        .filter(Boolean)
     );
+    for (const h of article.highlights) {
+      if (targetQuotes.has(h.exact_quote.trim())) {
+        idSet.add(h.id);
+      }
+    }
+    const allIds = Array.from(idSet);
+    try {
+      for (const hid of allIds) {
+        await readerDeleteHighlight(article.meta.id, hid);
+      }
+      setArticle((prev) =>
+        prev
+          ? {
+              ...prev,
+              highlights: prev.highlights.filter((h) => !idSet.has(h.id)),
+            }
+          : prev
+      );
+      if (activeHighlightPopup && idSet.has(activeHighlightPopup.highlight.id)) {
+        setActiveHighlightPopup(null);
+        setActiveHlEditing(false);
+      }
+      window.getSelection()?.removeAllRanges();
+      setSelectionPopup(null);
+      setPopupNoteMode(false);
+      onNotify?.("已删除高亮批注");
+    } catch (err) {
+      setError(`删除批注失败: ${String(err)}`);
+    }
+  };
+
+  const handleRemoveHighlight = async (highlightId: string) => {
+    await handleRemoveHighlights([highlightId]);
   };
 
   const handleImportEbook = async () => {
@@ -1423,11 +1598,50 @@ const ReaderPane = memo(function ReaderPane({
     return s;
   }, [rssState.feeds]);
 
+  // Background-sync latest curated RSS catalog from https://docrun.ink/rss/presets.json when viewing presets
+  useEffect(() => {
+    if (panelView !== "rss") return;
+    if (!rssShowPresets && rssState.feeds.length > 0) return;
+    let cancelled = false;
+    void fetchRemoteRssPresets(false).then((res) => {
+      if (!cancelled && res.fromRemote && res.items.length > 0) {
+        setRssPresets(res.items);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [panelView, rssShowPresets, rssState.feeds.length]);
+
+  const handleSyncRemotePresets = useCallback(async () => {
+    if (rssPresetsSyncing) return;
+    setRssPresetsSyncing(true);
+    setRssPresetsNotice(null);
+    try {
+      const res = await fetchRemoteRssPresets(true);
+      if (res.fromRemote && res.items.length > 0) {
+        setRssPresets(res.items);
+        setError(null);
+        setRssPresetsNotice(
+          `已从 docrun.ink 同步最新推荐目录（共 ${res.items.length} 个源）`
+        );
+      } else {
+        setError("暂无法连接 docrun.ink 推荐源目录，已保留本地内置目录");
+      }
+    } finally {
+      setRssPresetsSyncing(false);
+    }
+  }, [rssPresetsSyncing]);
+
   const filteredRssPresets = useMemo(() => {
     const q = rssPresetQuery.trim().toLowerCase();
-    return CURATED_RSS_PRESETS.filter((p) => {
+    return rssPresets.filter((p) => {
       if (rssPresetLang !== "all" && p.lang !== rssPresetLang) return false;
-      if (rssPresetTag !== "全部" && p.tag !== rssPresetTag) return false;
+      if (rssPresetTag === "全网热榜") {
+        if (!isDocRunRssBridgeUrl(p.url)) return false;
+      } else if (rssPresetTag !== "全部" && p.tag !== rssPresetTag) {
+        return false;
+      }
       if (
         q &&
         !p.title.toLowerCase().includes(q) &&
@@ -1439,7 +1653,7 @@ const ReaderPane = memo(function ReaderPane({
       }
       return true;
     });
-  }, [rssPresetLang, rssPresetTag, rssPresetQuery]);
+  }, [rssPresets, rssPresetLang, rssPresetTag, rssPresetQuery]);
 
   // Content-aware E-Ink pagination: page size follows how many cards actually fit
   // (screen size, UI zoom, wrapped titles) instead of a fixed count that clipped items.
@@ -2248,7 +2462,7 @@ const ReaderPane = memo(function ReaderPane({
                   title="浏览内置热门 RSS 推荐目录"
                 >
                   <Rss className="h-3 w-3" />
-                  <span>推荐源 ({CURATED_RSS_PRESETS.length})</span>
+                  <span>推荐源 ({rssPresets.length})</span>
                 </button>
               </div>
               <div className="flex items-center gap-1">
@@ -2312,7 +2526,7 @@ const ReaderPane = memo(function ReaderPane({
                             {
                               key: "presets",
                               icon: <Rss className="h-3.5 w-3.5 text-sky-400" />,
-                              label: `${rssShowPresets ? "收起" : "浏览"}推荐源 (${CURATED_RSS_PRESETS.length})`,
+                              label: `${rssShowPresets ? "收起" : "浏览"}推荐源 (${rssPresets.length})`,
                               onClick: () => setRssShowPresets((v) => !v),
                             },
                             {
@@ -2577,21 +2791,40 @@ const ReaderPane = memo(function ReaderPane({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-semibold text-slate-200">
-                      精选 RSS 推荐目录（共 {CURATED_RSS_PRESETS.length} 个）
+                      精选 RSS 推荐目录（共 {rssPresets.length} 个）
                     </h3>
                     <p className="mt-0.5 text-[11px] text-slate-400">
-                      融合 awesome-rss-feeds-list 与 top-rss-list 中英文精选源，支持按语言、分类与关键词筛选一键订阅。
+                      内置 docrun.ink 官方热榜 RSS 桥与中英文精选源，支持在线同步目录与一键订阅。
                     </p>
+                    {rssPresetsNotice && (
+                      <p className="mt-1 text-[11px] text-emerald-400">
+                        {rssPresetsNotice}
+                      </p>
+                    )}
                   </div>
-                  {rssState.feeds.length > 0 && (
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setRssShowPresets(false)}
-                      className="shrink-0 rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+                      disabled={rssPresetsSyncing}
+                      onClick={() => void handleSyncRemotePresets()}
+                      title="从 https://docrun.ink/rss/presets.json 拉取最新推荐目录"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/40 hover:text-sky-300 disabled:opacity-50"
                     >
-                      返回文章列表
+                      <RefreshCw
+                        className={`h-3 w-3 ${rssPresetsSyncing ? "animate-spin" : ""}`}
+                      />
+                      <span>{rssPresetsSyncing ? "同步中" : "更新目录"}</span>
                     </button>
-                  )}
+                    {rssState.feeds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRssShowPresets(false)}
+                        className="rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+                      >
+                        返回文章列表
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Search + Language & Category Filter */}
@@ -2604,7 +2837,7 @@ const ReaderPane = memo(function ReaderPane({
                         setRssPresetQuery(e.target.value);
                         setRssPresetLimit(40);
                       }}
-                      placeholder={`搜索 ${CURATED_RSS_PRESETS.length} 个中英文推荐源（名称、分类或网址）...`}
+                      placeholder={`搜索 ${rssPresets.length} 个中英文推荐源（名称、分类或网址）...`}
                       className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
                     />
                     <div className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-900/70 p-0.5 text-[11px]">
@@ -2678,6 +2911,11 @@ const ReaderPane = memo(function ReaderPane({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                             <span className="truncate">{preset.title}</span>
+                            {isDocRunRssBridgeUrl(preset.url) && (
+                              <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-medium text-sky-300 ring-1 ring-sky-500/25">
+                                docrun.ink
+                              </span>
+                            )}
                             <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                               {preset.subtag ?? preset.tag}
                             </span>
@@ -3342,7 +3580,7 @@ const ReaderPane = memo(function ReaderPane({
             if (!isEink) return;
             const sel = window.getSelection()?.toString().trim();
             if (sel) return;
-            if ((e.target as HTMLElement)?.closest?.("button, a, pre, code")) {
+            if ((e.target as HTMLElement)?.closest?.("button, a, pre, code, mark")) {
               return;
             }
             const rect = e.currentTarget.getBoundingClientRect();
@@ -3368,9 +3606,17 @@ const ReaderPane = memo(function ReaderPane({
             e.preventDefault();
             e.stopPropagation();
             setSelectionPopup(null);
+            setActiveHighlightPopup(null);
 
             const target = e.target as HTMLElement | null;
             const selText = window.getSelection()?.toString().trim() ?? "";
+            const markEl = target?.closest?.(
+              "mark[data-highlight-id]"
+            ) as HTMLElement | null;
+            const clickedHlId = markEl?.getAttribute("data-highlight-id") ?? null;
+            const clickedHl = clickedHlId
+              ? article.highlights.find((h) => h.id === clickedHlId) ?? null
+              : null;
             const anchorEl = target?.closest?.("a") as HTMLAnchorElement | null;
             const linkHref = anchorEl?.getAttribute("href")?.trim() ?? "";
             const imgEl = target?.closest?.("img") as HTMLImageElement | null;
@@ -3381,9 +3627,40 @@ const ReaderPane = memo(function ReaderPane({
 
             const items: ContextMenuItem[] = [];
 
+            if (clickedHl) {
+              items.push(
+                {
+                  id: "edit-clicked-hl",
+                  label: clickedHl.note ? "编辑此批注想法" : "为此高亮添加批注想法",
+                  icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    const rect = markEl!.getBoundingClientRect();
+                    setActiveHlNoteDraft(clickedHl.note ?? "");
+                    setActiveHlEditing(true);
+                    setActiveHighlightPopup({
+                      highlight: clickedHl,
+                      x: Math.min(
+                        Math.max(rect.left + rect.width / 2, 160),
+                        window.innerWidth - 160
+                      ),
+                      y: Math.max(rect.top - 52, 56),
+                    });
+                  },
+                },
+                {
+                  id: "delete-clicked-hl",
+                  label: "删除此高亮 / 批注",
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  danger: true,
+                  dividerAfter: true,
+                  onClick: () => void handleRemoveHighlight(clickedHl.id),
+                }
+              );
+            }
+
             if (selText) {
               const saveHighlightQuick = (
-                color: "amber" | "green" | "blue" | "pink",
+                color: "amber" | "emerald" | "sky" | "rose",
                 alsoQuote: boolean
               ) => {
                 void readerAddHighlight({
@@ -3394,11 +3671,7 @@ const ReaderPane = memo(function ReaderPane({
                   color,
                 })
                   .then((hl) => {
-                    setArticle((prev) =>
-                      prev
-                        ? { ...prev, highlights: [...prev.highlights, hl] }
-                        : prev
-                    );
+                    upsertArticleHighlight(hl);
                     if (alsoQuote) {
                       onAppendToNote(
                         formatQuoteMarkdown({
@@ -3440,19 +3713,19 @@ const ReaderPane = memo(function ReaderPane({
                       onClick: () => saveHighlightQuick("amber", false),
                     },
                     {
-                      id: "hl-green",
+                      id: "hl-emerald",
                       label: "翡翠绿高亮",
-                      onClick: () => saveHighlightQuick("green", false),
+                      onClick: () => saveHighlightQuick("emerald", false),
                     },
                     {
-                      id: "hl-blue",
+                      id: "hl-sky",
                       label: "晴空蓝高亮",
-                      onClick: () => saveHighlightQuick("blue", false),
+                      onClick: () => saveHighlightQuick("sky", false),
                     },
                     {
-                      id: "hl-pink",
+                      id: "hl-rose",
                       label: "玫瑰粉高亮",
-                      onClick: () => saveHighlightQuick("pink", false),
+                      onClick: () => saveHighlightQuick("rose", false),
                     },
                   ],
                 }
@@ -3769,6 +4042,7 @@ const ReaderPane = memo(function ReaderPane({
                 ["amber", "bg-amber-400", "琥珀黄高亮"],
                 ["sky", "bg-sky-400", THEME_BY_ID[theme].highlightSkyLabel],
                 ["emerald", "bg-emerald-400", "翡翠绿高亮"],
+                ["rose", "bg-rose-400", "玫瑰粉高亮"],
               ] as const
             ).map(([color, dot, title]) => (
               <button
@@ -3801,6 +4075,22 @@ const ReaderPane = memo(function ReaderPane({
               <Quote className="h-3 w-3" />
               <span>摘录进笔记</span>
             </button>
+
+            {selectionPopup.overlappingHighlightIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  void handleRemoveHighlights(
+                    selectionPopup.overlappingHighlightIds
+                  )
+                }
+                className="flex items-center gap-1 rounded-full bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/30 sm:px-2 sm:py-0.5"
+                title="删除选中区域的高亮与批注"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>删除批注</span>
+              </button>
+            )}
             {isNarrow && (
               <button
                 type="button"
@@ -3847,6 +4137,149 @@ const ReaderPane = memo(function ReaderPane({
             </div>
           )}
         </div>
+        );
+      })()}
+
+      {/* Direct Click Popover for Existing Highlights (Inspect / Change Color / Edit Note / Delete) */}
+      {activeHighlightPopup && article && (() => {
+        const hl = activeHighlightPopup.highlight;
+        const isNarrow =
+          typeof window !== "undefined" && window.innerWidth < 640;
+        const clampedX =
+          typeof window !== "undefined"
+            ? Math.max(176, Math.min(window.innerWidth - 176, activeHighlightPopup.x))
+            : activeHighlightPopup.x;
+        const clampedY =
+          typeof window !== "undefined"
+            ? Math.max(60, Math.min(window.innerHeight - 170, activeHighlightPopup.y))
+            : activeHighlightPopup.y;
+        return (
+          <div
+            ref={activeHlPopupRef}
+            className={`docrun-popover docrun-menu-pop fixed z-50 rounded-2xl border border-slate-700 px-3 py-2 text-xs backdrop-blur ${
+              isNarrow
+                ? "inset-x-2 bottom-20 mx-auto max-w-lg shadow-xl"
+                : "-translate-x-1/2 min-w-[260px] max-w-[340px]"
+            }`}
+            style={isNarrow ? undefined : { left: clampedX, top: clampedY }}
+          >
+            {hl.note && !activeHlEditing && (
+              <div className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+                批注：{hl.note}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    ["amber", "bg-amber-400", "琥珀黄"],
+                    ["sky", "bg-sky-400", "晴空蓝"],
+                    ["emerald", "bg-emerald-400", "翡翠绿"],
+                    ["rose", "bg-rose-400", "玫瑰粉"],
+                  ] as const
+                ).map(([color, dot, label]) => (
+                  <button
+                    key={color}
+                    type="button"
+                    title={`换色：${label}`}
+                    onClick={() => {
+                      void readerAddHighlight({
+                        articleId: article.meta.id,
+                        exactQuote: hl.exact_quote,
+                        prefix: hl.prefix,
+                        suffix: hl.suffix,
+                        color,
+                        note: hl.note ?? null,
+                      })
+                        .then((updated) => {
+                          upsertArticleHighlight(updated);
+                          setActiveHighlightPopup((prev) =>
+                            prev ? { ...prev, highlight: updated } : prev
+                          );
+                        })
+                        .catch((err) => setError(`更新高亮颜色失败: ${String(err)}`));
+                    }}
+                    className={`h-4 w-4 rounded-full ${dot} transition hover:scale-110 ${
+                      hl.color === color ? "ring-2 ring-white/80 ring-offset-1 ring-offset-slate-900" : ""
+                    }`}
+                  />
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveHlNoteDraft(hl.note ?? "");
+                    setActiveHlEditing((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
+                >
+                  <MessageSquarePlus className="h-3 w-3" />
+                  <span>{hl.note ? "编辑" : "批注"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const base = formatQuoteMarkdown({
+                      quote: hl.exact_quote,
+                      articleTitle: article.meta.title,
+                      sourceUrl: article.meta.source_url,
+                      articleId: article.meta.id,
+                      highlightId: hl.id,
+                    });
+                    onAppendToNote(
+                      hl.note ? `${base}\n**批注想法**：${hl.note}\n` : base
+                    );
+                    setActiveHighlightPopup(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                >
+                  <Quote className="h-3 w-3" />
+                  <span>摘录</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveHighlight(hl.id)}
+                  className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/30"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>删除</span>
+                </button>
+              </div>
+            </div>
+
+            {activeHlEditing && (
+              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-800 pt-2">
+                <input
+                  type="text"
+                  autoFocus
+                  value={activeHlNoteDraft}
+                  onChange={(e) => setActiveHlNoteDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Enter") {
+                      void handleSaveEditedHighlightNote(hl.id, activeHlNoteDraft);
+                    } else if (e.key === "Escape") {
+                      setActiveHlEditing(false);
+                    }
+                  }}
+                  placeholder="输入批注想法，回车保存..."
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSaveEditedHighlightNote(hl.id, activeHlNoteDraft)
+                  }
+                  className="shrink-0 rounded bg-sky-500/25 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/35"
+                >
+                  保存
+                </button>
+              </div>
+            )}
+          </div>
         );
       })()}
 

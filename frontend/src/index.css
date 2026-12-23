@@ -461,7 +461,12 @@ mark.docrun-hl {
   border-radius: 0.22rem;
   padding: 0.05em 0.15em;
   color: inherit;
-  transition: box-shadow 0.3s ease;
+  cursor: pointer;
+  transition: box-shadow 0.2s ease, filter 0.15s ease;
+}
+
+mark.docrun-hl:hover {
+  box-shadow: 0 0 0 2px color-mix(in oklab, currentColor 18%, transparent);
 }
 
 mark.docrun-hl-amber {
@@ -469,14 +474,22 @@ mark.docrun-hl-amber {
   border-bottom: 2px solid color-mix(in oklab, var(--color-amber-400) 78%, transparent);
 }
 
-mark.docrun-hl-sky {
+mark.docrun-hl-sky,
+mark.docrun-hl-blue {
   background: color-mix(in oklab, var(--color-sky-500) 24%, transparent);
   border-bottom: 2px solid color-mix(in oklab, var(--color-sky-400) 76%, transparent);
 }
 
-mark.docrun-hl-emerald {
+mark.docrun-hl-emerald,
+mark.docrun-hl-green {
   background: color-mix(in oklab, var(--color-emerald-500) 24%, transparent);
   border-bottom: 2px solid color-mix(in oklab, var(--color-emerald-400) 76%, transparent);
+}
+
+mark.docrun-hl-rose,
+mark.docrun-hl-pink {
+  background: color-mix(in oklab, var(--color-rose-500) 22%, transparent);
+  border-bottom: 2px solid color-mix(in oklab, var(--color-rose-400) 76%, transparent);
 }
 
 mark.docrun-hl-pulse {
