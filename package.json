@@ -1,7 +1,7 @@
 {
   "name": "docrun-workspace",
   "private": true,
-  "version": "0.1.17",
+  "version": "0.1.18",
   "scripts": {
     "dev": "pnpm --dir frontend dev",
     "build": "pnpm --dir frontend build",
