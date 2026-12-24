@@ -64,9 +64,9 @@ jobs:
         run: cargo check --workspace
 
   rust-macos:
-    name: Rust Check & Test (macos-latest)
+    name: Rust Check & Test (macos-15)
     if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

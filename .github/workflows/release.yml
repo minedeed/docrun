@@ -158,9 +158,6 @@ jobs:
         include:
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin --bundles dmg"
-            extra_args: "--target x86_64-apple-darwin --bundles dmg"
           - platform: windows-latest
             args: "--bundles msi,nsis"
 
@@ -179,8 +176,6 @@ jobs:
           cache: pnpm
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Install Linux Tauri Dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -194,11 +189,45 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  publish-macos:
+    name: Build & Publish Desktop (macos-15)
+    needs: create-release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+
+      - run: pnpm install --frozen-lockfile
+
       # Only export Apple signing/notarization vars when the secrets are actually set.
       # Passing empty secrets makes them exist as "" which tauri-bundler treats as present
       # (var_os -> Some("")), so it tries to import an empty certificate and the build fails.
       - name: Configure macOS signing environment
-        if: startsWith(matrix.platform, 'macos-')
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -230,19 +259,7 @@ jobs:
             echo "No notarization credentials; skipping notarization."
           fi
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          tagName: ${{ needs.create-release.outputs.tag_name }}
-          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      - name: Build & Upload Secondary Target (macOS x86_64)
-        if: matrix.extra_args != ''
+      - name: Build & Upload macOS Apple Silicon (aarch64)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -252,11 +269,105 @@ jobs:
           releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.extra_args }}
+          args: --target aarch64-apple-darwin --bundles dmg
+
+      - name: Build & Upload macOS Intel (x86_64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin --bundles dmg
+
+  publish-macos-fallback:
+    name: Build & Publish Desktop (macos-latest fallback)
+    needs: [create-release, publish-macos]
+    if: ${{ always() && needs.create-release.result == 'success' && needs.publish-macos.result != 'success' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Configure macOS signing environment
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<__EOF__"
+              echo "$APPLE_CERTIFICATE"
+              echo "__EOF__"
+              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Apple certificate configured."
+          else
+            echo "No Apple certificate secret; using ad-hoc signing."
+          fi
+          echo "APPLE_SIGNING_IDENTITY=${APPLE_SIGNING_IDENTITY:--}" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            {
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+            echo "Apple notarization configured."
+          else
+            echo "No notarization credentials; skipping notarization."
+          fi
+
+      - name: Build & Upload macOS Apple Silicon (aarch64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target aarch64-apple-darwin --bundles dmg
+
+      - name: Build & Upload macOS Intel (x86_64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin --bundles dmg
 
   publish-release:
     name: Publish Final GitHub Release
-    needs: [create-release, publish-android, publish-tauri]
+    needs: [create-release, publish-android, publish-tauri, publish-macos, publish-macos-fallback]
+    if: ${{ always() && needs.create-release.result == 'success' && needs.publish-android.result == 'success' && needs.publish-tauri.result == 'success' && (needs.publish-macos.result == 'success' || needs.publish-macos-fallback.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - name: Publish Release after all platform bundles finish uploading
