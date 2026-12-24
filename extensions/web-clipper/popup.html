@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>DocRun Web Clipper</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 340px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0f172a;
+        color: #e2e8f0;
+        font-size: 13px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 15px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #1e293b;
+        color: #94a3b8;
+      }
+      .badge.ok {
+        background: rgba(16, 185, 129, 0.18);
+        color: #34d399;
+      }
+      label {
+        display: block;
+        margin-top: 9px;
+        font-size: 11px;
+        color: #94a3b8;
+      }
+      input, select {
+        width: 100%;
+        box-sizing: border-box;
+        margin-top: 4px;
+        padding: 7px 9px;
+        border-radius: 8px;
+        border: 1px solid #334155;
+        background: #020617;
+        color: #f1f5f9;
+        font-size: 12px;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      button {
+        flex: 1;
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .primary {
+        background: #38bdf8;
+        color: #020617;
+      }
+      .secondary {
+        background: #1e293b;
+        color: #e2e8f0;
+        border: 1px solid #334155;
+      }
+      #status {
+        margin-top: 10px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: #94a3b8;
+        white-space: pre-wrap;
+      }
+      #status.err { color: #fda4af; }
+      #status.ok { color: #6ee7b7; }
+    </style>
+  </head>
+  <body>
+    <h1>
+      <span>DocRun 网页剪藏</span>
+      <span id="connBadge" class="badge">检测中...</span>
+    </h1>
+
+    <label>
+      本地 DocRun Companion 地址
+      <input id="endpoint" type="text" placeholder="http://127.0.0.1:43210" />
+    </label>
+
+    <label>
+      访问配对令牌 (Token，在 DocRun「局域网伴侣」窗口复制)
+      <input id="token" type="password" placeholder="粘贴 Companion Token" />
+    </label>
+
+    <label>
+      剪藏范围
+      <select id="scope">
+        <option value="page">整页正文（保留登录态渲染内容）</option>
+        <option value="selection">仅剪藏当前选中文本</option>
+      </select>
+    </label>
+
+    <label>
+      标签（逗号分隔，仅保存为笔记时写入 Frontmatter）
+      <input id="tags" type="text" placeholder="web-clip, reading" />
+    </label>
+
+    <div class="row">
+      <button id="clipReader" class="primary">保存到阅读器</button>
+      <button id="clipNote" class="secondary">存为 MD 笔记</button>
+    </div>
+
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

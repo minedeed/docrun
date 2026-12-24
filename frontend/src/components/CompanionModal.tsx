@@ -463,6 +463,17 @@ export default function CompanionModal({
                     直接把网盘本地同步目录设为 DocRun Vault 即可，图片均以 <code>assets/...</code> 相对路径引用，多端打开零断图。
                   </p>
                 </div>
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3">
+                  <div className="font-medium text-sky-200">
+                    4. 浏览器剪藏扩展（Web Clipper · 免验证码剪藏已登录页面）
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-300">
+                    在 Chrome / Edge 扩展管理开启「开发者模式」并加载仓库中的{" "}
+                    <code>extensions/web-clipper</code> 目录，填入上方本机地址与配对 Token，即可通过{" "}
+                    <code>POST /api/clip</code> 将公众号、知乎、付费专栏或内网文档的已渲染 DOM 一键剪藏到 DocRun 阅读器或{" "}
+                    <code>Clippings/</code> 笔记目录。
+                  </p>
+                </div>
               </div>
             </div>
           )}

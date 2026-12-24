@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -29,6 +31,7 @@ import {
   Globe,
   Highlighter,
   Image,
+  Languages,
   Library,
   Link2,
   ListTree,
@@ -48,6 +51,7 @@ import {
   Star,
   Trash2,
   Upload,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -91,8 +95,9 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
-import EbookReaderView from "./EbookReaderView";
 import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
+
+const EbookReaderView = lazy(() => import("./EbookReaderView"));
 import {
   clipArticleToMarkdown,
   DEMO_TUTORIAL_HTML,
@@ -142,6 +147,7 @@ export interface ReaderJumpTarget {
   url?: string;
   importedArticle?: LoadedArticle;
   importedBook?: EbookBookMeta;
+  openBookById?: { bookId: string; chapterIndex?: number | null };
   rssItem?: RssItem;
   openRssPanel?: { showPresets?: boolean };
   nonce: number;
@@ -165,6 +171,10 @@ interface ReaderPaneProps {
   rssRefreshNonce?: number;
   onRssChange?: (state: RssState) => void;
   onNotify?: (message: string) => void;
+  onOpenHighlightsHub?: () => void;
+  onLookupText?: (text: string) => void;
+  onSpeakText?: (text: string, label: string) => void;
+  onAskAi?: (prompt: string) => void;
 }
 
 const PROGRESS_STORAGE_PREFIX = "docrun_reader_progress_v1:";
@@ -207,7 +217,12 @@ const ReaderPane = memo(function ReaderPane({
   rssRefreshNonce = 0,
   onRssChange,
   onNotify,
+  onOpenHighlightsHub,
+  onLookupText,
+  onSpeakText,
+  onAskAi,
 }: ReaderPaneProps) {
+  const [ebookJumpChapter, setEbookJumpChapter] = useState<number | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [clipping, setClipping] = useState(false);
@@ -792,6 +807,19 @@ const ReaderPane = memo(function ReaderPane({
     void (async () => {
       try {
         setError(null);
+        if (jumpTarget.openBookById) {
+          const latestBooks = books.length > 0 ? books : await ebookListBooks();
+          const found = latestBooks.find(
+            (b) => b.id === jumpTarget.openBookById!.bookId
+          );
+          if (found) {
+            setBooks(latestBooks);
+            setActiveBook(found);
+            setEbookJumpChapter(jumpTarget.openBookById.chapterIndex ?? null);
+            setPanelView("books");
+          }
+          return;
+        }
         if (jumpTarget.importedBook) {
           setActiveBook(jumpTarget.importedBook);
           setPanelView("books");
@@ -1995,11 +2023,40 @@ const ReaderPane = memo(function ReaderPane({
             disabled={loading}
             onClick={() => void handleImportEbook()}
             className="flex items-center gap-1 rounded px-2 py-0.5 text-emerald-400 transition hover:bg-emerald-500/15 disabled:opacity-50"
-            title="导入本地 EPUB / AZW3 / MOBI 电子书"
+            title="导入本地 EPUB / AZW3 / MOBI / PDF 电子书"
           >
             <BookPlus className="h-3 w-3" />
             <span>导入图书</span>
           </button>
+
+          {onOpenHighlightsHub && (
+            <button
+              type="button"
+              onClick={onOpenHighlightsHub}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-amber-300 transition hover:bg-amber-500/15"
+              title="打开全局高亮与批注汇总中心（一键生成读书笔记）"
+            >
+              <Highlighter className="h-3 w-3" />
+              <span>批注汇总</span>
+            </button>
+          )}
+
+          {onSpeakText && article && panelView === "article" && (
+            <button
+              type="button"
+              onClick={() => {
+                const div = document.createElement("div");
+                div.innerHTML = article.html;
+                const plain = (div.textContent ?? "").replace(/\s+/g, " ").trim();
+                if (plain) onSpeakText(plain, article.meta.title);
+              }}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-sky-300 transition hover:bg-sky-500/15"
+              title="语音朗读当前文章 (TTS)"
+            >
+              <Volume2 className="h-3 w-3" />
+              <span>朗读</span>
+            </button>
+          )}
 
           {(article || webpageState) && (
             <button
@@ -2314,45 +2371,56 @@ const ReaderPane = memo(function ReaderPane({
 
       {/* Main Reader Content Area */}
       {panelView === "books" ? (
-        <EbookReaderView
-          books={books}
-          activeBook={activeBook}
-          theme={theme}
-          fontSize={fontSize}
-          lineHeight={lineHeight}
-          loading={loading}
-          onSelectBook={setActiveBook}
-          onFontSizeChange={setFontSize}
-          onBookProgressUpdated={(prog) => {
-            setBooks((prev) =>
-              prev.map((b) =>
-                b.id === prog.book_id
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center bg-slate-950 text-xs text-slate-400">
+              正在加载电子书阅读器...
+            </div>
+          }
+        >
+          <EbookReaderView
+            books={books}
+            activeBook={activeBook}
+            theme={theme}
+            fontSize={fontSize}
+            lineHeight={lineHeight}
+            loading={loading}
+            onSelectBook={setActiveBook}
+            onFontSizeChange={setFontSize}
+            onBookProgressUpdated={(prog) => {
+              setBooks((prev) =>
+                prev.map((b) =>
+                  b.id === prog.book_id
+                    ? {
+                        ...b,
+                        current_chapter: prog.current_chapter,
+                        current_progress: prog.current_progress,
+                        last_read_unix: prog.last_read_unix,
+                        reading_secs: prog.reading_secs ?? b.reading_secs,
+                      }
+                    : b
+                )
+              );
+              setActiveBook((prev) =>
+                prev && prev.id === prog.book_id
                   ? {
-                      ...b,
+                      ...prev,
                       current_chapter: prog.current_chapter,
                       current_progress: prog.current_progress,
                       last_read_unix: prog.last_read_unix,
-                      reading_secs: prog.reading_secs ?? b.reading_secs,
+                      reading_secs: prog.reading_secs ?? prev.reading_secs,
                     }
-                  : b
-              )
-            );
-            setActiveBook((prev) =>
-              prev && prev.id === prog.book_id
-                ? {
-                    ...prev,
-                    current_chapter: prog.current_chapter,
-                    current_progress: prog.current_progress,
-                    last_read_unix: prog.last_read_unix,
-                    reading_secs: prog.reading_secs ?? prev.reading_secs,
-                  }
-                : prev
-            );
-          }}
-          onRefreshBooks={refreshBooksList}
-          onImportBook={handleImportEbook}
-          onAppendQuoteToNote={onAppendToNote}
-        />
+                  : prev
+              );
+            }}
+            onRefreshBooks={refreshBooksList}
+            onImportBook={handleImportEbook}
+            onAppendQuoteToNote={onAppendToNote}
+            onLookupText={onLookupText}
+            onSpeakText={onSpeakText}
+            jumpToChapter={ebookJumpChapter}
+          />
+        </Suspense>
       ) : panelView === "rss" ? (
         <div className="docrun-view-enter flex min-h-0 flex-1 flex-col bg-slate-950">
           {/* Add RSS Feed Bar + Actions */}
@@ -4075,6 +4143,36 @@ const ReaderPane = memo(function ReaderPane({
               <Quote className="h-3 w-3" />
               <span>摘录进笔记</span>
             </button>
+
+            {onLookupText && (
+              <button
+                type="button"
+                onClick={() => {
+                  onLookupText(selectionPopup.quote);
+                  setSelectionPopup(null);
+                }}
+                className="flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/25 sm:px-2 sm:py-0.5"
+                title="划词查词与翻译"
+              >
+                <Languages className="h-3 w-3" />
+                <span>翻译</span>
+              </button>
+            )}
+
+            {onAskAi && (
+              <button
+                type="button"
+                onClick={() => {
+                  onAskAi(`请帮我清晰解释以下摘录内容，并结合上下文提炼重点：\n\n> ${selectionPopup.quote}`);
+                  setSelectionPopup(null);
+                }}
+                className="flex items-center gap-1 rounded-full bg-violet-500/20 px-2.5 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/30 sm:px-2 sm:py-0.5"
+                title="让 AI 助手解释选中内容"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>AI 问</span>
+              </button>
+            )}
 
             {selectionPopup.overlappingHighlightIds.length > 0 && (
               <button

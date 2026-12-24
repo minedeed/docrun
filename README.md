@@ -8,12 +8,14 @@
 
 ## 核心特性
 
-- **100% 本地标准 `.md` 文件 & 多元同步备份**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，支持重命名笔记/文件夹自动同步重写全库 `[[wikilinks]]`、目录树拖拽移动、笔记置顶、历史快照、回收站、孤立附件（`assets/`）扫描清理与整库批量导出离线 HTML 合集；内置 **百度网盘官方 OpenAPI 双向同步**、**WebDAV 双向云同步（坚果云 / Nextcloud / Alist）** 与 **Git 初始化/远程配置/一键同步**。
-- **双模编辑器**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图实时预览、YAML Frontmatter、折叠块、Callout、脚注、文档内正则查找跳转、`Ctrl+滚轮` 全局缩放、以及粘贴截图自动落盘 `assets/`。
-- **三合一沉浸阅读空间**：
-  - **类简悦网页阅读器**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持 9 套浅色/护眼/深色/E-Ink 主题、原网页/内置窗口切换、划词多色高亮与批注、摘录回链卡片，以及**教程代码块原地断网沙箱试运行**；
-  - **原生电子书直读（EPUB / AZW3 / MOBI / TXT / CBZ 漫画 / PDF）**：保留原书排版与图片，支持 TXT 自动分章、跨章无缝连续滚动、左右翻页与**宽屏双栏对开**、书架检索排序、阅读时长统计、联动全局字体与页边距/行距排版、**书签/书内高亮批注与跨章节全文搜索**；
-  - **RSS / Atom 订阅阅读**：内置精选推荐目录、OPML 分类导入导出、订阅源重命名与分组编辑、未读/星标收藏与站内搜索、自动抓取全文，支持**打开自动刷新与后台定时刷新计划**。
+- **100% 本地标准 `.md` 文件 & 三向安全云同步**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，支持重命名笔记/文件夹自动同步重写全库 `[[wikilinks]]`、目录树拖拽移动、笔记置顶、历史快照、回收站、孤立图片/附件（`assets/`、`**/assets/**` 与散落图）缩略图预览与按项清理（支持同步清理云端）；内置 **百度网盘官方 OpenAPI**、**WebDAV（坚果云 / Nextcloud / Alist）**、**S3 / Cloudflare R2 / OSS / MinIO** 三向双向云同步与多目标备份，以及 **Git 一键同步**——支持双向删除与重命名传播、远程清空保护、RSS/电子书进度与批注 JSON 智能合并、打开/保存/定时自动同步、**同步冲突可视化合并**、**本机 AES-256-GCM 凭据加密库**，以及可选 **端到端加密（E2EE）云同步**。
+- **双模编辑器 & BYOK AI 助手**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图按需懒加载预览、YAML Frontmatter、折叠块、Callout、脚注、文档内正则查找跳转、`Ctrl+滚轮` 全局缩放与粘贴截图自动落盘 `assets/`；内置 **BYOK 本地 / 云端 AI 写作与知识助手**（直连本机 **Ollama** 或 DeepSeek / OpenAI / SiliconFlow / OpenRouter 兼容接口，支持当前笔记上下文、全库 FTS5 RAG 检索问答与流式输出）。
+- **三合一沉浸阅读空间 × 全局批注沉淀**：
+  - **类简悦网页阅读器 & 浏览器剪藏扩展**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持 9 套浅色/护眼/深色/E-Ink 主题、原网页/内置窗口切换、划词多色高亮与点击浮窗批注、摘录回链卡片、**划词查词翻译与生词本（`Vocabulary.md`）**、**语音朗读（TTS）**，以及**教程代码块原地断网沙箱试运行**；附带 Chrome / Edge MV3 **浏览器剪藏插件（`extensions/web-clipper`）**，通过本地 Companion `/api/clip` 直接剪藏已登录渲染好的网页（公众号/知乎/付费专栏/内网文档）；
+  - **原生电子书 & PDF.js 直读（EPUB / AZW3 / MOBI / TXT / CBZ 漫画 / PDF）**：PDF 采用 **PDF.js 原生 Canvas + TextLayer 引擎**，支持目录、全文搜索、页码记忆、夜间反色/水墨高对比滤镜、音量键翻页与划词高亮批注；EPUB/AZW3/TXT 支持跨章无缝滚动、左右翻页与宽屏双栏对开、章节 TTS 朗读、阅读时长统计与书内全文搜索；
+  - **RSS / Atom 订阅阅读 & 官方 RSS Bridge**：接入 `docrun.ink/rss` 官方热榜/动态推荐源目录、OPML 分类导入导出、GB18030/UTF-8 编码自动识别、未读/星标过滤、全文抓取与打开/后台定时自动刷新；
+  - **全局高亮与批注汇总中心**：跨所有电子书、PDF 与网页文章统一检索筛选高亮与想法，支持一键跳回原文章节/页码，并**按章节一键生成或增量更新为 `Reading Notes/<标题>.md` 读书笔记**（自动保留手写总结）。
+- **日记月历与写作/阅读统计热力图**：提供交互式月历视图（一键打开或新建任意日期日记）、近半年 GitHub 风格活跃热力图、连续记录天数（Streak）、累计字数与累计阅读时长统计。
 - **移动端与墨水屏（DocRun Ink）深度适配**：
   - 提供独立共存的 Android 标准版与 **DocRun Ink 墨水屏版** APK：水墨皮肤零动画无残影（其余皮肤保留流畅侧边栏与抽屉动画）、纯白高对比、音量键翻页、内容感知自适应分页、系统「打开方式」与「分享到 DocRun」、Android 预测性返回手势栈及移动端全屏单栏弹窗布局。
 - **不限制语言的本地沙箱引擎**：
@@ -35,11 +37,13 @@
 ├── crates/
 │   ├── docrun-sandbox/   # 跨平台本地沙箱 Trait（Linux bwrap 主力 + landlock 兜底）
 │   ├── docrun-runner/    # 声明式 TOML 多语言调度、工具链探测与 Vault 自定义覆写
-│   ├── docrun-vault/     # 本地 .md 读写、POSIX 路径规范、SQLite FTS5 全文/标签/双链索引
-│   └── docrun-reader/    # 网页抓取、防盗链图片离线缓存与高亮批注持久化
+│   ├── docrun-vault/     # 本地 .md 读写、SQLite FTS5 索引、冲突扫描、孤儿清理与写作热力图统计
+│   └── docrun-reader/    # 网页抓取、RSS、原生电子书/PDF、全局批注汇总与词典查词翻译
+├── extensions/
+│   └── web-clipper/      # Chrome / Edge MV3 浏览器剪藏扩展（对接本地 Companion /api/clip）
 ├── runners/              # 内置语言 TOML 模板（打包时随安装包自动分发）
-├── src-tauri/            # Tauri v2 跨端壳子、IPC 流式 Channel 与 Linux 打包配置
-├── frontend/             # React 19 + TypeScript + Tailwind CSS v4 + TipTap + CodeMirror 6
+├── src-tauri/            # Tauri v2 跨端壳子、三向加密云同步、本地加密凭据库与 BYOK AI 流式代理
+├── frontend/             # React 19 + TypeScript + Tailwind CSS v4 + TipTap + CodeMirror 6 + PDF.js（按需懒加载）
 └── docs/RUNNERS.md       # 自定义多语言 Runner TOML 编写指南
 ```
 

@@ -13,6 +13,7 @@ import {
   FilePlus2,
   FileUp,
   FolderInput,
+  Highlighter,
   Info,
   Loader2,
   Menu,
@@ -120,6 +121,9 @@ interface TitleBarProps {
   onOpenMacros: () => void;
   onOpenGraph: () => void;
   onOpenCompanion: () => void;
+  onOpenHighlightsHub?: () => void;
+  onOpenAiAssistant?: () => void;
+  onOpenCalendarStats?: () => void;
   onExportHtml: () => void;
   onExportMarkdown: () => void;
   onExportPdf: () => void;
@@ -172,6 +176,9 @@ export default function TitleBar({
   onOpenMacros,
   onOpenGraph,
   onOpenCompanion,
+  onOpenHighlightsHub,
+  onOpenAiAssistant,
+  onOpenCalendarStats,
   onExportHtml,
   onExportMarkdown,
   onExportPdf,
@@ -341,20 +348,6 @@ export default function TitleBar({
 
   const drawerTouchRef = useRef<{ x: number; y: number } | null>(null);
 
-  const handleDragMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDesktopTauri || e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("button, input, select, a, [data-menu-root]")) {
-      return;
-    }
-    setOpenMenu(null);
-    setMobileMenuOpen(false);
-    if (e.detail === 2) {
-      void getCurrentWindow().toggleMaximize();
-    } else {
-      void getCurrentWindow().startDragging();
-    }
-  };
-
   const menus: { id: MenuId; label: string; items: MenuItem[] }[] = [
     {
       id: "file",
@@ -500,8 +493,24 @@ export default function TitleBar({
         {
           label: t("menu.graph"),
           onClick: onOpenGraph,
-          dividerAfter: true,
         },
+        ...(onOpenCalendarStats
+          ? [
+              {
+                label: "日记月历与写作统计热力图",
+                onClick: onOpenCalendarStats,
+              },
+            ]
+          : []),
+        ...(onOpenHighlightsHub
+          ? [
+              {
+                label: "全局高亮与批注汇总中心",
+                onClick: onOpenHighlightsHub,
+                dividerAfter: true,
+              },
+            ]
+          : []),
         {
           label: `${t("menu.zoomIn")} (+10%)`,
           shortcut: "Ctrl+=",
@@ -592,7 +601,24 @@ export default function TitleBar({
           label: t("menu.macros"),
           shortcut: "Ctrl+Shift+M",
           onClick: onOpenMacros,
+          dividerAfter: Boolean(onOpenAiAssistant || onOpenHighlightsHub),
         },
+        ...(onOpenAiAssistant
+          ? [
+              {
+                label: "BYOK AI 写作与知识助手（Ollama / OpenAI）",
+                onClick: onOpenAiAssistant,
+              },
+            ]
+          : []),
+        ...(onOpenHighlightsHub
+          ? [
+              {
+                label: "全局高亮批注汇总与读书笔记同步",
+                onClick: onOpenHighlightsHub,
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -616,18 +642,13 @@ export default function TitleBar({
 
   return (
     <header
-      data-tauri-drag-region
-      onMouseDown={handleDragMouseDown}
+      data-tauri-drag-region={isDesktopTauri ? "deep" : undefined}
       className={`docrun-no-print relative z-40 h-10 shrink-0 select-none items-center justify-between border-b border-slate-800/80 bg-slate-900 pl-2 pr-1 ${
         mobileHidden ? "hidden lg:flex" : "flex"
       }`}
     >
-      {/* Left: App Icon + Top-Left Menu Bar + Active File */}
-      <div
-        ref={menuBarRef}
-        data-menu-root
-        className="flex min-w-0 flex-1 items-center gap-0.5 overflow-visible"
-      >
+      {/* Left: App Icon + Top-Left Menu Bar + Active File + Flexible Drag Region */}
+      <div className="flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-visible">
         {!compactBar && (
           <div
             className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400"
@@ -639,7 +660,11 @@ export default function TitleBar({
 
         {/* Desktop Menu Bar (文件 / 编辑 / 视图 / 工具 / 帮助) */}
         {!compactBar && (
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div
+          ref={menuBarRef}
+          data-tauri-drag-region="false"
+          className="flex shrink-0 items-center gap-0.5"
+        >
           {menus.map((menu) => (
             <div key={menu.id} className="relative shrink-0">
               <button
@@ -803,7 +828,7 @@ export default function TitleBar({
 
         {/* Compact Hamburger Trigger (Mobile, Tablet, BOOX & High-Zoom Desktop) */}
         {compactBar && (
-        <div className="relative shrink-0">
+        <div data-tauri-drag-region="false" className="relative shrink-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
@@ -999,15 +1024,74 @@ export default function TitleBar({
                     </div>
                   </div>
 
-                  {/* Section 1: Core Mobile Actions (Clean — hides EmEditor/Sandbox/Graph desktop tools) */}
+                  {/* Section 1: Reader & Knowledge Shortcuts (Prioritized for Mobile & DocRun Ink) */}
                   <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
-                    常用操作
+                    阅读与知识
+                  </div>
+                  {[
+                    {
+                      label: "导入电子书（EPUB / AZW3 / PDF）",
+                      icon: <BookPlus className="h-4 w-4 text-emerald-400" />,
+                      action: onImportEbook,
+                    },
+                    ...(onOpenHighlightsHub
+                      ? [
+                          {
+                            label: "全局高亮与批注汇总（读书笔记）",
+                            icon: <Highlighter className="h-4 w-4 text-amber-400" />,
+                            action: onOpenHighlightsHub,
+                          },
+                        ]
+                      : []),
+                    ...(onOpenCalendarStats
+                      ? [
+                          {
+                            label: "日记月历与阅读/写作统计",
+                            icon: <Calendar className="h-4 w-4 text-sky-400" />,
+                            action: onOpenCalendarStats,
+                          },
+                        ]
+                      : []),
+                    ...(onOpenAiAssistant
+                      ? [
+                          {
+                            label: "AI 阅读与写作助手（BYOK）",
+                            icon: <Sparkles className="h-4 w-4 text-violet-400" />,
+                            action: onOpenAiAssistant,
+                          },
+                        ]
+                      : []),
+                  ].map((entry) => (
+                    <button
+                      key={entry.label}
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        entry.action();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left text-xs text-slate-200 active:bg-sky-500/20"
+                    >
+                      {entry.icon}
+                      <span>{entry.label}</span>
+                    </button>
+                  ))}
+
+                  <div className="my-2 border-t border-slate-800" />
+
+                  {/* Section 2: Notes & Core Settings */}
+                  <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">
+                    笔记与设置
                   </div>
                   {[
                     {
                       label: t("menu.newNote"),
                       icon: <FilePlus2 className="h-4 w-4 text-sky-400" />,
                       action: onNewNote,
+                    },
+                    {
+                      label: t("menu.dailyNote"),
+                      icon: <Calendar className="h-4 w-4 text-amber-400" />,
+                      action: onOpenDailyNote,
                     },
                     {
                       label: "打开本地 Markdown 文档",
@@ -1018,16 +1102,6 @@ export default function TitleBar({
                       label: "导入 Markdown 到笔记库",
                       icon: <FileUp className="h-4 w-4 text-emerald-400" />,
                       action: onImportMarkdown,
-                    },
-                    {
-                      label: t("menu.dailyNote"),
-                      icon: <Calendar className="h-4 w-4 text-amber-400" />,
-                      action: onOpenDailyNote,
-                    },
-                    {
-                      label: "导入电子书（EPUB / AZW3）",
-                      icon: <BookPlus className="h-4 w-4 text-emerald-400" />,
-                      action: onImportEbook,
                     },
                     {
                       label: t("menu.commandPalette"),
@@ -1143,14 +1217,14 @@ export default function TitleBar({
           </>
         )}
 
-        {/* Flexible Center Drag Region (placed after file + save pill so it never steals width and clips text) */}
-        {isDesktopTauri && !compactBar && (
+        {/* Flexible Center Drag Region (full header height across both normal and compact desktop layouts) */}
+        {isDesktopTauri && (
           <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
         )}
       </div>
 
       {/* Right: Search + Sandbox Badge + Mode Toggle + Reader Toggle + Window Controls */}
-      <div className="flex shrink-0 items-center gap-1 whitespace-nowrap sm:gap-1.5">
+      <div className="flex h-full shrink-0 items-center gap-1 whitespace-nowrap sm:gap-1.5">
         {!compactBar && (
         <button
           type="button"
@@ -1169,12 +1243,24 @@ export default function TitleBar({
         {!compactBar && effectiveBarWidth >= 1280 && (
         <button
           type="button"
-          onClick={onOpenDailyNote}
+          onClick={onOpenCalendarStats ?? onOpenDailyNote}
           className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
-          title={t("menu.dailyNote")}
+          title="日记月历与写作阅读统计热力图"
         >
           <Calendar className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.daily")}</span>
+        </button>
+        )}
+
+        {!compactBar && onOpenAiAssistant && effectiveBarWidth >= 1180 && (
+        <button
+          type="button"
+          onClick={onOpenAiAssistant}
+          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-violet-500/35 bg-violet-500/10 px-2 text-[11px] text-violet-300 transition hover:border-violet-400/60 hover:bg-violet-500/20"
+          title="打开 BYOK AI 写作与知识助手（支持本地 Ollama / OpenAI 兼容接口）"
+        >
+          <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
+          <span>AI</span>
         </button>
         )}
 
@@ -1191,7 +1277,7 @@ export default function TitleBar({
         )}
 
         {!compactBar && (
-        <div ref={themePickerRef} data-menu-root className="relative block shrink-0">
+        <div ref={themePickerRef} data-tauri-drag-region="false" className="relative block shrink-0">
           <button
             type="button"
             onClick={() => setThemePickerOpen((v) => !v)}
@@ -1319,7 +1405,7 @@ export default function TitleBar({
         )}
 
         {/* Global Zoom Quick Control (All Platforms: Phone, Tablet, E-Ink & Desktop) */}
-        <div ref={zoomPickerRef} data-menu-root className="relative shrink-0">
+        <div ref={zoomPickerRef} data-tauri-drag-region="false" className="relative shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -1526,6 +1612,7 @@ export default function TitleBar({
         )}
 
         <div
+          data-tauri-drag-region="false"
           className={`${editorModeToggleClassName} h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]`}
         >
           <button
@@ -1555,6 +1642,7 @@ export default function TitleBar({
         {/* 3-way Desktop Workspace View Switcher: Editor Only | Split (Resizable) | Reader Only */}
         {!compactBar && effectiveBarWidth >= 1024 && (
         <div
+          data-tauri-drag-region="false"
           className="flex h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]"
           title={`切换工作区视图（分屏模式可拖动中间分割线调节宽度，快捷键 ${keybindings.toggleReader}）`}
         >
@@ -1583,7 +1671,10 @@ export default function TitleBar({
 
         {/* Custom Desktop Window Controls */}
         {isDesktopTauri && (
-          <div className="ml-1 flex shrink-0 items-center border-l border-slate-800/80 pl-1">
+          <div
+            data-tauri-drag-region="false"
+            className="ml-1 flex shrink-0 items-center border-l border-slate-800/80 pl-1"
+          >
             <button
               type="button"
               onClick={() => void getCurrentWindow().minimize()}

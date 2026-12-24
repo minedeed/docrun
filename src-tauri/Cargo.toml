@@ -19,9 +19,14 @@ docrun-sandbox = { path = "../crates/docrun-sandbox" }
 docrun-vault = { path = "../crates/docrun-vault" }
 notify = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2.11", features = [] }
 tauri-plugin-dialog = "2"
 tokio.workspace = true
 tokio-util.workspace = true

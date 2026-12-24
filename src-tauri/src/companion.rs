@@ -218,6 +218,24 @@ struct TrashIdReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct WebClipReq {
+    url: String,
+    title: String,
+    #[serde(default)]
+    html: String,
+    #[serde(default)]
+    markdown: String,
+    #[serde(default)]
+    byline: Option<String>,
+    #[serde(default)]
+    site_name: Option<String>,
+    #[serde(default)]
+    mode: String, // "reader" | "note"
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ReadRevisionReq {
     rel_path: String,
     rev_id: String,
@@ -1526,6 +1544,124 @@ async fn handle_connection(
                 }
                 Ok(Err(e)) => write_error_json(&mut stream, 404, &e).await?,
                 Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+            }
+        }
+        ("POST", "/api/clip") => {
+            let req: WebClipReq = match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_error_json(&mut stream, 400, &format!("无效剪藏数据: {e}")).await?;
+                    return Ok(());
+                }
+            };
+            let Some(root) = current_vault_root(&ctx) else {
+                write_error_json(&mut stream, 404, "桌面端尚未打开笔记库").await?;
+                return Ok(());
+            };
+            let mode = if req.mode.eq_ignore_ascii_case("note") {
+                "note"
+            } else {
+                "reader"
+            };
+            if mode == "note" {
+                match tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    let clean_title: String = req
+                        .title
+                        .trim()
+                        .chars()
+                        .map(|c| match c {
+                            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => {
+                                '-'
+                            }
+                            _ => c,
+                        })
+                        .collect();
+                    let safe_name = clean_title.trim().trim_matches('.');
+                    let base_name = if safe_name.is_empty() {
+                        "网页剪藏".to_string()
+                    } else {
+                        safe_name.chars().take(72).collect()
+                    };
+                    let mut rel_path = format!("Clippings/{base_name}.md");
+                    if root.join(&rel_path).exists() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() % 10000)
+                            .unwrap_or(1);
+                        rel_path = format!("Clippings/{base_name}-{ts}.md");
+                    }
+                    let mut tags = req
+                        .tags
+                        .into_iter()
+                        .map(|t| t.trim().trim_start_matches('#').to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>();
+                    if !tags.iter().any(|t| t == "web-clip") {
+                        tags.push("web-clip".to_string());
+                    }
+                    let body = if !req.markdown.trim().is_empty() {
+                        req.markdown
+                    } else {
+                        req.html
+                    };
+                    let full_md = format!(
+                        "---\ntitle: \"{}\"\nsource: \"{}\"\ntags: [{}]\n---\n\n# {}\n\n> 来源：<{}>\n\n{}\n",
+                        req.title.replace('"', "\\\""),
+                        req.url.replace('"', "\\\""),
+                        tags.join(", "),
+                        req.title.trim(),
+                        req.url.trim(),
+                        body.trim()
+                    );
+                    write_note(&root, &rel_path, &full_md).map_err(|e| e.to_string())?;
+                    let _ = index_single_note(&root, &rel_path, &full_md);
+                    Ok(rel_path)
+                })
+                .await
+                {
+                    Ok(Ok(rel_path)) => {
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "mode": "note",
+                            "rel_path": rel_path
+                        })
+                        .to_string();
+                        write_json_response(&mut stream, 200, "OK", &body).await?;
+                    }
+                    Ok(Err(e)) => write_error_json(&mut stream, 400, &e).await?,
+                    Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                }
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    let html = if !req.html.trim().is_empty() {
+                        req.html
+                    } else {
+                        format!("<article><pre>{}</pre></article>", req.markdown)
+                    };
+                    docrun_reader::save_article_snapshot(
+                        &root,
+                        req.url,
+                        req.title,
+                        req.byline,
+                        req.site_name,
+                        html,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(loaded)) => {
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "mode": "reader",
+                            "id": loaded.meta.id,
+                            "title": loaded.meta.title
+                        })
+                        .to_string();
+                        write_json_response(&mut stream, 200, "OK", &body).await?;
+                    }
+                    Ok(Err(e)) => write_error_json(&mut stream, 400, &e.to_string()).await?,
+                    Err(e) => write_error_json(&mut stream, 500, &e.to_string()).await?,
+                }
             }
         }
         ("GET", "/api/vault/trash") => {

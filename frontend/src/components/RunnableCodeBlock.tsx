@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CodeBlock from "@tiptap/extension-code-block";
 import { Fragment } from "@tiptap/pm/model";
 import {
@@ -53,8 +53,9 @@ import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
-import MermaidPreview from "./MermaidPreview";
 import SqlResultTables from "./SqlResultTables";
+
+const MermaidPreview = lazy(() => import("./MermaidPreview"));
 
 type MermaidViewMode = "preview" | "split" | "code";
 
@@ -942,7 +943,15 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
             </div>
           )}
           {(mermaidView === "preview" || mermaidView === "split") && (
-            <MermaidPreview code={node.textContent} />
+            <Suspense
+              fallback={
+                <div className="px-4 py-6 text-center text-xs text-slate-500">
+                  正在加载 Mermaid 图表引擎...
+                </div>
+              }
+            >
+              <MermaidPreview code={node.textContent} />
+            </Suspense>
           )}
         </div>
       ) : editorMounted ? (

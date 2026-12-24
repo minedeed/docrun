@@ -1,3 +1,10 @@
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use hmac::Hmac;
+use pbkdf2::pbkdf2;
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -1235,4 +1242,208 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_sync_cipher_e2ee_roundtrip_and_wrong_passphrase() {
+        let mut enc = SyncCipher::new(Some("my-strong-passphrase")).unwrap();
+        let plain = b"# Secret Markdown Note\nHello E2EE!";
+        let ct = enc.encrypt(plain).unwrap();
+        assert!(is_e2ee_payload(&ct));
+        assert!(!String::from_utf8_lossy(&ct).contains("Secret Markdown"));
+
+        let mut dec = SyncCipher::new(Some("my-strong-passphrase")).unwrap();
+        assert_eq!(dec.decrypt(&ct).unwrap(), plain);
+
+        // Plaintext remote files pass through untouched
+        assert_eq!(dec.decrypt(b"plain text").unwrap(), b"plain text");
+
+        // Wrong passphrase rejects cleanly
+        let mut wrong = SyncCipher::new(Some("wrong-pass")).unwrap();
+        assert!(wrong.decrypt(&ct).is_err());
+
+        // Missing passphrase rejects encrypted payload cleanly
+        assert!(decrypt_remote_bytes_opt(None, &ct).is_err());
+        assert_eq!(decrypt_remote_bytes_opt(None, b"plain").unwrap(), b"plain");
+    }
+}
+
+// ============================================================================
+// Optional End-to-End Encryption (E2EE) for Cloud Sync (`DOCRUN_E2EE_V1`)
+// ============================================================================
+
+const E2EE_MAGIC: &[u8; 16] = b"DOCRUN_E2EE_V1\0\0";
+const E2EE_PBKDF2_ROUNDS: u32 = 60_000;
+
+pub fn is_e2ee_payload(bytes: &[u8]) -> bool {
+    bytes.len() >= E2EE_MAGIC.len() + 16 + 12 + 16 && &bytes[..16] == E2EE_MAGIC
+}
+
+/// Session-scoped AES-256-GCM cipher with PBKDF2-HMAC-SHA256 key caching by salt.
+/// Reuses one random 16-byte session salt for uploads while generating a fresh random
+/// 12-byte nonce per file, so syncing hundreds of files stays millisecond-fast.
+pub struct SyncCipher {
+    passphrase: String,
+    upload_salt: [u8; 16],
+    key_cache: HashMap<[u8; 16], [u8; 32]>,
+}
+
+impl SyncCipher {
+    pub fn new(passphrase: Option<&str>) -> Option<Self> {
+        let clean = passphrase.map(str::trim).filter(|s| !s.is_empty())?;
+        let mut upload_salt = [0u8; 16];
+        if getrandom::getrandom(&mut upload_salt).is_err() {
+            return None;
+        }
+        Some(Self {
+            passphrase: clean.to_string(),
+            upload_salt,
+            key_cache: HashMap::new(),
+        })
+    }
+
+    fn derive_key(&mut self, salt: [u8; 16]) -> [u8; 32] {
+        if let Some(k) = self.key_cache.get(&salt) {
+            return *k;
+        }
+        let mut key = [0u8; 32];
+        let _ = pbkdf2::<Hmac<Sha256>>(
+            self.passphrase.as_bytes(),
+            &salt,
+            E2EE_PBKDF2_ROUNDS,
+            &mut key,
+        );
+        self.key_cache.insert(salt, key);
+        key
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let salt = self.upload_salt;
+        let key = self.derive_key(salt);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::getrandom(&mut nonce_bytes)
+            .map_err(|e| format!("生成 E2EE 随机 Nonce 失败: {e}"))?;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .map_err(|_| "E2EE 加密失败".to_string())?;
+        let mut out = Vec::with_capacity(16 + 16 + 12 + ct.len());
+        out.extend_from_slice(E2EE_MAGIC);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        if !is_e2ee_payload(data) {
+            return Ok(data.to_vec());
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&data[16..32]);
+        let nonce = Nonce::from_slice(&data[32..44]);
+        let key = self.derive_key(salt);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+        cipher
+            .decrypt(nonce, &data[44..])
+            .map_err(|_| "E2EE 解密失败：加密口令不正确或云端文件已损坏".to_string())
+    }
+}
+
+pub fn encrypt_upload_bytes_opt(
+    cipher: Option<&mut SyncCipher>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    match cipher {
+        Some(c) => c.encrypt(plaintext),
+        None => Ok(plaintext.to_vec()),
+    }
+}
+
+pub fn decrypt_remote_bytes_opt(
+    cipher: Option<&mut SyncCipher>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    if !is_e2ee_payload(remote_bytes) {
+        return Ok(remote_bytes.to_vec());
+    }
+    match cipher {
+        Some(c) => c.decrypt(remote_bytes),
+        None => Err("云端文件已启用端到端加密（E2EE），请先在同步设置中填写正确的加密口令".to_string()),
+    }
+}
+
+fn e2ee_key_cache() -> &'static std::sync::Mutex<HashMap<([u8; 32], [u8; 16]), [u8; 32]>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<([u8; 32], [u8; 16]), [u8; 32]>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn process_upload_salt() -> [u8; 16] {
+    static SALT: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let mut s = [0u8; 16];
+        let _ = getrandom::getrandom(&mut s);
+        s
+    })
+}
+
+fn cached_derive_e2ee_key(passphrase: &str, salt: [u8; 16]) -> [u8; 32] {
+    use sha2::Digest;
+    let pass_hash: [u8; 32] = Sha256::digest(passphrase.as_bytes()).into();
+    if let Ok(guard) = e2ee_key_cache().lock() {
+        if let Some(k) = guard.get(&(pass_hash, salt)) {
+            return *k;
+        }
+    }
+    let mut key = [0u8; 32];
+    let _ = pbkdf2::<Hmac<Sha256>>(passphrase.as_bytes(), &salt, E2EE_PBKDF2_ROUNDS, &mut key);
+    if let Ok(mut guard) = e2ee_key_cache().lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert((pass_hash, salt), key);
+    }
+    key
+}
+
+/// Stateless 1-line helper for sync backends: encrypts upload payload if E2EE passphrase is set.
+pub fn encrypt_for_sync(passphrase: Option<&str>, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(clean) = passphrase.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(plaintext.to_vec());
+    };
+    let salt = process_upload_salt();
+    let key = cached_derive_e2ee_key(clean, salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|e| format!("生成 E2EE 随机 Nonce 失败: {e}"))?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| "E2EE 加密失败".to_string())?;
+    let mut out = Vec::with_capacity(16 + 16 + 12 + ct.len());
+    out.extend_from_slice(E2EE_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Stateless 1-line helper for sync backends: decrypts downloaded payload if `DOCRUN_E2EE_V1` header is present.
+pub fn decrypt_from_sync(passphrase: Option<&str>, remote_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_e2ee_payload(remote_bytes) {
+        return Ok(remote_bytes.to_vec());
+    }
+    let Some(clean) = passphrase.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(
+            "云端文件已启用端到端加密（E2EE），请先在同步设置中填写正确的加密口令".to_string(),
+        );
+    };
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&remote_bytes[16..32]);
+    let nonce = Nonce::from_slice(&remote_bytes[32..44]);
+    let key = cached_derive_e2ee_key(clean, salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    cipher
+        .decrypt(nonce, &remote_bytes[44..])
+        .map_err(|_| "E2EE 解密失败：加密口令不正确或云端文件已损坏".to_string())
 }

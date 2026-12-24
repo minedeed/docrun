@@ -424,6 +424,8 @@ interface MarkdownEditorProps {
   onOpenCsvEditor?: () => void;
   onOpenDiffCompare?: () => void;
   onOpenMacros?: () => void;
+  onAskAi?: (prompt: string) => void;
+  onLookupText?: (text: string) => void;
   onShowToast?: (msg: string) => void;
 }
 
@@ -447,6 +449,8 @@ const MarkdownEditor = memo(function MarkdownEditor({
   onOpenCsvEditor,
   onOpenDiffCompare,
   onOpenMacros,
+  onAskAi,
+  onLookupText,
   onShowToast,
 }: MarkdownEditorProps) {
   const onChangeRef = useRef(onChange);
@@ -1503,6 +1507,31 @@ const MarkdownEditor = memo(function MarkdownEditor({
               : []),
           ],
         },
+        ...(onAskAi
+          ? [
+              {
+                id: "src-ask-ai",
+                label: hasSel ? "AI 润色 / 解释选中内容" : "打开 AI 写作助手",
+                icon: <Sparkles className="h-3.5 w-3.5 text-violet-400" />,
+                onClick: () =>
+                  onAskAi(
+                    hasSel
+                      ? `请帮我润色或清晰解释以下内容，必要时给出改进后的 Markdown：\n\n${selected}`
+                      : ""
+                  ),
+              },
+            ]
+          : []),
+        ...(onLookupText && hasSel
+          ? [
+              {
+                id: "src-lookup",
+                label: "划词查词 / 翻译",
+                icon: <Search className="h-3.5 w-3.5 text-emerald-400" />,
+                onClick: () => onLookupText(selected),
+              },
+            ]
+          : []),
         ...(onToggleEditorMode
           ? [
               {
@@ -1519,7 +1548,9 @@ const MarkdownEditor = memo(function MarkdownEditor({
     },
     [
       markdown,
+      onAskAi,
       onChange,
+      onLookupText,
       onOpenBinaryBase64,
       onOpenCsvEditor,
       onOpenDiffCompare,
@@ -2075,6 +2106,31 @@ const MarkdownEditor = memo(function MarkdownEditor({
           icon: <Search className="h-3.5 w-3.5" />,
           onClick: handleToggleFind,
         },
+        ...(onAskAi
+          ? [
+              {
+                id: "ed-ask-ai",
+                label: hasSel ? "AI 润色 / 解释选中内容" : "打开 AI 写作助手",
+                icon: <Sparkles className="h-3.5 w-3.5 text-violet-400" />,
+                onClick: () =>
+                  onAskAi(
+                    hasSel
+                      ? `请帮我润色或清晰解释以下内容，必要时给出改进后的 Markdown：\n\n${selText}`
+                      : ""
+                  ),
+              },
+            ]
+          : []),
+        ...(onLookupText && hasSel
+          ? [
+              {
+                id: "ed-lookup",
+                label: "划词查词 / 翻译",
+                icon: <Search className="h-3.5 w-3.5 text-emerald-400" />,
+                onClick: () => onLookupText(selText),
+              },
+            ]
+          : []),
         ...(onToggleEditorMode
           ? [
               {
@@ -2093,6 +2149,8 @@ const MarkdownEditor = memo(function MarkdownEditor({
     [
       editor,
       handleToggleFind,
+      onAskAi,
+      onLookupText,
       onOpenBinaryBase64,
       onOpenCsvEditor,
       onOpenDiffCompare,

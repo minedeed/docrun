@@ -1,12 +1,20 @@
 import { useEffect, useId, useState } from "react";
-import mermaid from "mermaid";
 import { AlertTriangle, Check, Copy } from "lucide-react";
 import { THEME_BY_ID, type AppTheme } from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
 
+type MermaidApi = typeof import("mermaid").default;
+let mermaidPromise: Promise<MermaidApi> | null = null;
 let lastMermaidTheme: AppTheme | null = null;
 
-function ensureMermaidTheme(appTheme: AppTheme) {
+function loadMermaid(): Promise<MermaidApi> {
+  if (!mermaidPromise) {
+    mermaidPromise = import("mermaid").then((m) => m.default);
+  }
+  return mermaidPromise;
+}
+
+function ensureMermaidTheme(mermaid: MermaidApi, appTheme: AppTheme) {
   if (lastMermaidTheme === appTheme) return;
   const p = THEME_BY_ID[appTheme].mermaid;
   mermaid.initialize({
@@ -56,12 +64,15 @@ export default function MermaidPreview({ code }: MermaidPreviewProps) {
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      ensureMermaidTheme(appTheme);
       const renderId = `docrun_mmd_${reactId}_${Date.now()}`;
-      void mermaid
-        .render(renderId, trimmed)
+      void loadMermaid()
+        .then((mermaid) => {
+          if (cancelled) return null;
+          ensureMermaidTheme(mermaid, appTheme);
+          return mermaid.render(renderId, trimmed);
+        })
         .then((res) => {
-          if (!cancelled) {
+          if (!cancelled && res) {
             setSvg(res.svg);
             setError(null);
           }

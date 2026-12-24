@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -41,38 +41,50 @@ import {
   X,
 } from "lucide-react";
 import CommandPalette, { type PaletteAction } from "./components/CommandPalette";
-import CompanionModal from "./components/CompanionModal";
 import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./components/ContextMenu";
-import CsvEditorModal from "./components/CsvEditorModal";
-import DiffCompareModal from "./components/DiffCompareModal";
-import EncodeDecodeModal, {
-  type EncodeDecodeTab,
-} from "./components/EncodeDecodeModal";
-import GlobalReplaceModal from "./components/GlobalReplaceModal";
-import HistoryTrashModal from "./components/HistoryTrashModal";
-import KnowledgeGraphModal from "./components/KnowledgeGraphModal";
-import LargeFileModal from "./components/LargeFileModal";
-import MacroModal from "./components/MacroModal";
+import type { EncodeDecodeTab } from "./components/EncodeDecodeModal";
 import MarkdownEditor, {
   type EditorMode,
   type EditorSelectionActions,
   type VaultNoteOption,
 } from "./components/MarkdownEditor";
 import ReaderPane, { type ReaderJumpTarget } from "./components/ReaderPane";
-import SettingsModal from "./components/SettingsModal";
-import TemplatesModal from "./components/TemplatesModal";
-import TextWorkbenchModal, {
-  type WorkbenchTab,
-} from "./components/TextWorkbenchModal";
+import type { WorkbenchTab } from "./components/TextWorkbenchModal";
 import TitleBar, { type WorkspaceViewMode } from "./components/TitleBar";
 import {
   getAutoCheckUpdateEnabled,
   UpdateAvailableModal,
   UpdateCheckCard,
 } from "./components/UpdatePanel";
+
+import TtsPlayerBar from "./components/TtsPlayerBar";
+import LookupPopover from "./components/LookupPopover";
+import { ttsController } from "./lib/tts";
+import {
+  getCachedSecret,
+  hydrateAndMigrateSecrets,
+  saveSecret,
+  SECRET_KEYS,
+} from "./lib/secureStore";
+
+const AiAssistantModal = lazy(() => import("./components/AiAssistantModal"));
+const CalendarStatsModal = lazy(() => import("./components/CalendarStatsModal"));
+const CompanionModal = lazy(() => import("./components/CompanionModal"));
+const CsvEditorModal = lazy(() => import("./components/CsvEditorModal"));
+const DiffCompareModal = lazy(() => import("./components/DiffCompareModal"));
+const EncodeDecodeModal = lazy(() => import("./components/EncodeDecodeModal"));
+const GlobalReplaceModal = lazy(() => import("./components/GlobalReplaceModal"));
+const HighlightsHubModal = lazy(() => import("./components/HighlightsHubModal"));
+const HistoryTrashModal = lazy(() => import("./components/HistoryTrashModal"));
+const KnowledgeGraphModal = lazy(() => import("./components/KnowledgeGraphModal"));
+const LargeFileModal = lazy(() => import("./components/LargeFileModal"));
+const MacroModal = lazy(() => import("./components/MacroModal"));
+const SettingsModal = lazy(() => import("./components/SettingsModal"));
+const TemplatesModal = lazy(() => import("./components/TemplatesModal"));
+const TextWorkbenchModal = lazy(() => import("./components/TextWorkbenchModal"));
 import { getToolchainGuide } from "./lib/diagnostics";
 import {
   dumpBase64TextToBinaryFile,
@@ -128,6 +140,7 @@ import {
   pickLocalMarkdownFile,
   readLocalTextFile,
   readVaultNote,
+  readerLoadArticle,
   refreshVault,
   renameVaultNote,
   rssListState,
@@ -143,6 +156,7 @@ import {
   vaultGetBacklinks,
   vaultGitStatus,
   vaultGitSync,
+  vaultListSyncConflicts,
   vaultListTags,
   vaultRenameFolder,
   vaultResolveWikilink,
@@ -159,7 +173,9 @@ import {
   type RssItem,
   type RssState,
   type S3BackupConfig,
+  type SyncConflictPair,
   type TagSummary,
+  type UnifiedHighlightItem,
   type WebDavConfig,
 } from "./lib/ipc";
 import { extractOutline } from "./lib/markdown";
@@ -303,11 +319,11 @@ export default function App() {
   const [dragDropActive, setDragDropActive] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
-    if (typeof localStorage === "undefined") return "split";
+    if (typeof localStorage === "undefined") return "editor";
     const saved = localStorage.getItem("docrun_workspace_view_v1");
     return saved === "editor" || saved === "split" || saved === "reader"
       ? saved
-      : "split";
+      : "editor";
   });
   const showReader = workspaceView !== "editor";
   const setShowReader = useCallback(
@@ -675,6 +691,16 @@ export default function App() {
   const [diffInitialRightPath, setDiffInitialRightPath] = useState<string | null>(
     null
   );
+  const [diffConflictInfo, setDiffConflictInfo] = useState<{
+    conflictRelPath: string;
+    originalRelPath: string;
+  } | null>(null);
+  const [syncConflicts, setSyncConflicts] = useState<SyncConflictPair[]>([]);
+  const [highlightsHubOpen, setHighlightsHubOpen] = useState(false);
+  const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
+  const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
+  const [calendarStatsOpen, setCalendarStatsOpen] = useState(false);
+  const [lookupQuery, setLookupQuery] = useState<string | null>(null);
   const [macroOpen, setMacroOpen] = useState(false);
   const [draftMacroCode, setDraftMacroCode] = useState<string | null>(null);
   const [macroListVersion, setMacroListVersion] = useState(0);
@@ -2518,6 +2544,30 @@ export default function App() {
         },
       },
       {
+        id: "highlights-hub",
+        label: "打开全局高亮与批注汇总中心（一键生成读书笔记）",
+        hint: "批注",
+        icon: "focus",
+        run: () => setHighlightsHubOpen(true),
+      },
+      {
+        id: "ai-assistant",
+        label: "打开 BYOK AI 写作与知识助手（Ollama / OpenAI）",
+        hint: "AI",
+        icon: "focus",
+        run: () => {
+          setAiInitialPrompt(null);
+          setAiAssistantOpen(true);
+        },
+      },
+      {
+        id: "calendar-stats",
+        label: "打开日记月历与写作/阅读统计热力图",
+        hint: "统计",
+        icon: "focus",
+        run: () => setCalendarStatsOpen(true),
+      },
+      {
         id: "shortcuts",
         label: "查看全部快捷键一览",
         icon: "keys",
@@ -3126,6 +3176,28 @@ export default function App() {
             ? "Git 仓库"
             : undefined;
 
+  // Hydrate encrypted app-local credential store & migrate legacy plaintext localStorage secrets
+  useEffect(() => {
+    void hydrateAndMigrateSecrets().then(() => {
+      setCloudSyncCheckNonce((n) => n + 1);
+    });
+  }, []);
+
+  const refreshSyncConflicts = useCallback(async () => {
+    try {
+      const list = await vaultListSyncConflicts();
+      setSyncConflicts(list);
+    } catch {
+      // ignore before vault loads
+    }
+  }, []);
+
+  useEffect(() => {
+    if (vault?.root) {
+      void refreshSyncConflicts();
+    }
+  }, [vault?.root, refreshSyncConflicts]);
+
   const cloudSyncConfigured = useMemo(() => {
     void cloudSyncCheckNonce;
     if (cloudSyncProvider === "none") return false;
@@ -3134,6 +3206,8 @@ export default function App() {
     try {
       if (cloudSyncProvider === "baidu") {
         const baiduRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
+        const tokenFromStore = getCachedSecret(SECRET_KEYS.BAIDU_ACCESS_TOKEN);
+        if (tokenFromStore) return true;
         if (baiduRaw) {
           const b = JSON.parse(baiduRaw) as Partial<BaiduPanConfig>;
           return Boolean(b.access_token?.trim());
@@ -3152,11 +3226,14 @@ export default function App() {
         const s3Raw = localStorage.getItem("docrun_s3_backup_config_v1");
         if (s3Raw) {
           const s = JSON.parse(s3Raw) as Partial<S3BackupConfig>;
+          const secret =
+            getCachedSecret(SECRET_KEYS.S3_SECRET_KEY) ||
+            s.secret_access_key?.trim();
           return Boolean(
             s.endpoint_url?.trim() &&
               s.bucket?.trim() &&
               s.access_key_id?.trim() &&
-              s.secret_access_key?.trim()
+              secret
           );
         }
         return false;
@@ -3262,22 +3339,32 @@ export default function App() {
         let baiduCfg: BaiduPanConfig | null = null;
         try {
           const bRaw = localStorage.getItem("docrun_baidu_pan_config_v1");
-          if (bRaw) {
-            const parsed = JSON.parse(bRaw) as Partial<BaiduPanConfig>;
-            if (parsed.access_token?.trim()) {
-              baiduCfg = {
-                oauth_relay_url: parsed.oauth_relay_url ?? "https://docrun.ink/oauth/baidu",
-                app_key: parsed.app_key ?? "",
-                secret_key: parsed.secret_key ?? "",
-                access_token: parsed.access_token ?? "",
-                refresh_token: parsed.refresh_token ?? "",
-                expires_at_unix: parsed.expires_at_unix ?? 0,
-                remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
-                sync_ebook_files: Boolean(parsed.sync_ebook_files),
-                conflict_strategy: settings.syncConflictStrategy,
-                auto_clean_orphans: settings.autoCleanOrphansOnSync,
-              };
-            }
+          const parsed = bRaw ? (JSON.parse(bRaw) as Partial<BaiduPanConfig>) : {};
+          const accessToken =
+            getCachedSecret(SECRET_KEYS.BAIDU_ACCESS_TOKEN) ||
+            parsed.access_token?.trim() ||
+            "";
+          if (accessToken) {
+            baiduCfg = {
+              oauth_relay_url: parsed.oauth_relay_url ?? "https://docrun.ink/oauth/baidu",
+              app_key: parsed.app_key ?? "",
+              secret_key:
+                getCachedSecret(SECRET_KEYS.BAIDU_SECRET_KEY) ||
+                parsed.secret_key ||
+                "",
+              access_token: accessToken,
+              refresh_token:
+                getCachedSecret(SECRET_KEYS.BAIDU_REFRESH_TOKEN) ||
+                parsed.refresh_token ||
+                "",
+              expires_at_unix: parsed.expires_at_unix ?? 0,
+              remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
+              sync_ebook_files: Boolean(parsed.sync_ebook_files),
+              conflict_strategy: settings.syncConflictStrategy,
+              auto_clean_orphans: settings.autoCleanOrphansOnSync,
+              e2ee_passphrase:
+                getCachedSecret(SECRET_KEYS.SYNC_E2EE_PASSPHRASE) || undefined,
+            };
           }
         } catch {
           // ignore
@@ -3295,11 +3382,16 @@ export default function App() {
           if (saveStateRef.current === "dirty") await flushSave();
           const report = await vaultBaiduSync(baiduCfg);
           if (report.refreshed_token) {
+            const newAccess = report.refreshed_token.access_token;
+            const newRefresh =
+              report.refreshed_token.refresh_token || baiduCfg.refresh_token;
+            void saveSecret(SECRET_KEYS.BAIDU_ACCESS_TOKEN, newAccess);
+            void saveSecret(SECRET_KEYS.BAIDU_REFRESH_TOKEN, newRefresh);
             const next = {
               ...baiduCfg,
-              access_token: report.refreshed_token.access_token,
-              refresh_token:
-                report.refreshed_token.refresh_token || baiduCfg.refresh_token,
+              secret_key: isTauriRuntime() ? "" : baiduCfg.secret_key,
+              access_token: isTauriRuntime() ? "" : newAccess,
+              refresh_token: isTauriRuntime() ? "" : newRefresh,
               expires_at_unix: report.refreshed_token.expires_at_unix,
             };
             localStorage.setItem("docrun_baidu_pan_config_v1", JSON.stringify(next));
@@ -3311,6 +3403,7 @@ export default function App() {
           if (localMutated) {
             await reloadVaultAfterSync();
           }
+          void refreshSyncConflicts();
           const anyChanged =
             localMutated ||
             report.uploaded > 0 ||
@@ -3341,11 +3434,16 @@ export default function App() {
               webdavCfg = {
                 endpoint_url: parsed.endpoint_url ?? "",
                 username: parsed.username ?? "",
-                password: parsed.password ?? "",
+                password:
+                  getCachedSecret(SECRET_KEYS.WEBDAV_PASSWORD) ||
+                  parsed.password ||
+                  "",
                 remote_root: parsed.remote_root?.trim() || "DocRunVault",
                 sync_ebook_files: Boolean(parsed.sync_ebook_files),
                 conflict_strategy: settings.syncConflictStrategy,
                 auto_clean_orphans: settings.autoCleanOrphansOnSync,
+                e2ee_passphrase:
+                  getCachedSecret(SECRET_KEYS.SYNC_E2EE_PASSPHRASE) || undefined,
               };
             }
           }
@@ -3371,6 +3469,7 @@ export default function App() {
           if (localMutated) {
             await reloadVaultAfterSync();
           }
+          void refreshSyncConflicts();
           const anyChanged =
             localMutated ||
             report.uploaded > 0 ||
@@ -3397,18 +3496,22 @@ export default function App() {
           const sRaw = localStorage.getItem("docrun_s3_backup_config_v1");
           if (sRaw) {
             const parsed = JSON.parse(sRaw) as Partial<S3BackupConfig>;
+            const secretKey =
+              getCachedSecret(SECRET_KEYS.S3_SECRET_KEY) ||
+              parsed.secret_access_key?.trim() ||
+              "";
             if (
               parsed.endpoint_url?.trim() &&
               parsed.bucket?.trim() &&
               parsed.access_key_id?.trim() &&
-              parsed.secret_access_key?.trim()
+              secretKey
             ) {
               s3Cfg = {
                 endpoint_url: parsed.endpoint_url.trim(),
                 region: parsed.region?.trim() || "auto",
                 bucket: parsed.bucket.trim(),
                 access_key_id: parsed.access_key_id.trim(),
-                secret_access_key: parsed.secret_access_key.trim(),
+                secret_access_key: secretKey,
                 prefix: parsed.prefix ?? "DocRunBackups",
                 force_path_style:
                   typeof parsed.force_path_style === "boolean"
@@ -3417,6 +3520,8 @@ export default function App() {
                 sync_ebook_files: Boolean(parsed.sync_ebook_files),
                 conflict_strategy: settings.syncConflictStrategy,
                 auto_clean_orphans: settings.autoCleanOrphansOnSync,
+                e2ee_passphrase:
+                  getCachedSecret(SECRET_KEYS.SYNC_E2EE_PASSPHRASE) || undefined,
               };
             }
           }
@@ -3445,6 +3550,7 @@ export default function App() {
           if (localMutated) {
             await reloadVaultAfterSync();
           }
+          void refreshSyncConflicts();
           const anyChanged =
             localMutated ||
             report.uploaded > 0 ||
@@ -3703,6 +3809,12 @@ export default function App() {
         }}
         onOpenGraph={() => setGraphOpen(true)}
         onOpenCompanion={() => setCompanionOpen(true)}
+        onOpenHighlightsHub={() => setHighlightsHubOpen(true)}
+        onOpenAiAssistant={() => {
+          setAiInitialPrompt(null);
+          setAiAssistantOpen(true);
+        }}
+        onOpenCalendarStats={() => setCalendarStatsOpen(true)}
         onExportHtml={() => void handleExportHtml()}
         onExportMarkdown={() => void handleExportMarkdown()}
         onExportPdf={handleExportPdf}
@@ -3720,6 +3832,43 @@ export default function App() {
           >
             关闭
           </button>
+        </div>
+      )}
+
+      {syncConflicts.length > 0 && (
+        <div className="docrun-no-print flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/12 px-4 py-1.5 text-xs text-amber-200">
+          <span>
+            检测到 <strong>{syncConflicts.length}</strong> 个云同步冲突副本（例如{" "}
+            <code className="font-mono text-[11px]">{syncConflicts[0].conflict_rel_path}</code>）
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                const pair = syncConflicts[0];
+                if (!pair) return;
+                if (pair.original_exists) {
+                  await loadNote(pair.original_rel_path);
+                }
+                setDiffInitialRightPath(pair.conflict_rel_path);
+                setDiffConflictInfo({
+                  conflictRelPath: pair.conflict_rel_path,
+                  originalRelPath: pair.original_rel_path,
+                });
+                setDiffCompareOpen(true);
+              }}
+              className="rounded-md bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+            >
+              一键对比合并
+            </button>
+            <button
+              type="button"
+              onClick={() => setSyncConflicts([])}
+              className="text-amber-300/80 hover:underline"
+            >
+              稍后提醒
+            </button>
+          </div>
         </div>
       )}
 
@@ -4757,6 +4906,11 @@ export default function App() {
                     setDraftMacroCode(null);
                     setMacroOpen(true);
                   }}
+                  onAskAi={(prompt) => {
+                    setAiInitialPrompt(prompt);
+                    setAiAssistantOpen(true);
+                  }}
+                  onLookupText={(txt) => setLookupQuery(txt)}
                   onShowToast={showToast}
                 />
               </div>
@@ -4905,6 +5059,13 @@ export default function App() {
             rssRefreshNonce={rssRefreshNonce}
             onRssChange={setSidebarRss}
             onNotify={showToast}
+            onOpenHighlightsHub={() => setHighlightsHubOpen(true)}
+            onLookupText={(txt) => setLookupQuery(txt)}
+            onSpeakText={(txt, label) => ttsController.speak(txt, label)}
+            onAskAi={(prompt) => {
+              setAiInitialPrompt(prompt);
+              setAiAssistantOpen(true);
+            }}
           />
         </aside>
         </div>
@@ -5043,218 +5204,421 @@ export default function App() {
       />
 
       {/* Settings Center Modal (`Ctrl+,`) */}
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsInitialTab}
-        autoScanOrphansNonce={autoScanOrphansNonce}
-        onClose={() => {
-          setSettingsOpen(false);
-          setCloudSyncCheckNonce((n) => n + 1);
-        }}
-        onBeforeSync={async () => {
-          if (saveStateRef.current === "dirty") {
-            await flushSave();
-          }
-        }}
-        onTriggerCloudSync={handleQuickCloudSync}
-        onVaultRestored={reloadVaultAfterSync}
-        onOpenCompanion={() => setCompanionOpen(true)}
-        onShowToast={showToast}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsInitialTab}
+            autoScanOrphansNonce={autoScanOrphansNonce}
+            onClose={() => {
+              setSettingsOpen(false);
+              setCloudSyncCheckNonce((n) => n + 1);
+            }}
+            onBeforeSync={async () => {
+              if (saveStateRef.current === "dirty") {
+                await flushSave();
+              }
+            }}
+            onTriggerCloudSync={handleQuickCloudSync}
+            onVaultRestored={reloadVaultAfterSync}
+            onOpenCompanion={() => setCompanionOpen(true)}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* Note Templates Modal (`Ctrl+Shift+T`) */}
-      <TemplatesModal
-        open={templatesOpen}
-        vaultEntries={vault?.entries ?? []}
-        activeNoteTitle={activeNotePath ? activeNoteTitle : null}
-        activeMarkdown={markdown}
-        onClose={() => setTemplatesOpen(false)}
-        onCreateFromTemplate={async (relPath, content) => {
-          try {
-            if (saveStateRef.current === "dirty") await flushSave();
-            let target = relPath;
-            try {
-              const created = await createVaultNote(target, content);
-              target = created.rel_path;
-            } catch {
-              const suffix = String(Date.now()).slice(-4);
-              target = relPath.replace(/\.md$/i, `-${suffix}.md`);
-              const created = await createVaultNote(target, content);
-              target = created.rel_path;
-            }
-            const snap = await refreshVault();
-            setVault(snap);
-            await loadNote(target);
-            showToast(`已从模板新建：${target}`);
-          } catch (err) {
-            setErrorBanner(`从模板新建失败: ${String(err)}`);
-          }
-        }}
-        onInsertIntoActive={(content) => handleAppendToNote(content)}
-        onSaveAsTemplate={async (tplName, content) => {
-          try {
-            const safe = tplName.replace(/[\\/:*?"<>|]+/g, "-") || "custom";
-            const rel = `templates/${safe}.md`;
-            await writeVaultNote(rel, content);
-            const snap = await refreshVault();
-            setVault(snap);
-            showToast(`已保存为自定义模板：${rel}`);
-          } catch (err) {
-            setErrorBanner(`保存模板失败: ${String(err)}`);
-          }
-        }}
-      />
+      {templatesOpen && (
+        <Suspense fallback={null}>
+          <TemplatesModal
+            open={templatesOpen}
+            vaultEntries={vault?.entries ?? []}
+            activeNoteTitle={activeNotePath ? activeNoteTitle : null}
+            activeMarkdown={markdown}
+            onClose={() => setTemplatesOpen(false)}
+            onCreateFromTemplate={async (relPath, content) => {
+              try {
+                if (saveStateRef.current === "dirty") await flushSave();
+                let target = relPath;
+                try {
+                  const created = await createVaultNote(target, content);
+                  target = created.rel_path;
+                } catch {
+                  const suffix = String(Date.now()).slice(-4);
+                  target = relPath.replace(/\.md$/i, `-${suffix}.md`);
+                  const created = await createVaultNote(target, content);
+                  target = created.rel_path;
+                }
+                const snap = await refreshVault();
+                setVault(snap);
+                await loadNote(target);
+                showToast(`已从模板新建：${target}`);
+              } catch (err) {
+                setErrorBanner(`从模板新建失败: ${String(err)}`);
+              }
+            }}
+            onInsertIntoActive={(content) => handleAppendToNote(content)}
+            onSaveAsTemplate={async (tplName, content) => {
+              try {
+                const safe = tplName.replace(/[\\/:*?"<>|]+/g, "-") || "custom";
+                const rel = `templates/${safe}.md`;
+                await writeVaultNote(rel, content);
+                const snap = await refreshVault();
+                setVault(snap);
+                showToast(`已保存为自定义模板：${rel}`);
+              } catch (err) {
+                setErrorBanner(`保存模板失败: ${String(err)}`);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Version History & Trash Modal (`Ctrl+Shift+Y`) */}
-      <HistoryTrashModal
-        open={historyTrashOpen}
-        initialTab={historyTrashTab}
-        activeNotePath={activeNotePath}
-        currentMarkdown={markdown}
-        onClose={() => setHistoryTrashOpen(false)}
-        onRestoreNoteContent={(content) => {
-          setEditorSeedMarkdown(content);
-          handleEditorChange(content);
-        }}
-        onTrashRestored={async (restoredRelPath) => {
-          const snap = await refreshVault();
-          setVault(snap);
-          await loadNote(restoredRelPath);
-        }}
-        onShowToast={showToast}
-      />
+      {historyTrashOpen && (
+        <Suspense fallback={null}>
+          <HistoryTrashModal
+            open={historyTrashOpen}
+            initialTab={historyTrashTab}
+            activeNotePath={activeNotePath}
+            currentMarkdown={markdown}
+            onClose={() => setHistoryTrashOpen(false)}
+            onRestoreNoteContent={(content) => {
+              setEditorSeedMarkdown(content);
+              handleEditorChange(content);
+            }}
+            onTrashRestored={async (restoredRelPath) => {
+              const snap = await refreshVault();
+              setVault(snap);
+              await loadNote(restoredRelPath);
+            }}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* Vault Global Search & Replace Modal (`Ctrl+Shift+H`) */}
-      <GlobalReplaceModal
-        open={globalReplaceOpen}
-        onClose={() => setGlobalReplaceOpen(false)}
-        onOpenNote={(relPath) => void loadNote(relPath)}
-        onReplaced={async (report) => {
-          const snap = await refreshVault();
-          setVault(snap);
-          void refreshKnowledgeMeta();
-          if (activeNoteRef.current) {
-            try {
-              const disk = await readVaultNote(activeNoteRef.current);
-              applyExternalMarkdown(disk);
-              setSaveState("saved");
-            } catch {
-              // ignore
-            }
-          }
-          showToast(
-            `全局替换完成：共更新 ${report.files_affected} 篇笔记（${report.total_matches} 处）`
-          );
-        }}
-      />
+      {globalReplaceOpen && (
+        <Suspense fallback={null}>
+          <GlobalReplaceModal
+            open={globalReplaceOpen}
+            onClose={() => setGlobalReplaceOpen(false)}
+            onOpenNote={(relPath) => void loadNote(relPath)}
+            onReplaced={async (report) => {
+              const snap = await refreshVault();
+              setVault(snap);
+              void refreshKnowledgeMeta();
+              if (activeNoteRef.current) {
+                try {
+                  const disk = await readVaultNote(activeNoteRef.current);
+                  applyExternalMarkdown(disk);
+                  setSaveState("saved");
+                } catch {
+                  // ignore
+                }
+              }
+              showToast(
+                `全局替换完成：共更新 ${report.files_affected} 篇笔记（${report.total_matches} 处）`
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Dedicated Encode / Decode & Binary <-> Base64 Popup Window */}
-      <EncodeDecodeModal
-        open={encodeDecodeOpen}
-        initialTab={encodeDecodeTab}
-        initialSelectedText={encodeDecodeSelectedText}
-        fullDocumentText={editorFlushRef.current?.() ?? markdown}
-        onClose={() => setEncodeDecodeOpen(false)}
-        onInsertAtCursor={(txt) => {
-          if (editorSelectionRef.current) {
-            editorSelectionRef.current.insertAtCursor(txt);
-          } else {
-            const cur = editorFlushRef.current?.() ?? latestMarkdownRef.current;
-            handleApplyTransformedMarkdown(cur ? `${cur}\n${txt}` : txt);
-          }
-        }}
-        onReplaceSelectionOrDoc={(txt, hadSel) => {
-          if (hadSel && editorSelectionRef.current?.replaceSelection(txt)) {
-            return;
-          }
-          handleApplyTransformedMarkdown(txt);
-        }}
-        onShowToast={showToast}
-      />
+      {encodeDecodeOpen && (
+        <Suspense fallback={null}>
+          <EncodeDecodeModal
+            open={encodeDecodeOpen}
+            initialTab={encodeDecodeTab}
+            initialSelectedText={encodeDecodeSelectedText}
+            fullDocumentText={editorFlushRef.current?.() ?? markdown}
+            onClose={() => setEncodeDecodeOpen(false)}
+            onInsertAtCursor={(txt) => {
+              if (editorSelectionRef.current) {
+                editorSelectionRef.current.insertAtCursor(txt);
+              } else {
+                const cur = editorFlushRef.current?.() ?? latestMarkdownRef.current;
+                handleApplyTransformedMarkdown(cur ? `${cur}\n${txt}` : txt);
+              }
+            }}
+            onReplaceSelectionOrDoc={(txt, hadSel) => {
+              if (hadSel && editorSelectionRef.current?.replaceSelection(txt)) {
+                return;
+              }
+              handleApplyTransformedMarkdown(txt);
+            }}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* EmEditor Text Cleaning, Line Ops, Encoding & Batch Replace Workbench */}
-      <TextWorkbenchModal
-        open={textWorkbenchOpen}
-        initialTab={textWorkbenchTab}
-        initialText={editorFlushRef.current?.() ?? markdown}
-        onClose={() => setTextWorkbenchOpen(false)}
-        onApplyToNote={handleApplyTransformedMarkdown}
-        onCreateNoteFromText={(title, content) =>
-          void handleCreateNoteFromText(title, content)
-        }
-        onSendRecordedMacro={(code) => {
-          setTextWorkbenchOpen(false);
-          setDraftMacroCode(code);
-          setMacroOpen(true);
-        }}
-      />
+      {textWorkbenchOpen && (
+        <Suspense fallback={null}>
+          <TextWorkbenchModal
+            open={textWorkbenchOpen}
+            initialTab={textWorkbenchTab}
+            initialText={editorFlushRef.current?.() ?? markdown}
+            onClose={() => setTextWorkbenchOpen(false)}
+            onApplyToNote={handleApplyTransformedMarkdown}
+            onCreateNoteFromText={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+            onSendRecordedMacro={(code) => {
+              setTextWorkbenchOpen(false);
+              setDraftMacroCode(code);
+              setMacroOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* EmEditor CSV / TSV Cell Editor */}
-      <CsvEditorModal
-        open={csvEditorOpen}
-        initialMarkdown={editorFlushRef.current?.() ?? markdown}
-        onClose={() => setCsvEditorOpen(false)}
-        onInsertIntoNote={(snippet) => handleAppendToNote(snippet)}
-        onCreateNoteFromText={(title, content) =>
-          void handleCreateNoteFromText(title, content)
-        }
-      />
+      {csvEditorOpen && (
+        <Suspense fallback={null}>
+          <CsvEditorModal
+            open={csvEditorOpen}
+            initialMarkdown={editorFlushRef.current?.() ?? markdown}
+            onClose={() => setCsvEditorOpen(false)}
+            onInsertIntoNote={(snippet) => handleAppendToNote(snippet)}
+            onCreateNoteFromText={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+          />
+        </Suspense>
+      )}
 
       {/* EmEditor Large File Stream Controller */}
-      <LargeFileModal
-        open={largeFileOpen}
-        onClose={() => setLargeFileOpen(false)}
-        onCreateNoteFromText={(title, content) =>
-          void handleCreateNoteFromText(title, content)
-        }
-      />
+      {largeFileOpen && (
+        <Suspense fallback={null}>
+          <LargeFileModal
+            open={largeFileOpen}
+            onClose={() => setLargeFileOpen(false)}
+            onCreateNoteFromText={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+          />
+        </Suspense>
+      )}
 
-      {/* EmEditor Side-by-Side Diff Compare & Merge */}
-      <DiffCompareModal
-        open={diffCompareOpen}
-        activeNotePath={activeNotePath}
-        initialRightNotePath={diffInitialRightPath}
-        currentText={editorFlushRef.current?.() ?? markdown}
-        vaultNotes={allNotes}
-        onClose={() => {
-          setDiffCompareOpen(false);
-          setDiffInitialRightPath(null);
+      {/* EmEditor Side-by-Side Diff Compare & Sync Conflict Merge */}
+      {diffCompareOpen && (
+        <Suspense fallback={null}>
+          <DiffCompareModal
+            open={diffCompareOpen}
+            activeNotePath={activeNotePath}
+            initialRightNotePath={diffInitialRightPath}
+            conflictInfo={diffConflictInfo}
+            currentText={editorFlushRef.current?.() ?? markdown}
+            vaultNotes={allNotes}
+            onClose={() => {
+              setDiffCompareOpen(false);
+              setDiffInitialRightPath(null);
+              setDiffConflictInfo(null);
+            }}
+            onApplyLeftText={handleApplyTransformedMarkdown}
+            onResolveConflict={async (
+              resolvedText,
+              conflictRelPath,
+              originalRelPath
+            ) => {
+              try {
+                await writeVaultNote(originalRelPath, resolvedText);
+                await deleteVaultNote(conflictRelPath);
+                const snap = await refreshVault();
+                setVault(snap);
+                await loadNote(originalRelPath);
+                setDiffCompareOpen(false);
+                setDiffInitialRightPath(null);
+                setDiffConflictInfo(null);
+                await refreshSyncConflicts();
+                showToast(`已解决冲突并清理副本：${originalRelPath}`);
+              } catch (err) {
+                setErrorBanner(`解决冲突失败：${String(err)}`);
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Global Highlights & Annotations Hub Modal */}
+      {highlightsHubOpen && (
+        <Suspense fallback={null}>
+          <HighlightsHubModal
+            open={highlightsHubOpen}
+            onClose={() => setHighlightsHubOpen(false)}
+            onJumpToSource={(item: UnifiedHighlightItem) => {
+              setShowReader(true);
+              if (workspaceView === "editor") setWorkspaceView("split");
+              if (item.source_kind === "ebook") {
+                setMobileTab("books");
+                setReaderJumpTarget({
+                  openBookById: {
+                    bookId: item.source_id,
+                    chapterIndex: item.chapter_index ?? 0,
+                  },
+                  nonce: Date.now(),
+                });
+              } else {
+                void readerLoadArticle(item.source_id)
+                  .then((loaded) => {
+                    setReaderJumpTarget({
+                      importedArticle: loaded,
+                      nonce: Date.now(),
+                    });
+                  })
+                  .catch(() => {
+                    if (item.source_url) {
+                      setReaderJumpTarget({
+                        url: item.source_url,
+                        nonce: Date.now(),
+                      });
+                    }
+                  });
+              }
+            }}
+            onAppendToNote={handleAppendToNote}
+            onNoteSynced={async (relPath, created, count) => {
+              const snap = await refreshVault();
+              setVault(snap);
+              void refreshKnowledgeMeta();
+              await loadNote(relPath);
+              showToast(
+                `${created ? "已生成" : "已增量更新"}读书笔记 ${relPath}（共 ${count} 条批注）`
+              );
+            }}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* BYOK Local & Cloud AI Assistant Drawer */}
+      {aiAssistantOpen && (
+        <Suspense fallback={null}>
+          <AiAssistantModal
+            open={aiAssistantOpen}
+            initialPrompt={aiInitialPrompt}
+            activeNotePath={activeNotePath}
+            activeNoteMarkdown={editorFlushRef.current?.() ?? markdown}
+            onClose={() => setAiAssistantOpen(false)}
+            onInsertToNote={handleAppendToNote}
+            onCreateNote={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* Daily Notes Calendar & Writing/Reading Activity Heatmap */}
+      {calendarStatsOpen && (
+        <Suspense fallback={null}>
+          <CalendarStatsModal
+            open={calendarStatsOpen}
+            onClose={() => setCalendarStatsOpen(false)}
+            onOpenOrCreateDailyNote={async (dateYmd, existingPath) => {
+              try {
+                if (existingPath) {
+                  await loadNote(existingPath);
+                  return;
+                }
+                const target = `Daily/${dateYmd}.md`;
+                try {
+                  await readVaultNote(target);
+                  await loadNote(target);
+                } catch {
+                  const seed = `---\ndate: ${dateYmd}\ntags: [daily]\n---\n\n# ${dateYmd} 日记\n\n## 今日重点\n\n- \n\n## 阅读与思考\n\n`;
+                  await writeVaultNote(target, seed);
+                  const snap = await refreshVault();
+                  setVault(snap);
+                  await loadNote(target);
+                  showToast(`已新建日记：${target}`);
+                }
+              } catch (err) {
+                setErrorBanner(`打开日记失败：${String(err)}`);
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Floating TTS Read-Aloud Player & Dictionary Lookup Popover */}
+      <TtsPlayerBar />
+      <LookupPopover
+        query={lookupQuery}
+        onClose={() => setLookupQuery(null)}
+        onSaveToVocabulary={async (entryMarkdown, word) => {
+          try {
+            const vocabPath = "Vocabulary.md";
+            let cur = "";
+            try {
+              cur = await readVaultNote(vocabPath);
+            } catch {
+              cur = "# 生词本 (Vocabulary)\n\n> 来自 DocRun 阅读器划词查词与翻译收藏。\n";
+            }
+            await writeVaultNote(vocabPath, `${cur.trimEnd()}\n${entryMarkdown}`);
+            const snap = await refreshVault();
+            setVault(snap);
+            showToast(`已加入生词本 Vocabulary.md：${word}`);
+          } catch (err) {
+            showToast(`加入生词本失败：${String(err)}`);
+          }
         }}
-        onApplyLeftText={handleApplyTransformedMarkdown}
+        onInsertToNote={(md) => {
+          handleAppendToNote(md);
+          showToast("已插入翻译到当前笔记");
+        }}
+        onAskAi={(prompt) => {
+          setAiInitialPrompt(prompt);
+          setAiAssistantOpen(true);
+        }}
       />
 
       {/* EmEditor JavaScript Macro Studio */}
-      <MacroModal
-        open={macroOpen}
-        initialText={editorFlushRef.current?.() ?? markdown}
-        draftMacroCode={draftMacroCode}
-        onClose={() => setMacroOpen(false)}
-        onApplyToNote={handleApplyTransformedMarkdown}
-        onMacrosChanged={() => setMacroListVersion((v) => v + 1)}
-      />
+      {macroOpen && (
+        <Suspense fallback={null}>
+          <MacroModal
+            open={macroOpen}
+            initialText={editorFlushRef.current?.() ?? markdown}
+            draftMacroCode={draftMacroCode}
+            onClose={() => setMacroOpen(false)}
+            onApplyToNote={handleApplyTransformedMarkdown}
+            onMacrosChanged={() => setMacroListVersion((v) => v + 1)}
+          />
+        </Suspense>
+      )}
 
       {/* Interactive Vault Knowledge Graph Modal */}
-      <KnowledgeGraphModal
-        open={graphOpen}
-        activeNotePath={activeNotePath}
-        onClose={() => setGraphOpen(false)}
-        onSelectNote={(relPath) => void loadNote(relPath)}
-        onSelectTag={(tag) => {
-          setShowSidebar(true);
-          setMobileTab("files");
-          setSelectedTag(tag);
-        }}
-      />
+      {graphOpen && (
+        <Suspense fallback={null}>
+          <KnowledgeGraphModal
+            open={graphOpen}
+            activeNotePath={activeNotePath}
+            onClose={() => setGraphOpen(false)}
+            onSelectNote={(relPath) => void loadNote(relPath)}
+            onSelectTag={(tag) => {
+              setShowSidebar(true);
+              setMobileTab("files");
+              setSelectedTag(tag);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* LAN Desktop Companion & Cross-Platform Sync Modal */}
-      <CompanionModal
-        open={companionOpen}
-        onClose={() => setCompanionOpen(false)}
-        onCompanionChanged={() => {
-          void fetchAppStatus().then(setStatus);
-          void fetchRunners().then(setRunners);
-        }}
-      />
+      {companionOpen && (
+        <Suspense fallback={null}>
+          <CompanionModal
+            open={companionOpen}
+            onClose={() => setCompanionOpen(false)}
+            onCompanionChanged={() => {
+              void fetchAppStatus().then(setStatus);
+              void fetchRunners().then(setRunners);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Toolchain Install Guide Modal */}
       {activeToolchainGuide && (

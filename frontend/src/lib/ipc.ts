@@ -71,6 +71,7 @@ export interface WebDavConfig {
   sync_ebook_files?: boolean;
   conflict_strategy?: SyncConflictStrategy;
   auto_clean_orphans?: boolean;
+  e2ee_passphrase?: string;
 }
 
 export interface WebDavTestResult {
@@ -104,6 +105,7 @@ export interface S3BackupConfig {
   sync_ebook_files: boolean;
   conflict_strategy?: SyncConflictStrategy;
   auto_clean_orphans?: boolean;
+  e2ee_passphrase?: string;
 }
 
 export interface S3TestResult {
@@ -153,6 +155,7 @@ export interface BaiduPanConfig {
   sync_ebook_files: boolean;
   conflict_strategy?: SyncConflictStrategy;
   auto_clean_orphans?: boolean;
+  e2ee_passphrase?: string;
 }
 
 export interface BaiduDeviceCodeResult {
@@ -3639,4 +3642,193 @@ export async function onAppUpdateProgress(
   return listen<AppUpdateProgress>("app://update-progress", (e) => {
     handler(e.payload);
   });
+}
+
+// ============================================================================
+// Global Highlights Hub, Reading Note Sync & Dictionary Lookup
+// ============================================================================
+
+export interface UnifiedHighlightItem {
+  id: string;
+  source_kind: "article" | "ebook" | string;
+  source_id: string;
+  source_title: string;
+  source_author?: string | null;
+  source_url?: string | null;
+  source_format?: string | null;
+  chapter_index?: number | null;
+  chapter_title?: string | null;
+  quote: string;
+  note?: string | null;
+  color: string;
+  created_at_unix: number;
+}
+
+export interface ReadingNoteSyncResult {
+  rel_path: string;
+  count: number;
+  created: boolean;
+}
+
+export interface TextLookupResult {
+  query: string;
+  phonetic?: string | null;
+  translation: string;
+  definitions: string[];
+  provider: string;
+}
+
+export async function readerListAllHighlights(): Promise<UnifiedHighlightItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<UnifiedHighlightItem[]>("reader_list_all_highlights");
+}
+
+export async function readerSyncReadingNote(
+  sourceKind: string,
+  sourceId: string
+): Promise<ReadingNoteSyncResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前预览模式不支持生成本地读书笔记");
+  }
+  return invoke<ReadingNoteSyncResult>("reader_sync_reading_note", {
+    sourceKind,
+    sourceId,
+  });
+}
+
+export async function readerLookupText(
+  text: string,
+  targetLang?: string
+): Promise<TextLookupResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("请在桌面端或移动端应用中调用在线词典查词");
+  }
+  return invoke<TextLookupResult>("reader_lookup_text", {
+    text,
+    targetLang: targetLang ?? null,
+  });
+}
+
+// ============================================================================
+// Sync Conflict Discovery & Vault Activity Calendar / Heatmap
+// ============================================================================
+
+export interface SyncConflictPair {
+  conflict_rel_path: string;
+  original_rel_path: string;
+  conflict_modified_unix: number;
+  original_exists: boolean;
+}
+
+export async function vaultListSyncConflicts(): Promise<SyncConflictPair[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SyncConflictPair[]>("vault_list_sync_conflicts");
+}
+
+export interface DailyActivityPoint {
+  date: string;
+  note_edits: number;
+  words_estimate: number;
+  has_daily_note: boolean;
+  daily_note_path?: string | null;
+}
+
+export interface VaultActivityStats {
+  total_notes: number;
+  total_words: number;
+  total_daily_notes: number;
+  current_streak_days: number;
+  longest_streak_days: number;
+  daily_points: DailyActivityPoint[];
+}
+
+export async function vaultActivityStats(): Promise<VaultActivityStats> {
+  if (!isTauriRuntime()) {
+    return {
+      total_notes: 0,
+      total_words: 0,
+      total_daily_notes: 0,
+      current_streak_days: 0,
+      longest_streak_days: 0,
+      daily_points: [],
+    };
+  }
+  return invoke<VaultActivityStats>("vault_activity_stats");
+}
+
+// ============================================================================
+// App-Local Encrypted Credential Store
+// ============================================================================
+
+export async function secureStoreGet(key: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("secure_store_get", { key });
+}
+
+export async function secureStoreSet(
+  key: string,
+  value: string | null
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("secure_store_set", { key, value });
+}
+
+export async function secureStoreGetAll(): Promise<Record<string, string>> {
+  if (!isTauriRuntime()) return {};
+  return invoke<Record<string, string>>("secure_store_get_all");
+}
+
+// ============================================================================
+// BYOK Local & Cloud AI Assistant (Ollama / OpenAI-Compatible Streaming)
+// ============================================================================
+
+export interface AiChatMessage {
+  role: "system" | "user" | "assistant" | string;
+  content: string;
+}
+
+export interface AiChatRequest {
+  base_url: string;
+  api_key?: string;
+  model: string;
+  messages: AiChatMessage[];
+  temperature?: number;
+}
+
+export type AiStreamEvent =
+  | { kind: "delta"; text: string }
+  | { kind: "done"; full_text: string }
+  | { kind: "error"; message: string };
+
+export async function aiListModels(
+  baseUrl: string,
+  apiKey?: string
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("ai_list_models", {
+    baseUrl,
+    apiKey: apiKey?.trim() ? apiKey.trim() : null,
+  });
+}
+
+export async function aiChatStream(
+  requestId: string,
+  request: AiChatRequest,
+  onEvent: (ev: AiStreamEvent) => void
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("AI 助手需要桌面端或移动端 Tauri 运行时");
+  }
+  const ch = new Channel<AiStreamEvent>();
+  ch.onmessage = (ev) => onEvent(ev);
+  return invoke<string>("ai_chat_stream", {
+    requestId,
+    request,
+    onEvent: ch,
+  });
+}
+
+export async function aiStopChat(requestId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("ai_stop_chat", { requestId });
 }

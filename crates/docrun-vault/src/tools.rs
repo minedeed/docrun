@@ -1295,6 +1295,305 @@ pub fn clean_orphan_assets(
     })
 }
 
+// ============================================================================
+// 7. Sync Conflict Discovery (`*.conflict-*.md`, `*.baidu-conflict-*.md`, etc.)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncConflictPair {
+    pub conflict_rel_path: String,
+    pub original_rel_path: String,
+    pub conflict_modified_unix: u64,
+    pub original_exists: bool,
+}
+
+fn infer_original_from_conflict_rel(rel: &str) -> Option<String> {
+    let lower = rel.to_ascii_lowercase();
+    for marker in [
+        ".baidu-conflict-",
+        ".webdav-conflict-",
+        ".s3-conflict-",
+        ".conflict-",
+    ] {
+        if let Some(pos) = lower.rfind(marker) {
+            let suffix = &rel[pos + marker.len()..];
+            let ext = suffix
+                .rfind('.')
+                .map(|dot| &suffix[dot..])
+                .unwrap_or("");
+            let orig = format!("{}{}", &rel[..pos], ext);
+            if !orig.is_empty() && orig != rel {
+                return Some(orig);
+            }
+        }
+    }
+    None
+}
+
+fn collect_conflict_files(base: &Path, dir: &Path, out: &mut Vec<SyncConflictPair>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_conflict_files(base, &p, out);
+        } else if p.is_file() {
+            let Ok(rel_os) = p.strip_prefix(base) else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            if let Some(orig) = infer_original_from_conflict_rel(&rel) {
+                let mtime = fs::metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let orig_exists = resolve_vault_path(base, &orig)
+                    .map(|op| op.is_file())
+                    .unwrap_or(false);
+                out.push(SyncConflictPair {
+                    conflict_rel_path: rel,
+                    original_rel_path: orig,
+                    conflict_modified_unix: mtime,
+                    original_exists: orig_exists,
+                });
+            }
+        }
+    }
+}
+
+pub fn list_sync_conflicts(vault_root: &Path) -> Result<Vec<SyncConflictPair>, String> {
+    let mut out = Vec::new();
+    collect_conflict_files(vault_root, vault_root, &mut out);
+    out.sort_by(|a, b| b.conflict_modified_unix.cmp(&a.conflict_modified_unix));
+    Ok(out)
+}
+
+// ============================================================================
+// 8. Daily Calendar & Writing Activity Heatmap
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyActivityPoint {
+    pub date: String, // YYYY-MM-DD
+    pub note_edits: usize,
+    pub words_estimate: usize,
+    pub has_daily_note: bool,
+    pub daily_note_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultActivityStats {
+    pub total_notes: usize,
+    pub total_words: usize,
+    pub total_daily_notes: usize,
+    pub current_streak_days: usize,
+    pub longest_streak_days: usize,
+    pub daily_points: Vec<DailyActivityPoint>,
+}
+
+fn unix_to_ymd_utc(unix_secs: u64) -> (i64, u32, u32) {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn format_ymd(unix_secs: u64) -> String {
+    let (y, m, d) = unix_to_ymd_utc(unix_secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn extract_daily_note_date(rel: &str) -> Option<String> {
+    let stem = Path::new(rel).file_stem()?.to_str()?;
+    let bytes = stem.as_bytes();
+    if bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return Some(stem.to_string());
+    }
+    None
+}
+
+fn estimate_markdown_words(text: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut in_ascii_word = false;
+    let mut ascii_words = 0usize;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch) {
+            cjk += 1;
+            in_ascii_word = false;
+        } else if ch.is_ascii_alphanumeric() {
+            if !in_ascii_word {
+                ascii_words += 1;
+                in_ascii_word = true;
+            }
+        } else {
+            in_ascii_word = false;
+        }
+    }
+    cjk + ascii_words
+}
+
+fn collect_activity_notes(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u64, usize)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_activity_notes(base, &p, out);
+        } else if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "md" && ext != "markdown" {
+                continue;
+            }
+            let Ok(rel_os) = p.strip_prefix(base) else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            if infer_original_from_conflict_rel(&rel).is_some() {
+                continue;
+            }
+            let mtime = fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let words = fs::read_to_string(&p)
+                .map(|c| estimate_markdown_words(&c))
+                .unwrap_or(0);
+            out.push((rel, mtime, words));
+        }
+    }
+}
+
+pub fn compute_vault_activity_stats(vault_root: &Path) -> Result<VaultActivityStats, String> {
+    let mut notes = Vec::new();
+    collect_activity_notes(vault_root, vault_root, &mut notes);
+
+    let mut by_date: std::collections::BTreeMap<String, DailyActivityPoint> =
+        std::collections::BTreeMap::new();
+    let mut total_words = 0usize;
+    let mut total_daily_notes = 0usize;
+
+    // Offset UTC by +8h for local date bucketing fallback (or standard UTC date; daily note filenames always win)
+    let tz_offset_secs: u64 = 8 * 3600;
+
+    for (rel, mtime, words) in &notes {
+        total_words = total_words.saturating_add(*words);
+        if let Some(daily_date) = extract_daily_note_date(rel) {
+            total_daily_notes += 1;
+            let entry = by_date
+                .entry(daily_date.clone())
+                .or_insert_with(|| DailyActivityPoint {
+                    date: daily_date,
+                    note_edits: 0,
+                    words_estimate: 0,
+                    has_daily_note: false,
+                    daily_note_path: None,
+                });
+            entry.has_daily_note = true;
+            if entry.daily_note_path.is_none() || rel.starts_with("Daily/") || rel.starts_with("日记/") {
+                entry.daily_note_path = Some(rel.clone());
+            }
+            entry.note_edits += 1;
+            entry.words_estimate = entry.words_estimate.saturating_add(*words);
+        } else if *mtime > 0 {
+            let d = format_ymd(mtime.saturating_add(tz_offset_secs));
+            let entry = by_date.entry(d.clone()).or_insert_with(|| DailyActivityPoint {
+                date: d,
+                note_edits: 0,
+                words_estimate: 0,
+                has_daily_note: false,
+                daily_note_path: None,
+            });
+            entry.note_edits += 1;
+            entry.words_estimate = entry.words_estimate.saturating_add(*words);
+        }
+    }
+
+    // Compute streaks over the last 365 days
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let today_day = now_s.saturating_add(tz_offset_secs) / 86_400;
+
+    let mut longest_streak = 0usize;
+    let mut running = 0usize;
+    for offset in (0..365).rev() {
+        let day_secs = today_day.saturating_sub(offset) * 86_400;
+        let date_str = format_ymd(day_secs);
+        if by_date.get(&date_str).map(|p| p.note_edits > 0).unwrap_or(false) {
+            running += 1;
+            if running > longest_streak {
+                longest_streak = running;
+            }
+        } else {
+            running = 0;
+        }
+    }
+
+    let mut current_streak = 0usize;
+    // Allow today or yesterday as streak start so streak doesn't look broken before first edit today
+    let today_str = format_ymd(today_day * 86_400);
+    let start_offset = if by_date.get(&today_str).map(|p| p.note_edits > 0).unwrap_or(false) {
+        0
+    } else {
+        1
+    };
+    for offset in start_offset..365 {
+        let day_secs = today_day.saturating_sub(offset) * 86_400;
+        let date_str = format_ymd(day_secs);
+        if by_date.get(&date_str).map(|p| p.note_edits > 0).unwrap_or(false) {
+            current_streak += 1;
+        } else {
+            break;
+        }
+    }
+
+    Ok(VaultActivityStats {
+        total_notes: notes.len(),
+        total_words,
+        total_daily_notes,
+        current_streak_days: current_streak,
+        longest_streak_days: longest_streak,
+        daily_points: by_date.into_values().collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

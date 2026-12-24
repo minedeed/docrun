@@ -1589,3 +1589,23 @@ html[data-theme="eink"] .docrun-reader-prose mark {
 html[data-theme="eink"] img {
   filter: contrast(1.06);
 }
+
+/* Native PDF.js Selectable Text Layer */
+.docrun-pdf-text-layer {
+  overflow: hidden;
+  line-height: 1;
+  text-align: initial;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.docrun-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.docrun-pdf-text-layer ::selection {
+  background: rgba(56, 189, 248, 0.35);
+  color: transparent;
+}

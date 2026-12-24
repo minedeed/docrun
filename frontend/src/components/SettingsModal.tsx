@@ -42,6 +42,7 @@ import {
   openExternalUrl,
   saveCustomRunner,
   vaultBaiduAuthUrl,
+  isTauriRuntime,
   vaultBaiduBackup,
   vaultBaiduBuiltinDefaults,
   vaultBaiduCompleteOAuthCallback,
@@ -104,6 +105,7 @@ import {
 } from "../lib/settings";
 import { APP_THEMES } from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
+import { getCachedSecret, saveSecret, SECRET_KEYS } from "../lib/secureStore";
 import { UpdateCheckCard } from "./UpdatePanel";
 
 type SettingsTab =
@@ -179,6 +181,10 @@ function loadSavedS3BackupConfig(): S3BackupConfig {
     return {
       ...defaults,
       ...parsed,
+      secret_access_key:
+        getCachedSecret(SECRET_KEYS.S3_SECRET_KEY) ||
+        parsed.secret_access_key ||
+        "",
       region: parsed.region?.trim() || "auto",
       prefix: parsed.prefix ?? "DocRunBackups",
       force_path_style:
@@ -213,6 +219,16 @@ function loadSavedBaiduPanConfig(): BaiduPanConfig {
     return {
       ...defaults,
       ...parsed,
+      secret_key:
+        getCachedSecret(SECRET_KEYS.BAIDU_SECRET_KEY) || parsed.secret_key || "",
+      access_token:
+        getCachedSecret(SECRET_KEYS.BAIDU_ACCESS_TOKEN) ||
+        parsed.access_token ||
+        "",
+      refresh_token:
+        getCachedSecret(SECRET_KEYS.BAIDU_REFRESH_TOKEN) ||
+        parsed.refresh_token ||
+        "",
       oauth_relay_url: parsed.oauth_relay_url ?? DEFAULT_BAIDU_RELAY_URL,
       remote_root: parsed.remote_root?.trim() || "/apps/docrun/Vault",
     };
@@ -289,7 +305,8 @@ function loadSavedWebDavConfig(): WebDavConfig {
     return {
       endpoint_url: parsed.endpoint_url ?? "",
       username: parsed.username ?? "",
-      password: parsed.password ?? "",
+      password:
+        getCachedSecret(SECRET_KEYS.WEBDAV_PASSWORD) || parsed.password || "",
       remote_root: parsed.remote_root ?? "DocRunVault",
     };
   } catch {
@@ -341,6 +358,9 @@ export default function SettingsModal({
 
   // WebDAV state
   const [webdavConfig, setWebdavConfig] = useState<WebDavConfig>(loadSavedWebDavConfig);
+  const [e2eePassphrase, setE2eePassphrase] = useState<string>(() =>
+    getCachedSecret(SECRET_KEYS.SYNC_E2EE_PASSPHRASE)
+  );
   const [webdavBusy, setWebdavBusy] = useState(false);
   const [webdavLog, setWebdavLog] = useState<string | null>(null);
 
@@ -477,11 +497,15 @@ export default function SettingsModal({
   }, [open, tab, refreshSyncInfo, refreshCustomRunners]);
 
   const updateWebdavField = (patch: Partial<WebDavConfig>) => {
+    if (patch.password !== undefined) {
+      void saveSecret(SECRET_KEYS.WEBDAV_PASSWORD, patch.password);
+    }
     setWebdavConfig((prev) => {
       const next = { ...prev, ...patch };
       if (typeof localStorage !== "undefined") {
         try {
-          localStorage.setItem(WEBDAV_STORAGE_KEY, JSON.stringify(next));
+          const toPersist = isTauriRuntime() ? { ...next, password: "" } : next;
+          localStorage.setItem(WEBDAV_STORAGE_KEY, JSON.stringify(toPersist));
         } catch {
           // ignore
         }
@@ -491,11 +515,17 @@ export default function SettingsModal({
   };
 
   const updateS3Field = (patch: Partial<S3BackupConfig>) => {
+    if (patch.secret_access_key !== undefined) {
+      void saveSecret(SECRET_KEYS.S3_SECRET_KEY, patch.secret_access_key);
+    }
     setS3Config((prev) => {
       const next = { ...prev, ...patch };
       if (typeof localStorage !== "undefined") {
         try {
-          localStorage.setItem(S3_BACKUP_STORAGE_KEY, JSON.stringify(next));
+          const toPersist = isTauriRuntime()
+            ? { ...next, secret_access_key: "" }
+            : next;
+          localStorage.setItem(S3_BACKUP_STORAGE_KEY, JSON.stringify(toPersist));
         } catch {
           // ignore
         }
@@ -535,6 +565,7 @@ export default function SettingsModal({
           ...s3Config,
           conflict_strategy: settings.syncConflictStrategy,
           auto_clean_orphans: settings.autoCleanOrphansOnSync,
+          e2ee_passphrase: e2eePassphrase.trim() || undefined,
         },
         settings.s3SyncPrefix || "DocRunVault"
       );
@@ -584,6 +615,7 @@ export default function SettingsModal({
         ...webdavConfig,
         conflict_strategy: settings.syncConflictStrategy,
         auto_clean_orphans: settings.autoCleanOrphansOnSync,
+        e2ee_passphrase: e2eePassphrase.trim() || undefined,
       });
       const logLines = [report.summary, ...report.details].join("\n");
       setWebdavLog(logLines);
@@ -609,11 +641,23 @@ export default function SettingsModal({
   };
 
   const updateBaiduField = useCallback((patch: Partial<BaiduPanConfig>) => {
+    if (patch.secret_key !== undefined) {
+      void saveSecret(SECRET_KEYS.BAIDU_SECRET_KEY, patch.secret_key);
+    }
+    if (patch.access_token !== undefined) {
+      void saveSecret(SECRET_KEYS.BAIDU_ACCESS_TOKEN, patch.access_token);
+    }
+    if (patch.refresh_token !== undefined) {
+      void saveSecret(SECRET_KEYS.BAIDU_REFRESH_TOKEN, patch.refresh_token);
+    }
     setBaiduConfig((prev) => {
       const next = { ...prev, ...patch };
       if (typeof localStorage !== "undefined") {
         try {
-          localStorage.setItem(BAIDU_PAN_STORAGE_KEY, JSON.stringify(next));
+          const toPersist = isTauriRuntime()
+            ? { ...next, secret_key: "", access_token: "", refresh_token: "" }
+            : next;
+          localStorage.setItem(BAIDU_PAN_STORAGE_KEY, JSON.stringify(toPersist));
         } catch {
           // ignore
         }
@@ -955,6 +999,7 @@ export default function SettingsModal({
         ...baiduConfig,
         conflict_strategy: settings.syncConflictStrategy,
         auto_clean_orphans: settings.autoCleanOrphansOnSync,
+        e2ee_passphrase: e2eePassphrase.trim() || undefined,
       });
       if (report.refreshed_token) {
         updateBaiduField({
@@ -2724,6 +2769,42 @@ export default function SettingsModal({
                           </div>
                         </div>
                       </div>
+
+                      {/* Optional Client-Side E2EE Encryption Passphrase + Local Encrypted Secrets Status */}
+                      {settings.syncProvider !== "git" && (
+                        <div className="mt-2.5 flex flex-col gap-1.5 border-t border-slate-800/80 pt-2.5 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 font-medium text-slate-200">
+                              <span>
+                                {isEn
+                                  ? "End-to-End Encryption (AES-256-GCM)"
+                                  : "云端端到端加密同步（E2EE · AES-256-GCM）"}
+                              </span>
+                              {e2eePassphrase.trim() && (
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                  {isEn ? "Enabled" : "已启用"}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-slate-400">
+                              {isEn
+                                ? "Optional passphrase. Encrypts notes & metadata locally before upload; leave empty for plain sync. All credentials are stored encrypted in app-local vault."
+                                : "留空则明文同步；填入口令后所有笔记与附件均在本地 AES-256-GCM 加密后上传云端（多端需填相同口令，云端密钥与口令均加密存于本机凭据库）。"}
+                            </p>
+                          </div>
+                          <input
+                            type="password"
+                            value={e2eePassphrase}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setE2eePassphrase(v);
+                              void saveSecret(SECRET_KEYS.SYNC_E2EE_PASSPHRASE, v);
+                            }}
+                            placeholder={isEn ? "Optional E2EE passphrase..." : "可选：输入 E2EE 加密口令（留空关闭）"}
+                            className="w-full shrink-0 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-100 outline-none focus:border-emerald-500 sm:w-56"
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
 

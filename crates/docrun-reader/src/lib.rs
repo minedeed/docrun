@@ -680,6 +680,495 @@ pub fn update_highlight_note(
     Ok(result)
 }
 
+/// Aggregated highlight/annotation across saved web/RSS articles and all bookshelf ebooks/PDFs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedHighlightItem {
+    pub id: String,
+    /// `"article"` or `"ebook"`
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_title: String,
+    pub source_author: Option<String>,
+    pub source_url: Option<String>,
+    pub source_format: Option<String>,
+    pub chapter_index: Option<usize>,
+    pub chapter_title: Option<String>,
+    pub quote: String,
+    pub note: Option<String>,
+    pub color: String,
+    pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingNoteSyncResult {
+    pub rel_path: String,
+    pub count: usize,
+    pub created: bool,
+}
+
+pub fn list_all_highlights(vault_root: &Path) -> Result<Vec<UnifiedHighlightItem>, ReaderError> {
+    let mut items = Vec::new();
+
+    if let Ok(articles) = list_saved_articles(vault_root) {
+        for art in articles {
+            if let Ok(hls) = load_highlights(vault_root, &art.id) {
+                for hl in hls {
+                    items.push(UnifiedHighlightItem {
+                        id: hl.id,
+                        source_kind: "article".to_string(),
+                        source_id: art.id.clone(),
+                        source_title: art.title.clone(),
+                        source_author: art.byline.clone().or_else(|| art.site_name.clone()),
+                        source_url: Some(art.source_url.clone()),
+                        source_format: Some("WEB".to_string()),
+                        chapter_index: None,
+                        chapter_title: None,
+                        quote: hl.exact_quote,
+                        note: hl.note,
+                        color: hl.color,
+                        created_at_unix: hl.created_at_unix.max(0) as u64,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Ok(books) = ebook::list_books_on_shelf(vault_root) {
+        for book in books {
+            if let Ok(state) = ebook::list_book_annotations(vault_root, &book.id) {
+                for ann in state.annotations {
+                    let clean_note = ann.note.trim().to_string();
+                    items.push(UnifiedHighlightItem {
+                        id: ann.id,
+                        source_kind: "ebook".to_string(),
+                        source_id: book.id.clone(),
+                        source_title: book.title.clone(),
+                        source_author: book.author.clone(),
+                        source_url: None,
+                        source_format: Some(book.format.clone()),
+                        chapter_index: Some(ann.chapter_index),
+                        chapter_title: Some(ann.chapter_title),
+                        quote: ann.quote,
+                        note: if clean_note.is_empty() {
+                            None
+                        } else {
+                            Some(clean_note)
+                        },
+                        color: ann.color,
+                        created_at_unix: ann.created_at_unix.max(0) as u64,
+                    });
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.created_at_unix.cmp(&a.created_at_unix));
+    Ok(items)
+}
+
+fn color_badge_emoji(color: &str) -> &'static str {
+    match color {
+        "sky" => "🔵",
+        "emerald" => "🟢",
+        "rose" => "🔴",
+        _ => "🟡",
+    }
+}
+
+fn sanitize_note_filename(title: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => '-',
+            _ => c,
+        })
+        .collect();
+    let collapsed = cleaned.trim().trim_matches('.').trim();
+    if collapsed.is_empty() {
+        "未命名读书笔记".to_string()
+    } else {
+        collapsed.chars().take(80).collect()
+    }
+}
+
+const HIGHLIGHTS_START_MARKER: &str = "<!-- docrun-highlights:start -->";
+const HIGHLIGHTS_END_MARKER: &str = "<!-- docrun-highlights:end -->";
+
+fn render_highlights_body(source_kind: &str, items: &[UnifiedHighlightItem]) -> String {
+    let mut out = String::new();
+    out.push_str(HIGHLIGHTS_START_MARKER);
+    out.push('\n');
+
+    if source_kind == "ebook" {
+        // Group by (chapter_index, chapter_title) in reading order
+        let mut sorted: Vec<&UnifiedHighlightItem> = items.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.chapter_index
+                .unwrap_or(0)
+                .cmp(&b.chapter_index.unwrap_or(0))
+                .then_with(|| a.created_at_unix.cmp(&b.created_at_unix))
+        });
+        let mut last_chapter: Option<String> = None;
+        for it in sorted {
+            let ch_title = it
+                .chapter_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("第 {} 章", it.chapter_index.unwrap_or(0) + 1));
+            if last_chapter.as_deref() != Some(&ch_title) {
+                if last_chapter.is_some() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("## {ch_title}\n\n"));
+                last_chapter = Some(ch_title);
+            }
+            let badge = color_badge_emoji(&it.color);
+            for (idx, line) in it.quote.trim().lines().enumerate() {
+                if idx == 0 {
+                    out.push_str(&format!("> {badge} {line}\n"));
+                } else {
+                    out.push_str(&format!("> {line}\n"));
+                }
+            }
+            if let Some(note) = it.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(&format!("\n- **批注**：{note}\n"));
+            }
+            out.push('\n');
+        }
+    } else {
+        let mut sorted: Vec<&UnifiedHighlightItem> = items.iter().collect();
+        sorted.sort_by_key(|a| a.created_at_unix);
+        out.push_str("## 划词高亮与想法\n\n");
+        for it in sorted {
+            let badge = color_badge_emoji(&it.color);
+            for (idx, line) in it.quote.trim().lines().enumerate() {
+                if idx == 0 {
+                    out.push_str(&format!("> {badge} {line}\n"));
+                } else {
+                    out.push_str(&format!("> {line}\n"));
+                }
+            }
+            if let Some(note) = it.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(&format!("\n- **想法**：{note}\n"));
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str(HIGHLIGHTS_END_MARKER);
+    out
+}
+
+/// Generate or incrementally update a Markdown reading note in `Reading Notes/<Title>.md`
+/// preserving any user-written content outside `<!-- docrun-highlights:start/end -->`.
+pub fn upsert_reading_note_in_vault(
+    vault_root: &Path,
+    source_kind: &str,
+    source_id: &str,
+) -> Result<ReadingNoteSyncResult, ReaderError> {
+    let all = list_all_highlights(vault_root)?;
+    let matched: Vec<UnifiedHighlightItem> = all
+        .into_iter()
+        .filter(|it| it.source_kind == source_kind && it.source_id == source_id)
+        .collect();
+    if matched.is_empty() {
+        return Err(ReaderError::NotFound(
+            "该来源暂无高亮或批注可同步".to_string(),
+        ));
+    }
+
+    let first = &matched[0];
+    let title = first.source_title.clone();
+    let author = first.source_author.clone();
+    let source_url = first.source_url.clone();
+    let format_tag = first.source_format.clone().unwrap_or_else(|| "READER".into());
+
+    let folder = vault_root.join("Reading Notes");
+    fs::create_dir_all(&folder)?;
+    let file_name = format!("{}.md", sanitize_note_filename(&title));
+    let rel_path = format!("Reading Notes/{file_name}");
+    let abs_path = folder.join(&file_name);
+
+    let managed_block = render_highlights_body(source_kind, &matched);
+    let created: bool;
+
+    let final_md = if abs_path.is_file() {
+        created = false;
+        let existing = fs::read_to_string(&abs_path)?;
+        if let (Some(start), Some(end)) = (
+            existing.find(HIGHLIGHTS_START_MARKER),
+            existing.find(HIGHLIGHTS_END_MARKER),
+        ) {
+            if start < end {
+                let end_after = end + HIGHLIGHTS_END_MARKER.len();
+                format!(
+                    "{}{}{}",
+                    &existing[..start],
+                    managed_block,
+                    &existing[end_after..]
+                )
+            } else {
+                format!("{}\n\n{}\n", existing.trim_end(), managed_block)
+            }
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), managed_block)
+        }
+    } else {
+        created = true;
+        let mut header = String::new();
+        header.push_str("---\n");
+        header.push_str(&format!(
+            "title: \"{}\"\n",
+            title.replace('"', "\\\"")
+        ));
+        if let Some(a) = author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            header.push_str(&format!("author: \"{}\"\n", a.replace('"', "\\\"")));
+        }
+        if let Some(u) = source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            header.push_str(&format!("source: \"{}\"\n", u.replace('"', "\\\"")));
+        }
+        header.push_str(&format!("format: \"{format_tag}\"\n"));
+        header.push_str("tags: [reading-notes]\n");
+        header.push_str("---\n\n");
+        header.push_str(&format!("# 《{title}》读书笔记\n\n"));
+        if let Some(u) = source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            header.push_str(&format!("> 原文链接：<{u}>\n\n"));
+        }
+        header.push_str(&managed_block);
+        header.push_str("\n\n## 我的总结与思考\n\n");
+        header
+    };
+
+    fs::write(&abs_path, final_md)?;
+    Ok(ReadingNoteSyncResult {
+        rel_path,
+        count: matched.len(),
+        created,
+    })
+}
+
+/// Dictionary / translation result for reader text selection lookup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextLookupResult {
+    pub query: String,
+    pub phonetic: Option<String>,
+    pub translation: String,
+    pub definitions: Vec<String>,
+    pub provider: String,
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+    })
+}
+
+fn is_single_english_word(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && t.len() <= 40
+        && t.chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'')
+}
+
+/// Look up word definitions and/or translate a short phrase via public dictionary/translation APIs.
+/// Uses China-accessible endpoints (Youdao suggest + MyMemory) with dictionaryapi.dev enrichment.
+pub async fn lookup_or_translate_text(
+    text: &str,
+    target_lang: Option<&str>,
+) -> Result<TextLookupResult, ReaderError> {
+    let query = text.trim().chars().take(600).collect::<String>();
+    if query.is_empty() {
+        return Err(ReaderError::InvalidUrl("查询内容为空".into()));
+    }
+
+    let is_cjk = contains_cjk(&query);
+    let target = target_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_cjk { "en" } else { "zh-CN" });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| ReaderError::Http(e.to_string()))?;
+
+    let mut phonetic: Option<String> = None;
+    let mut definitions: Vec<String> = Vec::new();
+    let mut translation = String::new();
+    let mut providers: Vec<&str> = Vec::new();
+
+    // 1. For single English words: Youdao suggest (fast in China) + free dictionaryapi.dev
+    if is_single_english_word(&query) {
+        if let Ok(resp) = client
+            .get("https://dict.youdao.com/suggest")
+            .query(&[("num", "5"), ("doctype", "json"), ("q", query.as_str())])
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(entries) = v.pointer("/data/entries").and_then(|e| e.as_array()) {
+                        for e in entries.iter().take(4) {
+                            let entry = e.get("entry").and_then(|s| s.as_str()).unwrap_or("");
+                            let explain = e.get("explain").and_then(|s| s.as_str()).unwrap_or("");
+                            if entry.eq_ignore_ascii_case(&query) && !explain.is_empty() {
+                                if translation.is_empty() {
+                                    translation = explain.to_string();
+                                }
+                                definitions.push(format!("{entry}: {explain}"));
+                            } else if !entry.is_empty() && !explain.is_empty() {
+                                definitions.push(format!("{entry} — {explain}"));
+                            }
+                        }
+                        if !definitions.is_empty() {
+                            providers.push("有道词典");
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = client
+            .get(format!(
+                "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
+                url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>()
+            ))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(arr) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if let Some(first) = arr.as_array().and_then(|a| a.first()) {
+                            if let Some(ph) = first.get("phonetic").and_then(|s| s.as_str()) {
+                                if !ph.trim().is_empty() {
+                                    phonetic = Some(ph.trim().to_string());
+                                }
+                            }
+                            if phonetic.is_none() {
+                                if let Some(phs) = first.get("phonetics").and_then(|p| p.as_array()) {
+                                    for p in phs {
+                                        if let Some(t) = p.get("text").and_then(|s| s.as_str()) {
+                                            if !t.trim().is_empty() {
+                                                phonetic = Some(t.trim().to_string());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(meanings) = first.get("meanings").and_then(|m| m.as_array()) {
+                                for m in meanings.iter().take(3) {
+                                    let pos = m.get("partOfSpeech").and_then(|s| s.as_str()).unwrap_or("");
+                                    if let Some(defs) = m.get("definitions").and_then(|d| d.as_array()) {
+                                        if let Some(def_text) = defs
+                                            .first()
+                                            .and_then(|d| d.get("definition"))
+                                            .and_then(|s| s.as_str())
+                                        {
+                                            definitions.push(format!("[{pos}] {def_text}"));
+                                        }
+                                    }
+                                }
+                                providers.push("DictionaryAPI");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sentence / phrase translation via MyMemory (accessible globally including China)
+    if translation.is_empty() {
+        let langpair = if is_cjk {
+            format!("zh-CN|{target}")
+        } else {
+            format!("en|{target}")
+        };
+        if let Ok(resp) = client
+            .get("https://api.mymemory.translated.net/get")
+            .query(&[("q", query.as_str()), ("langpair", langpair.as_str())])
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(tr) = v
+                        .pointer("/responseData/translatedText")
+                        .and_then(|s| s.as_str())
+                    {
+                        let cleaned = tr.trim();
+                        if !cleaned.is_empty() && !cleaned.starts_with("MYMEMORY WARNING") {
+                            translation = cleaned.to_string();
+                            providers.push("MyMemory");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: Google translate GTX (fast outside China)
+    if translation.is_empty() {
+        if let Ok(resp) = client
+            .get("https://translate.googleapis.com/translate_a/single")
+            .query(&[
+                ("client", "gtx"),
+                ("sl", "auto"),
+                ("tl", target),
+                ("dt", "t"),
+                ("q", query.as_str()),
+            ])
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(segs) = v.get(0).and_then(|s| s.as_array()) {
+                        let joined: String = segs
+                            .iter()
+                            .filter_map(|s| s.get(0).and_then(|t| t.as_str()))
+                            .collect();
+                        if !joined.trim().is_empty() {
+                            translation = joined.trim().to_string();
+                            providers.push("Google");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if translation.is_empty() && definitions.is_empty() {
+        return Err(ReaderError::InvalidUrl(
+            "在线词典/翻译服务暂时不可达，可检查网络或改用内置 AI 助手解释".into(),
+        ));
+    }
+    if translation.is_empty() {
+        translation = definitions[0].clone();
+    }
+
+    Ok(TextLookupResult {
+        query,
+        phonetic,
+        translation,
+        definitions,
+        provider: if providers.is_empty() {
+            "在线词典".to_string()
+        } else {
+            providers.join(" + ")
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +1260,61 @@ mod tests {
             &format!("<article>{long_article}</article>"),
         );
         assert!(clean.is_none());
+    }
+
+    #[test]
+    fn test_unified_highlights_and_incremental_reading_note_upsert() {
+        let dir = TempDir::new().unwrap();
+        let saved = save_article_snapshot(
+            dir.path(),
+            "https://docrun.ink/guide".into(),
+            "Rust 异步编程笔记".into(),
+            Some("DocRun".into()),
+            None,
+            "<article><p>Future 与 Pin 的核心机制</p></article>".into(),
+        )
+        .unwrap();
+
+        add_highlight(
+            dir.path(),
+            &saved.meta.id,
+            "Future 与 Pin 的核心机制".into(),
+            "".into(),
+            "".into(),
+            "amber".into(),
+            Some("理解自引用结构体".into()),
+        )
+        .unwrap();
+
+        let all = list_all_highlights(dir.path()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].source_kind, "article");
+
+        let res1 = upsert_reading_note_in_vault(dir.path(), "article", &saved.meta.id).unwrap();
+        assert!(res1.created);
+        assert_eq!(res1.count, 1);
+
+        let note_path = dir.path().join(&res1.rel_path);
+        let mut content = fs::read_to_string(&note_path).unwrap();
+        content.push_str("这是我自己手写的总结，必须保留！\n");
+        fs::write(&note_path, content).unwrap();
+
+        add_highlight(
+            dir.path(),
+            &saved.meta.id,
+            "Tokio 多线程调度器".into(),
+            "".into(),
+            "".into(),
+            "sky".into(),
+            None,
+        )
+        .unwrap();
+
+        let res2 = upsert_reading_note_in_vault(dir.path(), "article", &saved.meta.id).unwrap();
+        assert!(!res2.created);
+        assert_eq!(res2.count, 2);
+        let updated = fs::read_to_string(&note_path).unwrap();
+        assert!(updated.contains("Tokio 多线程调度器"));
+        assert!(updated.contains("这是我自己手写的总结，必须保留！"));
     }
 }

@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -20,6 +22,7 @@ import {
   ChevronRight,
   Columns2,
   Copy,
+  Languages,
   ListTree,
   Loader2,
   MessageSquarePlus,
@@ -31,6 +34,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -69,6 +73,8 @@ import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 import { useDocRunStore } from "../store/docrunStore";
 import { useFitPager } from "../lib/useFitPager";
 import { BackPriority, useBackHandler } from "../lib/backStack";
+
+const PdfReaderView = lazy(() => import("./PdfReaderView"));
 
 type EbookReadMode = "scroll" | "paginated";
 type EbookFontOverride = "global" | "serif" | "sans" | "kaiti";
@@ -201,6 +207,9 @@ interface EbookReaderViewProps {
   onRefreshBooks: () => Promise<void>;
   onImportBook: () => Promise<void>;
   onAppendQuoteToNote: (markdownSnippet: string) => void;
+  onLookupText?: (text: string) => void;
+  onSpeakText?: (text: string, label: string) => void;
+  jumpToChapter?: number | null;
 }
 
 const THEME_BOOK_COLORS: Record<
@@ -767,6 +776,9 @@ export default function EbookReaderView({
   onRefreshBooks,
   onImportBook,
   onAppendQuoteToNote,
+  onLookupText,
+  onSpeakText,
+  jumpToChapter,
 }: EbookReaderViewProps) {
   // Continuous stream of mounted chapters (in scroll mode: sliding contiguous window; in paginated mode: 1 chapter)
   const [loadedChapters, setLoadedChapters] = useState<EbookChapterPayload[]>(
@@ -1281,6 +1293,20 @@ export default function EbookReaderView({
     },
     [getOrFetchChapter, prefetchChapter, putChapterCache]
   );
+
+  // Jump to an external chapter index (e.g. from Global Highlights Hub)
+  useEffect(() => {
+    if (
+      activeBook &&
+      !isPdfBook &&
+      typeof jumpToChapter === "number" &&
+      jumpToChapter >= 0 &&
+      jumpToChapter < activeBook.chapter_count &&
+      jumpToChapter !== activeChapterIdxRef.current
+    ) {
+      void loadChapter(activeBook, jumpToChapter, 0, null);
+    }
+  }, [activeBook, isPdfBook, jumpToChapter, loadChapter]);
 
   // Seamlessly append the next chapter in scroll mode when approaching bottom
   const appendNextChapter = useCallback(async () => {
@@ -2623,6 +2649,28 @@ export default function EbookReaderView({
             )}
           </button>
 
+          {/* TTS Read-Aloud Current Chapter */}
+          {onSpeakText && !isPdfBook && activeChapter && (
+            <button
+              type="button"
+              onClick={() => {
+                const div = document.createElement("div");
+                div.innerHTML = activeChapter.html;
+                const plain = (div.textContent ?? "").replace(/\s+/g, " ").trim();
+                if (plain) {
+                  onSpeakText(
+                    plain,
+                    `${activeBook.title} · ${activeChapter.title || `第 ${curIdx + 1} 章`}`
+                  );
+                }
+              }}
+              className="inline-flex min-h-[32px] items-center justify-center rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-slate-300 transition hover:border-sky-500/40 hover:text-sky-300 lg:min-h-0"
+              title="语音朗读本章 (TTS)"
+            >
+              <Volume2 className="h-3.5 w-3.5 lg:h-3 lg:w-3" />
+            </button>
+          )}
+
           {/* In-Book Search */}
           <button
             type="button"
@@ -2867,28 +2915,31 @@ export default function EbookReaderView({
                   <span>无法加载 PDF：{pdfError}</span>
                 </div>
               ) : pdfBlobUrl ? (
-                <>
-                  <iframe
-                    src={pdfBlobUrl}
-                    title={activeBook.title}
-                    className="min-h-0 w-full flex-1 border-0 bg-white"
+                <Suspense
+                  fallback={
+                    <div className="flex flex-1 items-center justify-center gap-2 text-xs text-slate-400">
+                      <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                      <span>正在加载 PDF.js 原生阅读器...</span>
+                    </div>
+                  }
+                >
+                  <PdfReaderView
+                    book={activeBook}
+                    pdfBlobUrl={pdfBlobUrl}
+                    theme={theme}
+                    isEink={isEink}
+                    sessionReadingSecs={sessionReadingSecs}
+                    annotationsState={annotationsState}
+                    onAnnotationsChanged={setAnnotationsState}
+                    onBookProgressUpdated={onBookProgressUpdated}
+                    onAppendQuoteToNote={onAppendQuoteToNote}
+                    onLookupText={onLookupText}
+                    onSpeakText={onSpeakText}
+                    jumpToPage={
+                      typeof jumpToChapter === "number" ? jumpToChapter + 1 : null
+                    }
                   />
-                  <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
-                    <span className="truncate">
-                      PDF 原版预览 · {formatFileSize(activeBook.file_size)}
-                      {formatReadingTime(sessionReadingSecs)
-                        ? ` · ${formatReadingTime(sessionReadingSecs)}`
-                        : ""}
-                    </span>
-                    <a
-                      href={pdfBlobUrl}
-                      download={activeBook.file_name || `${activeBook.title}.pdf`}
-                      className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:border-sky-500/50 hover:text-sky-300"
-                    >
-                      下载 / 外部打开 PDF
-                    </a>
-                  </div>
-                </>
+                </Suspense>
               ) : null}
             </div>
           ) : readMode === "scroll" ? (
@@ -3028,6 +3079,20 @@ export default function EbookReaderView({
                   <Quote className="h-3.5 w-3.5" />
                   <span>摘录笔记</span>
                 </button>
+                {onLookupText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onLookupText(selectedQuote);
+                      setSelectedQuote("");
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1.5 font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/25"
+                    title="查词 / 翻译"
+                  >
+                    <Languages className="h-3.5 w-3.5" />
+                    <span>翻译</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

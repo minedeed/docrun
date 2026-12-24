@@ -10,8 +10,9 @@ use crate::sync_common::{
     archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
     evaluate_post_sync_orphans, format_compact_bytes, format_utc_backup_stamp,
     is_auto_merge_metadata_path, merge_docrun_metadata_json, safe_delete_local_synced_file,
-    set_file_mtime_unix, should_download_book_rel_path, should_guard_remote_wipe,
-    should_sync_rel_path, SyncConflictStrategy, ThreeWayAction, TimestampWinner,
+    decrypt_from_sync, encrypt_for_sync, set_file_mtime_unix, should_download_book_rel_path,
+    should_guard_remote_wipe, should_sync_rel_path, SyncConflictStrategy, ThreeWayAction,
+    TimestampWinner,
 };
 
 /// Official Baidu Netdisk Open Platform User-Agent required by OAuth, file APIs & dlink downloads.
@@ -102,6 +103,9 @@ pub struct BaiduPanConfig {
     /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync completes
     #[serde(default)]
     pub auto_clean_orphans: bool,
+    /// Optional passphrase for client-side AES-256-GCM end-to-end encryption (E2EE)
+    #[serde(default)]
+    pub e2ee_passphrase: Option<String>,
 }
 
 fn default_baidu_remote_root() -> String {
@@ -862,6 +866,7 @@ pub async fn poll_baidu_device_token(
         sync_ebook_files: false,
         conflict_strategy: SyncConflictStrategy::default(),
         auto_clean_orphans: false,
+        e2ee_passphrase: None,
     };
     let user = test_baidu_pan_connection(&test_cfg).await.ok();
     let msg = user
@@ -2248,11 +2253,13 @@ pub async fn sync_vault_baidu_pan(
                     let target_remote_path = remote
                         .map(|r| r.full_path.as_str())
                         .unwrap_or(remote_path.as_str());
+                    let wire_bytes =
+                        encrypt_for_sync(config.e2ee_passphrase.as_deref(), &bytes)?;
                     let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
                         &client,
                         &token,
                         target_remote_path,
-                        &bytes,
+                        &wire_bytes,
                         *local_mtime,
                         &mut dir_cache,
                     )
@@ -2290,8 +2297,12 @@ pub async fn sync_vault_baidu_pan(
                         skipped += 1;
                         return Ok(());
                     }
-                    let remote_bytes =
+                    let raw_remote_bytes =
                         download_remote_file(&client, &token, r.fs_id, &prefetched_dlinks).await?;
+                    let remote_bytes = decrypt_from_sync(
+                        config.e2ee_passphrase.as_deref(),
+                        &raw_remote_bytes,
+                    )?;
                     let remote_dl_md5 = md5_hex(&remote_bytes);
                     if let (Some((_, local_size, local_mtime)), Some(ref local_md5)) =
                         (local, &item.local_md5)
@@ -2376,8 +2387,12 @@ pub async fn sync_vault_baidu_pan(
                     let local_bytes = item.local_bytes.unwrap_or_default();
                     let local_md5 = item.local_md5.unwrap_or_else(|| md5_hex(&local_bytes));
                     let remote_ts = effective_remote_mtime(r);
-                    let remote_bytes =
+                    let raw_remote_bytes =
                         download_remote_file(&client, &token, r.fs_id, &prefetched_dlinks).await?;
+                    let remote_bytes = decrypt_from_sync(
+                        config.e2ee_passphrase.as_deref(),
+                        &raw_remote_bytes,
+                    )?;
                     let remote_dl_md5 = md5_hex(&remote_bytes);
 
                     if remote_dl_md5 == local_md5 {
@@ -2415,11 +2430,15 @@ pub async fn sync_vault_baidu_pan(
                         }
 
                         if merged_md5 != remote_dl_md5 {
+                            let wire_merged = encrypt_for_sync(
+                                config.e2ee_passphrase.as_deref(),
+                                &merged_bytes,
+                            )?;
                             let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
                                 &client,
                                 &token,
                                 &r.full_path,
-                                &merged_bytes,
+                                &wire_merged,
                                 target_ts,
                                 &mut dir_cache,
                             )
@@ -2519,11 +2538,15 @@ pub async fn sync_vault_baidu_pan(
                                     if archived {
                                         archived_history += 1;
                                     }
+                                    let wire_local = encrypt_for_sync(
+                                        config.e2ee_passphrase.as_deref(),
+                                        &local_bytes,
+                                    )?;
                                     let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
                                         &client,
                                         &token,
                                         &r.full_path,
-                                        &local_bytes,
+                                        &wire_local,
                                         *local_mtime,
                                         &mut dir_cache,
                                     )
@@ -2562,11 +2585,15 @@ pub async fn sync_vault_baidu_pan(
                             }
                             fs::write(&conflict_path, &remote_bytes)
                                 .map_err(|e| format!("写入冲突副本失败 ({conflict_rel}): {e}"))?;
+                            let wire_local = encrypt_for_sync(
+                                config.e2ee_passphrase.as_deref(),
+                                &local_bytes,
+                            )?;
                             let (fs_id, r_md5, r_server_mtime) = upload_remote_file(
                                 &client,
                                 &token,
                                 &r.full_path,
-                                &local_bytes,
+                                &wire_local,
                                 *local_mtime,
                                 &mut dir_cache,
                             )

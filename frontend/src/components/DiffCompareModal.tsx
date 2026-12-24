@@ -23,20 +23,31 @@ interface DiffCompareModalProps {
   open: boolean;
   activeNotePath: string | null;
   initialRightNotePath?: string | null;
+  conflictInfo?: {
+    conflictRelPath: string;
+    originalRelPath: string;
+  } | null;
   currentText: string;
   vaultNotes: VaultNoteOption[];
   onClose: () => void;
   onApplyLeftText: (nextText: string) => void;
+  onResolveConflict?: (
+    resolvedText: string,
+    conflictRelPath: string,
+    originalRelPath: string
+  ) => Promise<void>;
 }
 
 export default function DiffCompareModal({
   open,
   activeNotePath,
   initialRightNotePath,
+  conflictInfo,
   currentText,
   vaultNotes,
   onClose,
   onApplyLeftText,
+  onResolveConflict,
 }: DiffCompareModalProps) {
   const [leftText, setLeftText] = useState(currentText);
   const [rightText, setRightText] = useState("");
@@ -157,7 +168,7 @@ export default function DiffCompareModal({
           <div className="flex items-center gap-2">
             <GitCompare className="h-4 w-4 text-sky-400" />
             <h2 className="text-sm font-semibold text-slate-100">
-              文档同步对比与差异合并
+              {conflictInfo ? "云同步冲突可视化对比与合并" : "文档同步对比与差异合并"}
             </h2>
             <div className="flex items-center gap-1.5 font-mono text-[11px]">
               <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
@@ -206,6 +217,50 @@ export default function DiffCompareModal({
             </button>
           </div>
         </div>
+
+        {/* Sync Conflict Resolution Banner */}
+        {conflictInfo && onResolveConflict && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/12 px-4 py-2 text-xs text-amber-100">
+            <div className="min-w-0">
+              <span className="font-semibold text-amber-300">冲突合并模式：</span>
+              <span className="font-mono text-[11px]">
+                {conflictInfo.originalRelPath}
+              </span>
+              <span className="mx-1.5 text-amber-400">⇄</span>
+              <span className="font-mono text-[11px]">
+                {conflictInfo.conflictRelPath}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void onResolveConflict(
+                    leftText,
+                    conflictInfo.conflictRelPath,
+                    conflictInfo.originalRelPath
+                  )
+                }
+                className="rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-medium text-slate-950 hover:bg-emerald-400"
+              >
+                {modified ? "应用合并结果并清理冲突副本" : "保留左侧（当前版）并清理冲突副本"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void onResolveConflict(
+                    rightText,
+                    conflictInfo.conflictRelPath,
+                    conflictInfo.originalRelPath
+                  )
+                }
+                className="rounded-md border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30"
+              >
+                采用右侧（冲突副本）覆盖
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Controls Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/50 px-4 py-2 text-xs">

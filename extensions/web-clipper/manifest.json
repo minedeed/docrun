@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "DocRun Web Clipper",
+  "version": "1.0.0",
+  "description": "将浏览器已登录态渲染好的网页或划词内容一键剪藏到本地 DocRun 阅读器或 Markdown 笔记库（docrun.ink）。",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "剪藏到 DocRun"
+  }
+}

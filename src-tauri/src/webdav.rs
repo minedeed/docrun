@@ -12,9 +12,9 @@ use crate::sync_common::{
     archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
     evaluate_post_sync_orphans, format_compact_bytes, format_utc_backup_stamp,
     is_auto_merge_metadata_path, merge_docrun_metadata_json, parse_http_date_unix,
-    safe_delete_local_synced_file, set_file_mtime_unix, should_download_book_rel_path,
-    should_guard_remote_wipe, should_sync_rel_path, SyncConflictStrategy, ThreeWayAction,
-    TimestampWinner,
+    decrypt_from_sync, encrypt_for_sync, safe_delete_local_synced_file, set_file_mtime_unix,
+    should_download_book_rel_path, should_guard_remote_wipe, should_sync_rel_path,
+    SyncConflictStrategy, ThreeWayAction, TimestampWinner,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +34,9 @@ pub struct WebDavConfig {
     /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync
     #[serde(default)]
     pub auto_clean_orphans: bool,
+    /// Optional passphrase for client-side AES-256-GCM end-to-end encryption (E2EE)
+    #[serde(default)]
+    pub e2ee_passphrase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -759,13 +762,14 @@ pub async fn sync_vault_webdav(
                     }
                     let bytes = local_bytes_opt.unwrap_or_default();
                     let local_md5 = local_md5_opt.unwrap_or_else(|| md5_hex(&bytes));
+                    let wire_bytes = encrypt_for_sync(config.e2ee_passphrase.as_deref(), &bytes)?;
                     let put_url =
                         join_dav_url(&config.endpoint_url, &config.remote_root, Some(&rel), false);
                     let resp = client
                         .put(&put_url)
                         .basic_auth(&config.username, Some(&config.password))
                         .header("X-OC-Mtime", mtime.to_string())
-                        .body(bytes)
+                        .body(wire_bytes)
                         .send()
                         .await
                         .map_err(|e| format!("上传 {rel} 失败: {e}"))?;
@@ -836,10 +840,11 @@ pub async fn sync_vault_webdav(
                     } else {
                         header_ts
                     };
-                    let bytes = resp
+                    let raw_bytes = resp
                         .bytes()
                         .await
                         .map_err(|e| format!("读取下载内容失败: {e}"))?;
+                    let bytes = decrypt_from_sync(config.e2ee_passphrase.as_deref(), &raw_bytes)?;
                     let remote_md5 = md5_hex(&bytes);
                     if let (Some((_, mtime, size)), Some(ref local_md5)) = (local, &local_md5_opt) {
                         if remote_md5 == *local_md5 {
@@ -942,7 +947,9 @@ pub async fn sync_vault_webdav(
                     } else {
                         header_ts
                     };
-                    let remote_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                    let raw_remote_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                    let remote_bytes =
+                        decrypt_from_sync(config.e2ee_passphrase.as_deref(), &raw_remote_bytes)?;
                     let remote_md5 = md5_hex(&remote_bytes);
 
                     if remote_md5 == local_md5 {
@@ -982,11 +989,13 @@ pub async fn sync_vault_webdav(
                                 Some(&rel),
                                 false,
                             );
+                            let wire_merged =
+                                encrypt_for_sync(config.e2ee_passphrase.as_deref(), &merged_bytes)?;
                             let put_resp = client
                                 .put(&put_url)
                                 .basic_auth(&config.username, Some(&config.password))
                                 .header("X-OC-Mtime", target_ts.to_string())
-                                .body(merged_bytes)
+                                .body(wire_merged)
                                 .send()
                                 .await
                                 .map_err(|e| format!("上传合并状态 {rel} 失败: {e}"))?;
@@ -1093,11 +1102,15 @@ pub async fn sync_vault_webdav(
                                         Some(&rel),
                                         false,
                                     );
+                                    let wire_local = encrypt_for_sync(
+                                        config.e2ee_passphrase.as_deref(),
+                                        &local_bytes,
+                                    )?;
                                     let put_resp = client
                                         .put(&put_url)
                                         .basic_auth(&config.username, Some(&config.password))
                                         .header("X-OC-Mtime", mtime.to_string())
-                                        .body(local_bytes)
+                                        .body(wire_local)
                                         .send()
                                         .await
                                         .map_err(|e| format!("上传较新版本 {rel} 失败: {e}"))?;
@@ -1303,6 +1316,7 @@ pub async fn backup_vault_webdav(
         sync_ebook_files: config.sync_ebook_files,
         conflict_strategy: config.conflict_strategy,
         auto_clean_orphans: false,
+        e2ee_passphrase: config.e2ee_passphrase.clone(),
     };
 
     let base_path_prefix = {

@@ -7,12 +7,16 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod ai;
 pub mod baidu_pan;
 pub mod companion;
 pub mod s3_backup;
+pub mod secure_store;
 pub mod sync_common;
 pub mod updater;
 pub mod webdav;
+
+use ai::{list_ai_models, stream_chat_completion, AiChatRequest, AiStreamEvent};
 
 use s3_backup::{
     backup_vault_s3, sync_vault_s3, test_s3_connection, S3BackupConfig, S3BackupReport,
@@ -48,14 +52,16 @@ use docrun_reader::{
     delete_book_bookmark, delete_book_from_shelf, delete_highlight, delete_saved_article,
     export_opml_feeds, fetch_and_cache_image, fetch_webpage, get_book_chapter,
     import_book_file_to_shelf, import_book_to_shelf, import_ebook_file_to_reader,
-    import_ebook_to_reader, import_opml_feeds, list_book_annotations, list_books_on_shelf,
-    list_rss_state, list_saved_articles, load_saved_article, mark_rss_read, read_book_pdf_bytes,
-    refresh_all_rss_feeds, refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir,
-    search_book_text, set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed,
-    update_book_annotation_note, update_book_progress_with_time, update_highlight_note,
-    update_rss_feed, CachedImage, EbookAnnotationsState, EbookBookMeta, EbookChapterPayload,
-    EbookProgressState, EbookSearchHit, FetchedPage, HighlightAnnotation, ImportedEbookResult,
-    LoadedArticle, RssState, SavedArticle,
+    import_ebook_to_reader, import_opml_feeds, list_all_highlights, list_book_annotations,
+    list_books_on_shelf, list_rss_state, list_saved_articles, load_saved_article,
+    lookup_or_translate_text, mark_rss_read, read_book_pdf_bytes, refresh_all_rss_feeds,
+    refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir, search_book_text,
+    set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed, update_book_annotation_note,
+    update_book_progress_with_time, update_highlight_note, update_rss_feed,
+    upsert_reading_note_in_vault, CachedImage, EbookAnnotationsState, EbookBookMeta,
+    EbookChapterPayload, EbookProgressState, EbookSearchHit, FetchedPage, HighlightAnnotation,
+    ImportedEbookResult, LoadedArticle, ReadingNoteSyncResult, RssState, SavedArticle,
+    TextLookupResult, UnifiedHighlightItem,
 };
 #[cfg(not(mobile))]
 use docrun_reader::{detect_verification_reason, CHROME_USER_AGENT};
@@ -65,21 +71,22 @@ use docrun_runner::{
 };
 use docrun_sandbox::{default_backend, RunEvent, SandboxCapability};
 use docrun_vault::{
-    base64_to_binary_file, binary_file_to_base64, clean_orphan_assets, create_folder, create_note,
-    create_vault_backup, delete_folder, delete_vault_backup, empty_trash, ensure_starter_vault,
-    find_orphan_assets, get_note_backlinks, get_vault_graph, git_vault_init, git_vault_set_remote,
-    git_vault_status, git_vault_sync, index_single_note, inspect_base64_payload,
-    inspect_large_file, list_note_history, list_trash_items, list_vault_backups, list_vault_tags,
-    merge_large_files, move_to_trash, open_vault, purge_trash_item, read_large_file_chunk,
-    read_note, read_note_revision, rebuild_vault_index, record_note_revision,
-    remove_note_from_index, rename_folder, rename_note, resolve_vault_path, resolve_wikilink,
-    restore_trash_item, restore_vault_backup, rewrite_wikilinks_on_rename, save_image_asset,
-    search_large_file, search_vault, split_large_file, transform_large_file, vault_find_replace,
-    write_note, BacklinkItem, BackupSnapshot, Base64InspectResult, Base64ToBinaryResult,
-    BinaryToBase64Result, GitSyncResult, GitVaultStatus, LargeFileChunk, LargeFileInfo,
-    LargeFileSearchResult, LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult,
-    NoteEntry, NoteRevision, OrphanAssetInfo, OrphanCleanResult, SearchHit, TagSummary, TrashItem,
-    VaultGraph, VaultReplaceReport, VaultSnapshot,
+    base64_to_binary_file, binary_file_to_base64, clean_orphan_assets,
+    compute_vault_activity_stats, create_folder, create_note, create_vault_backup, delete_folder,
+    delete_vault_backup, empty_trash, ensure_starter_vault, find_orphan_assets, get_note_backlinks,
+    get_vault_graph, git_vault_init, git_vault_set_remote, git_vault_status, git_vault_sync,
+    index_single_note, inspect_base64_payload, inspect_large_file, list_note_history,
+    list_sync_conflicts, list_trash_items, list_vault_backups, list_vault_tags, merge_large_files,
+    move_to_trash, open_vault, purge_trash_item, read_large_file_chunk, read_note,
+    read_note_revision, rebuild_vault_index, record_note_revision, remove_note_from_index,
+    rename_folder, rename_note, resolve_vault_path, resolve_wikilink, restore_trash_item,
+    restore_vault_backup, rewrite_wikilinks_on_rename, save_image_asset, search_large_file,
+    search_vault, split_large_file, transform_large_file, vault_find_replace, write_note,
+    BacklinkItem, BackupSnapshot, Base64InspectResult, Base64ToBinaryResult, BinaryToBase64Result,
+    GitSyncResult, GitVaultStatus, LargeFileChunk, LargeFileInfo, LargeFileSearchResult,
+    LargeFileSplitResult, LargeFileTransformOp, LargeFileTransformResult, NoteEntry, NoteRevision,
+    OrphanAssetInfo, OrphanCleanResult, SearchHit, SyncConflictPair, TagSummary, TrashItem,
+    VaultActivityStats, VaultGraph, VaultReplaceReport, VaultSnapshot,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 #[cfg(not(mobile))]
@@ -209,6 +216,7 @@ impl SaveWorker {
 pub struct AppState {
     active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+    active_ai: Arc<Mutex<HashMap<String, CancellationToken>>>,
     current_vault: Arc<Mutex<Option<PathBuf>>>,
     companion: Mutex<Option<CompanionHandle>>,
     vault_watcher: Mutex<Option<RecommendedWatcher>>,
@@ -232,6 +240,7 @@ impl Default for AppState {
         Self {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             active_stdin: Arc::new(Mutex::new(HashMap::new())),
+            active_ai: Arc::new(Mutex::new(HashMap::new())),
             current_vault: Arc::new(Mutex::new(None)),
             companion: Mutex::new(None),
             vault_watcher: Mutex::new(None),
@@ -952,6 +961,7 @@ async fn vault_baidu_complete_oauth_callback(
             sync_ebook_files: false,
             conflict_strategy: SyncConflictStrategy::default(),
             auto_clean_orphans: false,
+            e2ee_passphrase: None,
         };
         let user = test_baidu_pan_connection(&test_cfg).await.ok();
         return Ok(BaiduOAuthSuccessEvent {
@@ -1102,6 +1112,7 @@ async fn vault_baidu_relay_login(
                             sync_ebook_files: false,
                             conflict_strategy: SyncConflictStrategy::default(),
                             auto_clean_orphans: false,
+                            e2ee_passphrase: None,
                         };
                         let user = test_baidu_pan_connection(&test_cfg).await.ok();
                         let ev = BaiduOAuthSuccessEvent {
@@ -1189,6 +1200,7 @@ async fn complete_baidu_oauth_parsed(
         sync_ebook_files: false,
         conflict_strategy: SyncConflictStrategy::default(),
         auto_clean_orphans: false,
+        e2ee_passphrase: None,
     };
     let user = test_baidu_pan_connection(&test_cfg).await.ok();
     Ok(BaiduOAuthSuccessEvent {
@@ -3081,6 +3093,130 @@ async fn app_open_downloaded_update(path: String) -> Result<AppUpdateInstallResu
 }
 
 #[tauri::command]
+async fn reader_list_all_highlights(
+    state: State<'_, AppState>,
+) -> Result<Vec<UnifiedHighlightItem>, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || list_all_highlights(&root).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reader_sync_reading_note(
+    source_kind: String,
+    source_id: String,
+    state: State<'_, AppState>,
+) -> Result<ReadingNoteSyncResult, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || {
+        let res = upsert_reading_note_in_vault(&root, &source_kind, &source_id)
+            .map_err(|e| e.to_string())?;
+        if let Ok(content) = read_note(&root, &res.rel_path) {
+            let _ = index_single_note(&root, &res.rel_path, &content);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reader_lookup_text(
+    text: String,
+    target_lang: Option<String>,
+) -> Result<TextLookupResult, String> {
+    lookup_or_translate_text(&text, target_lang.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn vault_list_sync_conflicts(
+    state: State<'_, AppState>,
+) -> Result<Vec<SyncConflictPair>, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || list_sync_conflicts(&root))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_activity_stats(state: State<'_, AppState>) -> Result<VaultActivityStats, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || compute_vault_activity_stats(&root))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn app_secrets_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map_err(|e| format!("无法获取应用本地数据目录: {e}"))
+}
+
+#[tauri::command]
+fn secure_store_get(app: AppHandle, key: String) -> Result<Option<String>, String> {
+    let dir = app_secrets_dir(&app)?;
+    secure_store::get_secret(&dir, &key)
+}
+
+#[tauri::command]
+fn secure_store_set(app: AppHandle, key: String, value: Option<String>) -> Result<(), String> {
+    let dir = app_secrets_dir(&app)?;
+    secure_store::set_secret(&dir, &key, value)
+}
+
+#[tauri::command]
+fn secure_store_get_all(app: AppHandle) -> Result<HashMap<String, String>, String> {
+    let dir = app_secrets_dir(&app)?;
+    secure_store::load_all_secrets(&dir)
+}
+
+#[tauri::command]
+async fn ai_list_models(base_url: String, api_key: Option<String>) -> Result<Vec<String>, String> {
+    list_ai_models(&base_url, api_key.as_deref()).await
+}
+
+#[tauri::command]
+async fn ai_chat_stream(
+    request_id: String,
+    request: AiChatRequest,
+    on_event: Channel<AiStreamEvent>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = state.active_ai.lock().map_err(|e| e.to_string())?;
+        guard.insert(request_id.clone(), cancel.clone());
+    }
+    let result = stream_chat_completion(request, cancel, |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await;
+    if let Ok(mut guard) = state.active_ai.lock() {
+        guard.remove(&request_id);
+    }
+    if let Err(ref msg) = result {
+        let _ = on_event.send(AiStreamEvent::Error {
+            message: msg.clone(),
+        });
+    }
+    result
+}
+
+#[tauri::command]
+fn ai_stop_chat(request_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    let mut guard = state.active_ai.lock().map_err(|e| e.to_string())?;
+    if let Some(tok) = guard.remove(&request_id) {
+        tok.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 fn app_relaunch(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
@@ -3260,7 +3396,18 @@ pub fn run() {
             app_check_update,
             app_download_update,
             app_open_downloaded_update,
-            app_relaunch
+            app_relaunch,
+            reader_list_all_highlights,
+            reader_sync_reading_note,
+            reader_lookup_text,
+            vault_list_sync_conflicts,
+            vault_activity_stats,
+            secure_store_get,
+            secure_store_set,
+            secure_store_get_all,
+            ai_list_models,
+            ai_chat_stream,
+            ai_stop_chat
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

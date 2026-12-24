@@ -12,9 +12,9 @@ use crate::sync_common::{
     archive_overwritten_markdown, decide_three_way_action, decide_timestamp_winner,
     evaluate_post_sync_orphans, format_compact_bytes, format_utc_amz_date_and_stamp,
     format_utc_backup_stamp, is_auto_merge_metadata_path, merge_docrun_metadata_json,
-    parse_http_date_unix, safe_delete_local_synced_file, set_file_mtime_unix,
-    should_download_book_rel_path, should_guard_remote_wipe, should_sync_rel_path,
-    SyncConflictStrategy, ThreeWayAction, TimestampWinner,
+    decrypt_from_sync, encrypt_for_sync, parse_http_date_unix, safe_delete_local_synced_file,
+    set_file_mtime_unix, should_download_book_rel_path, should_guard_remote_wipe,
+    should_sync_rel_path, SyncConflictStrategy, ThreeWayAction, TimestampWinner,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub struct S3BackupConfig {
     /// When true, automatically removes purely unreferenced orphan images/assets locally & on cloud after sync
     #[serde(default)]
     pub auto_clean_orphans: bool,
+    /// Optional passphrase for client-side AES-256-GCM end-to-end encryption (E2EE)
+    #[serde(default)]
+    pub e2ee_passphrase: Option<String>,
 }
 
 fn default_s3_region() -> String {
@@ -1017,11 +1020,12 @@ async fn download_s3_object(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_etag.to_string());
 
-    let bytes = resp
+    let raw_bytes = resp
         .bytes()
         .await
         .map(|b| b.to_vec())
         .map_err(|e| format!("读取 S3 下载内容失败 ({object_key}): {e}"))?;
+    let bytes = decrypt_from_sync(config.e2ee_passphrase.as_deref(), &raw_bytes)?;
 
     Ok((bytes, effective_mtime, etag))
 }
@@ -1035,6 +1039,7 @@ async fn upload_s3_object(
     bytes: Vec<u8>,
     local_mtime: u64,
 ) -> Result<(String, u64), String> {
+    let payload = encrypt_for_sync(config.e2ee_passphrase.as_deref(), &bytes)?;
     let mtime_str = local_mtime.to_string();
     let resp = send_signed_s3(
         client,
@@ -1045,7 +1050,7 @@ async fn upload_s3_object(
         &[],
         &[("x-amz-meta-mtime", mtime_str.as_str())],
         Some(infer_content_type(rel)),
-        bytes,
+        payload,
     )
     .await?;
     let status = resp.status().as_u16();
@@ -1800,6 +1805,7 @@ mod tests {
             sync_ebook_files: false,
             conflict_strategy: SyncConflictStrategy::default(),
             auto_clean_orphans: false,
+            e2ee_passphrase: None,
         };
         let ep = validate_s3_config(&cfg_r2).unwrap();
         let t1 = resolve_s3_target(&ep, &cfg_r2, Some("DocRunBackups/中文 笔记.md"), &[]).unwrap();
