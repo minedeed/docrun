@@ -81,6 +81,7 @@ class MainActivity : TauriActivity() {
 
   private var currentBarBgHex: String = DEFAULT_BG
   private var currentBarLight: Boolean = true
+  private var immersiveFullscreen: Boolean = false
 
   private var pendingFetchId: String? = null
   private var pendingFetchUrl: String? = null
@@ -137,6 +138,33 @@ class MainActivity : TauriActivity() {
     ViewCompat.requestApplyInsets(rootView)
 
     handleIncomingIntent(intent, pushIfReady = false)
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus && immersiveFullscreen) {
+      applyImmersiveFullscreen(true)
+    }
+  }
+
+  private fun applyImmersiveFullscreen(enabled: Boolean) {
+    immersiveFullscreen = enabled
+    try {
+      val controller = WindowInsetsControllerCompat(window, window.decorView)
+      if (enabled) {
+        controller.systemBarsBehavior =
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(
+          WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+        )
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+        applySystemBarStyle(currentBarBgHex, currentBarLight)
+      }
+      findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+    } catch (_: Throwable) {
+      // Ignore on unsupported devices
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -969,6 +997,13 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setVolumePagingEnabled(enabled: Boolean) {
       volumePagingEnabled = enabled || BuildConfig.EINK_EDITION
+    }
+
+    @JavascriptInterface
+    fun setImmersiveFullscreen(enabled: Boolean) {
+      runOnUiThread {
+        applyImmersiveFullscreen(enabled)
+      }
     }
 
     @JavascriptInterface

@@ -55,6 +55,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  clearDoubleTapArtifacts,
+  createDoubleTapTracker,
+  isDoubleTapExcludedTarget,
+  isDoubleTapFullscreenContext,
+} from "../lib/doubleTap";
+import {
   ebookListBooks,
   isTauriRuntime,
   onAndroidHardwarePageTurn,
@@ -166,6 +172,9 @@ interface ReaderPaneProps {
   onToggleFullWidth?: () => void;
   mobileSection?: "books" | "rss";
   onMobileImmersiveChange?: (immersive: boolean) => void;
+  mobileFullscreen?: boolean;
+  onToggleMobileFullscreen?: () => void;
+  onExitMobileFullscreen?: () => void;
   booksRefreshNonce?: number;
   onBooksChange?: (books: EbookBookMeta[], activeBookId: string | null) => void;
   rssRefreshNonce?: number;
@@ -212,6 +221,9 @@ const ReaderPane = memo(function ReaderPane({
   onToggleFullWidth,
   mobileSection,
   onMobileImmersiveChange,
+  mobileFullscreen = false,
+  onToggleMobileFullscreen,
+  onExitMobileFullscreen,
   booksRefreshNonce = 0,
   onBooksChange,
   rssRefreshNonce = 0,
@@ -327,6 +339,7 @@ const ReaderPane = memo(function ReaderPane({
   const einkTouchRef = useRef<{ x: number; y: number } | null>(null);
   const einkWheelCooldownRef = useRef<number>(0);
   const einkPendingRestoreRef = useRef<number | null>(null);
+  const articleDoubleTapRef = useRef(createDoubleTapTracker());
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const progressLabelRef = useRef<HTMLSpanElement | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
@@ -566,6 +579,19 @@ const ReaderPane = memo(function ReaderPane({
   useEffect(() => {
     onMobileImmersiveRef.current?.(panelView === "books" && activeBook !== null);
   }, [panelView, activeBook]);
+
+  // Automatically leave fullscreen reading when returning to any list/drawer view (bookshelf, RSS list, library, etc.)
+  const onExitMobileFullscreenRef = useRef(onExitMobileFullscreen);
+  onExitMobileFullscreenRef.current = onExitMobileFullscreen;
+  useEffect(() => {
+    const inReadableView =
+      (panelView === "books" && activeBook !== null) ||
+      (panelView === "article" && article !== null) ||
+      (panelView === "webpage" && webpageState !== null);
+    if (!inReadableView) {
+      onExitMobileFullscreenRef.current?.();
+    }
+  }, [panelView, activeBook, article, webpageState]);
 
   const updateProgressDom = (pct: number) => {
     if (progressBarRef.current) {
@@ -1911,7 +1937,11 @@ const ReaderPane = memo(function ReaderPane({
           void handleFetchUrl();
         }}
         className={`${
-          mobileUrlOpen ? "flex" : "hidden lg:flex"
+          mobileFullscreen
+            ? "hidden"
+            : mobileUrlOpen
+              ? "flex"
+              : "hidden lg:flex"
         } items-center gap-1 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-2`}
       >
         <button
@@ -1954,7 +1984,11 @@ const ReaderPane = memo(function ReaderPane({
       </form>
 
       {/* Desktop Controls Bar (hidden on mobile < lg to eliminate multi-row toolbar clutter) */}
-      <div className="hidden flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400 lg:flex">
+      <div
+        className={`${
+          mobileFullscreen ? "hidden" : "hidden lg:flex"
+        } flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400`}
+      >
         <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
@@ -2294,7 +2328,9 @@ const ReaderPane = memo(function ReaderPane({
       </div>
 
       {/* Clean Single-Row Mobile Article Bar (< lg only, when reading an RSS/web article) */}
-      {(panelView === "article" || panelView === "webpage") && (article || webpageState) && (
+      {!mobileFullscreen &&
+        (panelView === "article" || panelView === "webpage") &&
+        (article || webpageState) && (
         <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/80 px-2.5 py-1.5 text-[11px] text-slate-300 lg:hidden">
           <button
             type="button"
@@ -2346,7 +2382,7 @@ const ReaderPane = memo(function ReaderPane({
       )}
 
       {/* Reading Progress Bar */}
-      {article && panelView === "article" && (
+      {!mobileFullscreen && article && panelView === "article" && (
         <div className="h-0.5 w-full shrink-0 overflow-hidden bg-slate-800/70">
           <div
             ref={progressBarRef}
@@ -2419,6 +2455,8 @@ const ReaderPane = memo(function ReaderPane({
             onLookupText={onLookupText}
             onSpeakText={onSpeakText}
             jumpToChapter={ebookJumpChapter}
+            fullscreenReading={mobileFullscreen}
+            onToggleFullscreenReading={onToggleMobileFullscreen}
           />
         </Suspense>
       ) : panelView === "rss" ? (
@@ -3614,7 +3652,10 @@ const ReaderPane = memo(function ReaderPane({
         <div
           ref={scrollContainerRef}
           data-reader-theme={theme}
-          onScroll={handleArticleScroll}
+          onScroll={() => {
+            articleDoubleTapRef.current.reset();
+            handleArticleScroll();
+          }}
           onWheel={(e) => {
             if (!isEink) return;
             if (Math.abs(e.deltaY) < 10 && Math.abs(e.deltaX) < 10) return;
@@ -3641,22 +3682,46 @@ const ReaderPane = memo(function ReaderPane({
             const dy = e.changedTouches[0].clientY - einkTouchRef.current.y;
             einkTouchRef.current = null;
             if (Math.abs(dx) > 40 && Math.abs(dy) < 60) {
+              articleDoubleTapRef.current.reset();
               turnEinkArticlePage(dx < 0 ? 1 : -1);
             }
           }}
           onClick={(e) => {
-            if (!isEink) return;
+            if (isDoubleTapExcludedTarget(e.target)) return;
+            if (isEink) {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+              if (relX < 0.3) {
+                const sel = window.getSelection()?.toString().trim();
+                if (!sel) {
+                  articleDoubleTapRef.current.reset();
+                  turnEinkArticlePage(-1);
+                }
+                return;
+              }
+              if (relX > 0.7) {
+                const sel = window.getSelection()?.toString().trim();
+                if (!sel) {
+                  articleDoubleTapRef.current.reset();
+                  turnEinkArticlePage(1);
+                }
+                return;
+              }
+            }
+            if (!onToggleMobileFullscreen) return;
+            if (!isDoubleTapFullscreenContext()) return;
+            const pending = articleDoubleTapRef.current.isPending();
             const sel = window.getSelection()?.toString().trim();
-            if (sel) return;
-            if ((e.target as HTMLElement)?.closest?.("button, a, pre, code, mark")) {
+            if (!pending && sel) {
+              articleDoubleTapRef.current.reset();
               return;
             }
-            const rect = e.currentTarget.getBoundingClientRect();
-            const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-            if (relX < 0.3) {
-              turnEinkArticlePage(-1);
-            } else if (relX > 0.7) {
-              turnEinkArticlePage(1);
+            if (articleDoubleTapRef.current.recordTap(e.clientX, e.clientY)) {
+              e.preventDefault();
+              setSelectionPopup(null);
+              setPopupNoteMode(false);
+              clearDoubleTapArtifacts();
+              onToggleMobileFullscreen();
             }
           }}
           style={
@@ -3991,7 +4056,7 @@ const ReaderPane = memo(function ReaderPane({
             );
           })()}
         </div>
-        {isEink && (
+        {isEink && !mobileFullscreen && (
           <EinkSidePageButtons
             canPrev={einkPage > 0}
             canNext={einkPage < einkTotalPages - 1}
@@ -4000,7 +4065,7 @@ const ReaderPane = memo(function ReaderPane({
           />
         )}
         </div>
-        {isEink && (
+        {isEink && !mobileFullscreen && (
           <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
             <button
               type="button"

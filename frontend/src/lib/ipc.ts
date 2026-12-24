@@ -1653,6 +1653,7 @@ export async function vaultBaiduBackup(
 interface DocRunAndroidNativeBridge {
   isEinkEdition?: () => boolean;
   setVolumePagingEnabled?: (enabled: boolean) => void;
+  setImmersiveFullscreen?: (enabled: boolean) => void;
   installApk?: (filePath: string) => boolean;
   consumePendingIntent?: () => string;
   openExternalUrl?: (url: string) => void;
@@ -1749,6 +1750,10 @@ export function onAndroidHardwarePageTurn(
       }
     }
   };
+}
+
+export function setAndroidImmersiveFullscreen(enabled: boolean): void {
+  getAndroidNativeBridge()?.setImmersiveFullscreen?.(enabled);
 }
 
 export function consumeAndroidPendingIntent(): AndroidIncomingIntent | null {

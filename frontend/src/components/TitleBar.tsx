@@ -87,6 +87,8 @@ interface TitleBarProps {
   focusMode: boolean;
   appTheme: AppTheme;
   mobileHidden?: boolean;
+  /** Hide across all viewport widths (used by Mobile & DocRun Ink double-tap fullscreen reading). */
+  fullscreenHidden?: boolean;
   /** Tailwind visibility classes for the WYSIWYG/Source toggle (hidden while reading). */
   editorModeToggleClassName?: string;
   onNewNote: () => void;
@@ -143,6 +145,7 @@ export default function TitleBar({
   focusMode,
   appTheme,
   mobileHidden = false,
+  fullscreenHidden = false,
   editorModeToggleClassName = "flex",
   onNewNote,
   onOpenLocalMarkdown,
@@ -644,7 +647,11 @@ export default function TitleBar({
     <header
       data-tauri-drag-region={isDesktopTauri ? "deep" : undefined}
       className={`docrun-no-print relative z-40 h-10 shrink-0 select-none items-center justify-between border-b border-slate-800/80 bg-slate-900 pl-2 pr-1 ${
-        mobileHidden ? "hidden lg:flex" : "flex"
+        fullscreenHidden
+          ? "hidden"
+          : mobileHidden
+            ? "hidden lg:flex"
+            : "flex"
       }`}
     >
       {/* Left: App Icon + Top-Left Menu Bar + Active File + Flexible Drag Region */}

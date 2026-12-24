@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import Blockquote from "@tiptap/extension-blockquote";
 import Link from "@tiptap/extension-link";
 import Table from "@tiptap/extension-table";
@@ -56,6 +64,12 @@ import {
   saveVaultImage,
   type BacklinkItem,
 } from "../lib/ipc";
+import {
+  clearDoubleTapArtifacts,
+  createDoubleTapTracker,
+  isDoubleTapExcludedTarget,
+  isDoubleTapFullscreenContext,
+} from "../lib/doubleTap";
 import { isEinkEdition } from "../lib/themes";
 import {
   convertCase,
@@ -427,6 +441,8 @@ interface MarkdownEditorProps {
   onAskAi?: (prompt: string) => void;
   onLookupText?: (text: string) => void;
   onShowToast?: (msg: string) => void;
+  fullscreenReading?: boolean;
+  onToggleFullscreenReading?: () => void;
 }
 
 const MarkdownEditor = memo(function MarkdownEditor({
@@ -452,6 +468,8 @@ const MarkdownEditor = memo(function MarkdownEditor({
   onAskAi,
   onLookupText,
   onShowToast,
+  fullscreenReading = false,
+  onToggleFullscreenReading,
 }: MarkdownEditorProps) {
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -1031,6 +1049,61 @@ const MarkdownEditor = memo(function MarkdownEditor({
       syncMdPageInfo();
     },
     [syncMdPageInfo]
+  );
+
+  const doubleTapRef = useRef(createDoubleTapTracker());
+
+  // Lock TipTap read-only and dismiss virtual keyboard while in Mobile/Ink fullscreen reading mode.
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) {
+      editor.setEditable(!fullscreenReading);
+    }
+    if (fullscreenReading) {
+      setSlash(null);
+      clearDoubleTapArtifacts();
+    }
+  }, [editor, fullscreenReading]);
+
+  const handleCanvasClick = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (!onToggleFullscreenReading) return;
+      if (!isDoubleTapFullscreenContext()) return;
+      if (isDoubleTapExcludedTarget(e.target)) return;
+      const pending = doubleTapRef.current.isPending();
+      const sel = window.getSelection()?.toString().trim();
+      if (!pending && sel) {
+        doubleTapRef.current.reset();
+        return;
+      }
+      // In E-Ink paginated fullscreen reading, single-tapping left/right edges turns pages
+      // without triggering fullscreen toggle.
+      if (isEink && fullscreenReading && mdPageInfo.total > 1) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+        if (relX < 0.25) {
+          doubleTapRef.current.reset();
+          turnMdPage(-1);
+          return;
+        }
+        if (relX > 0.75) {
+          doubleTapRef.current.reset();
+          turnMdPage(1);
+          return;
+        }
+      }
+      if (doubleTapRef.current.recordTap(e.clientX, e.clientY)) {
+        e.preventDefault();
+        clearDoubleTapArtifacts();
+        onToggleFullscreenReading();
+      }
+    },
+    [
+      fullscreenReading,
+      isEink,
+      mdPageInfo.total,
+      onToggleFullscreenReading,
+      turnMdPage,
+    ]
   );
 
   // Track Markdown page count & position in E-Ink mode (instant zero-animation paging)
@@ -2293,31 +2366,37 @@ const MarkdownEditor = memo(function MarkdownEditor({
           openSourceContextMenu({ clientX: x, clientY: y })
         )}
       >
-        <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-xs text-slate-400 sm:px-4">
-          <span>纯源码编辑模式</span>
-          <div className="flex items-center gap-2">
-            {isEinkTheme && <EinkNavModeToggle compact />}
-            <button
-              type="button"
-              onClick={handleToggleFind}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition ${
-                findOpen
-                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                  : "border-slate-800 text-slate-400 hover:text-slate-200"
-              }`}
-              title="查找与替换 (Ctrl+F)"
-            >
-              <Search className="h-3 w-3" />
-              <span>查找</span>
-            </button>
-            <span>{markdown.length} 字符</span>
+        {!fullscreenReading && (
+          <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-xs text-slate-400 sm:px-4">
+            <span>纯源码编辑模式</span>
+            <div className="flex items-center gap-2">
+              {isEinkTheme && <EinkNavModeToggle compact />}
+              <button
+                type="button"
+                onClick={handleToggleFind}
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition ${
+                  findOpen
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                    : "border-slate-800 text-slate-400 hover:text-slate-200"
+                }`}
+                title="查找与替换 (Ctrl+F)"
+              >
+                <Search className="h-3 w-3" />
+                <span>查找</span>
+              </button>
+              <span>{markdown.length} 字符</span>
+            </div>
           </div>
-        </div>
-        {findBarNode}
+        )}
+        {!fullscreenReading && findBarNode}
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={mdScrollRef}
-          onScroll={isEink ? syncMdPageInfo : undefined}
+          onScroll={() => {
+            doubleTapRef.current.reset();
+            if (isEink) syncMdPageInfo();
+          }}
+          onClick={handleCanvasClick}
           onWheel={(e) => {
             if (!isEink) return;
             if (Math.abs(e.deltaY) < 10) return;
@@ -2342,13 +2421,14 @@ const MarkdownEditor = memo(function MarkdownEditor({
             const dy = e.changedTouches[0].clientY - mdTouchRef.current.y;
             mdTouchRef.current = null;
             if (Math.abs(dx) > 48 && Math.abs(dy) < 55) {
+              doubleTapRef.current.reset();
               turnMdPage(dx < 0 ? 1 : -1);
             }
           }}
           style={isEink ? { touchAction: "manipulation" } : undefined}
           className={`flex-1 ${
             isEink
-              ? `overflow-hidden py-3 ${mdPageInfo.total > 1 ? "px-3 sm:px-11" : "px-3"}`
+              ? `overflow-hidden py-3 ${!fullscreenReading && mdPageInfo.total > 1 ? "px-3 sm:px-11" : "px-3"}`
               : "overflow-y-auto p-2.5 sm:p-3"
           }`}
         >
@@ -2362,10 +2442,11 @@ const MarkdownEditor = memo(function MarkdownEditor({
               }}
               minHeight="520px"
               lineWrapping
+              readOnly={fullscreenReading}
             />
           </div>
         </div>
-        {isEink && mdPageInfo.total > 1 && (
+        {!fullscreenReading && isEink && mdPageInfo.total > 1 && (
           <EinkSidePageButtons
             canPrev={mdPageInfo.page > 1}
             canNext={mdPageInfo.page < mdPageInfo.total}
@@ -2374,7 +2455,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
           />
         )}
         </div>
-        {isEink && mdPageInfo.total > 1 && (
+        {!fullscreenReading && isEink && mdPageInfo.total > 1 && (
           <div className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
             <button
               type="button"
@@ -2415,7 +2496,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
   return (
     <div ref={containerRef} className="relative flex h-full flex-col">
       {/* Compact WYSIWYG Formatting Bar (isolated so drag-selecting causes 0 editor re-renders) */}
-      {editor && (
+      {!fullscreenReading && editor && (
         <EditorToolbar
           editor={editor}
           notebookContextMode={notebookContextMode}
@@ -2426,13 +2507,22 @@ const MarkdownEditor = memo(function MarkdownEditor({
         />
       )}
 
-      {findBarNode}
+      {!fullscreenReading && findBarNode}
 
       {/* TipTap WYSIWYG Canvas + Backlinks Footer */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {(() => {
+        const wysiwygLongPress = createLongPressHandlers((x, y) =>
+          openWysiwygContextMenu({ clientX: x, clientY: y })
+        );
+        return (
       <div
         ref={mdScrollRef}
-        onScroll={isEink ? syncMdPageInfo : undefined}
+        onScroll={() => {
+          doubleTapRef.current.reset();
+          if (isEink) syncMdPageInfo();
+        }}
+        onClick={handleCanvasClick}
         onWheel={(e) => {
           if (!isEink) return;
           if (Math.abs(e.deltaY) < 10) return;
@@ -2441,7 +2531,10 @@ const MarkdownEditor = memo(function MarkdownEditor({
           mdWheelCooldownRef.current = now;
           turnMdPage(e.deltaY > 0 ? 1 : -1);
         }}
+        onTouchMove={wysiwygLongPress.onTouchMove}
+        onTouchCancel={wysiwygLongPress.onTouchCancel}
         onTouchStart={(e) => {
+          wysiwygLongPress.onTouchStart?.(e);
           if (!isEink || e.touches.length !== 1) return;
           mdTouchRef.current = {
             x: e.touches[0].clientX,
@@ -2449,6 +2542,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
           };
         }}
         onTouchEnd={(e) => {
+          wysiwygLongPress.onTouchEnd?.(e);
           if (!isEink || !mdTouchRef.current || e.changedTouches.length !== 1) {
             mdTouchRef.current = null;
             return;
@@ -2458,19 +2552,17 @@ const MarkdownEditor = memo(function MarkdownEditor({
           mdTouchRef.current = null;
           const sel = window.getSelection()?.toString().trim();
           if (!sel && Math.abs(dx) > 48 && Math.abs(dy) < 55) {
+            doubleTapRef.current.reset();
             turnMdPage(dx < 0 ? 1 : -1);
           }
         }}
         style={isEink ? { touchAction: "manipulation" } : undefined}
         className={`docrun-scroll-canvas flex-1 py-4 sm:py-6 ${
           isEink
-            ? `overflow-hidden ${mdPageInfo.total > 1 ? "px-3.5 sm:px-11 lg:px-14" : "px-4 sm:px-5 lg:px-10"}`
+            ? `overflow-hidden ${!fullscreenReading && mdPageInfo.total > 1 ? "px-3.5 sm:px-11 lg:px-14" : "px-4 sm:px-5 lg:px-10"}`
             : "overflow-y-auto px-4 sm:px-5 lg:px-10"
         }`}
         onContextMenu={openWysiwygContextMenu}
-        {...createLongPressHandlers((x, y) =>
-          openWysiwygContextMenu({ clientX: x, clientY: y })
-        )}
       >
         <div className="docrun-prose-wrap mx-auto">
           <EditorContent editor={editor} />
@@ -2518,7 +2610,9 @@ const MarkdownEditor = memo(function MarkdownEditor({
           </div>
         </div>
       </div>
-      {isEink && mdPageInfo.total > 1 && (
+        );
+      })()}
+      {!fullscreenReading && isEink && mdPageInfo.total > 1 && (
         <EinkSidePageButtons
           canPrev={mdPageInfo.page > 1}
           canNext={mdPageInfo.page < mdPageInfo.total}
@@ -2527,7 +2621,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
         />
       )}
       </div>
-      {isEink && mdPageInfo.total > 1 && (
+      {!fullscreenReading && isEink && mdPageInfo.total > 1 && (
         <div className="docrun-no-print flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
           <button
             type="button"

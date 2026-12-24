@@ -359,6 +359,7 @@ interface CodeMirrorBoxProps {
   onRunShortcut?: () => void;
   minHeight?: string;
   lineWrapping?: boolean;
+  readOnly?: boolean;
   errorLines?: number[];
   focusLine?: { line: number; nonce: number } | null;
 }
@@ -372,6 +373,7 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
       onRunShortcut,
       minHeight = "92px",
       lineWrapping = false,
+      readOnly = false,
       errorLines,
       focusLine,
     },
@@ -381,6 +383,7 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
   const viewRef = useRef<EditorView | null>(null);
   const langCompartment = useRef(new Compartment());
   const cursorCompartment = useRef(new Compartment());
+  const editableCompartment = useRef(new Compartment());
   const appTheme = useDocRunStore((s) => s.appTheme);
   const isEink = appTheme === "eink" || isEinkEdition();
   const onChangeRef = useRef(onChange);
@@ -487,6 +490,10 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
       cursorCompartment.current.of(
         isEink ? drawSelection({ cursorBlinkRate: 0 }) : []
       ),
+      editableCompartment.current.of([
+        EditorView.editable.of(!readOnly),
+        EditorState.readOnly.of(readOnly),
+      ]),
       runKeymap,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
@@ -535,6 +542,18 @@ const CodeMirrorBox = forwardRef<CodeMirrorBoxHandle, CodeMirrorBoxProps>(
       ),
     });
   }, [isEink]);
+
+  // Toggle read-only mode (e.g., Mobile/E-Ink fullscreen reading prevents virtual keyboard popup).
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: editableCompartment.current.reconfigure([
+        EditorView.editable.of(!readOnly),
+        EditorState.readOnly.of(readOnly),
+      ]),
+    });
+  }, [readOnly]);
 
   // Sync external document value changes (e.g. switching notes or switching from WYSIWYG/Source).
   useEffect(() => {

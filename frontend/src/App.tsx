@@ -149,6 +149,7 @@ import {
   rssRefreshFeed,
   rssSubscribe,
   rssUnsubscribe,
+  setAndroidImmersiveFullscreen,
   vaultBaiduSync,
   vaultCreateBackup,
   vaultCreateFolder,
@@ -316,6 +317,62 @@ export default function App() {
     isEinkEdition() ? "books" : "files"
   );
   const [mobileImmersiveBook, setMobileImmersiveBook] = useState(false);
+  const [fullscreenPane, setFullscreenPane] = useState<null | "editor" | "reader">(
+    null
+  );
+  const fullscreenPaneRef = useRef(fullscreenPane);
+  fullscreenPaneRef.current = fullscreenPane;
+  const mobileFullscreen = fullscreenPane !== null;
+
+  const toggleEditorFullscreen = useCallback(() => {
+    const next = fullscreenPaneRef.current === "editor" ? null : "editor";
+    setFullscreenPane(next);
+    if (next) {
+      showToast("已进入全屏阅读（再次双击或返回退出）");
+    }
+  }, []);
+
+  const toggleReaderFullscreen = useCallback(() => {
+    const next = fullscreenPaneRef.current === "reader" ? null : "reader";
+    setFullscreenPane(next);
+    if (next) {
+      showToast("已进入全屏阅读（再次双击或返回退出）");
+    }
+  }, []);
+
+  const exitReaderFullscreen = useCallback(() => {
+    setFullscreenPane((cur) => (cur === "reader" ? null : cur));
+  }, []);
+
+  // Sync Android / DocRun Ink native status & navigation bars with fullscreen reading mode.
+  useEffect(() => {
+    setAndroidImmersiveFullscreen(mobileFullscreen);
+  }, [mobileFullscreen]);
+
+  useEffect(() => {
+    return () => setAndroidImmersiveFullscreen(false);
+  }, []);
+
+  // Leave fullscreen reading if user switches back to the files list or closes the active note.
+  useEffect(() => {
+    if (mobileTab === "files") {
+      setFullscreenPane(null);
+    } else if (fullscreenPane === "editor" && !activeNotePath) {
+      setFullscreenPane(null);
+    }
+  }, [mobileTab, fullscreenPane, activeNotePath]);
+
+  // Allow hardware Escape key (e.g. Bluetooth keyboard on E-Ink / tablet) to exit fullscreen reading.
+  useEffect(() => {
+    if (!mobileFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFullscreenPane(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileFullscreen]);
   const [dragDropActive, setDragDropActive] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
@@ -755,6 +812,13 @@ export default function App() {
       setAppCtxMenu(null);
     },
     BackPriority.Overlay
+  );
+
+  // Fullscreen reading exits on Android back before leaving the note/book/article.
+  useBackHandler(
+    mobileFullscreen,
+    () => setFullscreenPane(null),
+    BackPriority.Content + 5
   );
 
   // Phone tabs: editor -> notes list; other secondary tabs -> home tab; home tab -> leave app.
@@ -3730,6 +3794,7 @@ export default function App() {
         focusMode={focusMode}
         appTheme={appTheme}
         mobileHidden={mobileImmersiveBook && mobileTab === "books"}
+        fullscreenHidden={mobileFullscreen}
         editorModeToggleClassName={
           workspaceView === "reader" ? "hidden" : "hidden lg:flex"
         }
@@ -3896,9 +3961,11 @@ export default function App() {
           className={`docrun-no-print docrun-sidebar ${
             draggingPane === "sidebar" ? "" : "docrun-sidebar-anim"
           } ${
-            mobileTab === "files"
-              ? "flex w-full"
-              : "hidden lg:flex"
+            mobileFullscreen
+              ? "hidden"
+              : mobileTab === "files"
+                ? "flex w-full"
+                : "hidden lg:flex"
           } shrink-0 flex-col overflow-hidden bg-slate-900/75 lg:w-[var(--dr-sidebar-w)] ${
             showSidebar
               ? "border-r border-slate-800/80 opacity-100"
@@ -4721,7 +4788,7 @@ export default function App() {
         </aside>
 
         {/* Resizable Drag Divider: Sidebar <-> Main Workspace (Desktop) */}
-        {showSidebar && (
+        {showSidebar && !mobileFullscreen && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -4753,16 +4820,21 @@ export default function App() {
         {/* Center Pane: Multi-Tab Bar + Dual-Mode Standard Markdown Editor */}
         <section
           className={`docrun-print-target ${
-            mobileTab === "editor"
-              ? workspaceView === "reader"
-                ? "flex lg:hidden"
-                : "flex"
-              : workspaceView === "reader"
-                ? "hidden"
-                : "hidden lg:flex"
+            fullscreenPane === "reader"
+              ? "hidden"
+              : fullscreenPane === "editor"
+                ? "flex"
+                : mobileTab === "editor"
+                  ? workspaceView === "reader"
+                    ? "flex lg:hidden"
+                    : "flex"
+                  : workspaceView === "reader"
+                    ? "hidden"
+                    : "hidden lg:flex"
           } min-w-0 flex-1 flex-col overflow-hidden`}
         >
           {/* Mobile Back-to-Notes Bar (< lg only) */}
+          {!mobileFullscreen && (
           <div className="docrun-no-print flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5 text-xs lg:hidden">
             <button
               type="button"
@@ -4785,9 +4857,10 @@ export default function App() {
               {editorMode === "wysiwyg" ? "源码" : "渲染"}
             </button>
           </div>
+          )}
 
           {/* External Local Markdown File Banner (with 1-click Import to Vault) */}
-          {activeNotePath && isExternalNotePath(activeNotePath) && (
+          {!mobileFullscreen && activeNotePath && isExternalNotePath(activeNotePath) && (
             <div className="docrun-no-print flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
               <div className="flex min-w-0 items-center gap-1.5">
                 <FolderInput className="h-3.5 w-3.5 shrink-0 text-amber-400" />
@@ -4811,7 +4884,7 @@ export default function App() {
           )}
 
           {/* Open Note Tabs Bar (Desktop only — mobile switches notes via the Files tab) */}
-          {openTabs.length > 0 && (
+          {!mobileFullscreen && openTabs.length > 0 && (
             <div className="docrun-no-print hidden min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1 lg:flex">
               {openTabs.map((tabPath) => {
                 const isActive = tabPath === activeNotePath;
@@ -4912,6 +4985,8 @@ export default function App() {
                   }}
                   onLookupText={(txt) => setLookupQuery(txt)}
                   onShowToast={showToast}
+                  fullscreenReading={fullscreenPane === "editor"}
+                  onToggleFullscreenReading={toggleEditorFullscreen}
                 />
               </div>
 
@@ -4979,7 +5054,7 @@ export default function App() {
         </section>
 
         {/* Resizable Drag Divider: Markdown Editor <-> Reader (Desktop Split Mode) */}
-        {workspaceView === "split" && (
+        {!mobileFullscreen && workspaceView === "split" && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -5016,22 +5091,28 @@ export default function App() {
         {/* Right Pane: Clean Reader (Desktop: Split/Full; Mobile: Bookshelf or RSS) */}
         <aside
           style={
-            workspaceView === "split"
+            !mobileFullscreen && workspaceView === "split"
               ? ({ "--dr-reader-w": `${readerWidthPct}%` } as React.CSSProperties)
               : undefined
           }
           className={`docrun-no-print ${
-            mobileTab === "books" || mobileTab === "rss"
-              ? showReader
+            fullscreenPane === "editor"
+              ? "hidden"
+              : fullscreenPane === "reader"
                 ? "flex"
-                : "flex lg:hidden"
-              : showReader
-                ? "hidden lg:flex"
-                : "hidden"
+                : mobileTab === "books" || mobileTab === "rss"
+                  ? showReader
+                    ? "flex"
+                    : "flex lg:hidden"
+                  : showReader
+                    ? "hidden lg:flex"
+                    : "hidden"
           } min-h-0 w-full shrink-0 flex-col overflow-hidden ${
-            workspaceView === "reader"
-              ? "lg:flex-1"
-              : "border-l border-slate-800/80 lg:w-[var(--dr-reader-w)]"
+            fullscreenPane === "reader"
+              ? "flex-1"
+              : workspaceView === "reader"
+                ? "lg:flex-1"
+                : "border-l border-slate-800/80 lg:w-[var(--dr-reader-w)]"
           }`}
         >
           <ReaderPane
@@ -5051,6 +5132,9 @@ export default function App() {
                   : undefined
             }
             onMobileImmersiveChange={setMobileImmersiveBook}
+            mobileFullscreen={fullscreenPane === "reader"}
+            onToggleMobileFullscreen={toggleReaderFullscreen}
+            onExitMobileFullscreen={exitReaderFullscreen}
             booksRefreshNonce={booksRefreshNonce}
             onBooksChange={(list, curId) => {
               setSidebarBooks(list);
@@ -5072,7 +5156,7 @@ export default function App() {
       </main>
 
       {/* Desktop Bottom Status Bar */}
-      {settings.showStatusBar && (
+      {!mobileFullscreen && settings.showStatusBar && (
         <footer className="docrun-no-print hidden h-6 shrink-0 items-center justify-between border-t border-slate-800/80 bg-slate-900 px-3 text-[11px] text-slate-400 lg:flex">
           <div className="flex items-center gap-3">
             <span>
@@ -5845,7 +5929,7 @@ export default function App() {
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />
 
       {/* Mobile Bottom Tab Bar (< 1024px): Focused on 3 Core Pillars — 笔记 · 书架 · 订阅 */}
-      {!(mobileImmersiveBook && mobileTab === "books") && (
+      {!mobileFullscreen && !(mobileImmersiveBook && mobileTab === "books") && (
         <nav className="docrun-no-print grid min-h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
           <button
             type="button"

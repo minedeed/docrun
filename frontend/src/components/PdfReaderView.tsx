@@ -37,6 +37,12 @@ import {
   type EbookProgressState,
 } from "../lib/ipc";
 import { THEME_BY_ID, type AppTheme } from "../lib/themes";
+import {
+  clearDoubleTapArtifacts,
+  createDoubleTapTracker,
+  isDoubleTapExcludedTarget,
+  isDoubleTapFullscreenContext,
+} from "../lib/doubleTap";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
@@ -68,6 +74,8 @@ interface PdfReaderViewProps {
   onLookupText?: (text: string) => void;
   onSpeakText?: (text: string, label: string) => void;
   jumpToPage?: number | null;
+  fullscreenReading?: boolean;
+  onToggleFullscreenReading?: () => void;
 }
 
 const HL_COLORS = [
@@ -94,7 +102,10 @@ export default function PdfReaderView({
   onLookupText,
   onSpeakText,
   jumpToPage,
+  fullscreenReading = false,
+  onToggleFullscreenReading,
 }: PdfReaderViewProps) {
+  const doubleTapRef = useRef(createDoubleTapTracker());
   const themeMeta = THEME_BY_ID[theme];
   const isDarkTheme = themeMeta.group === "dark";
   const isWarmTheme = theme === "sepia" || theme === "matcha" || theme === "rose";
@@ -599,7 +610,8 @@ export default function PdfReaderView({
 
   return (
     <div className="relative flex h-full w-full flex-col bg-slate-950">
-      {/* PDF Native Control Bar */}
+      {/* PDF Native Control Bar (hidden on mobile/Ink fullscreen reading) */}
+      {!fullscreenReading && (
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/95 px-2.5 py-1.5 text-[11px] text-slate-300">
         <div className="flex items-center gap-1">
           <button
@@ -767,6 +779,7 @@ export default function PdfReaderView({
           </a>
         </div>
       </div>
+      )}
 
       {/* Main Canvas + Optional Outline/Search Side Panel */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -869,8 +882,27 @@ export default function PdfReaderView({
         {/* Scrollable PDF Page Canvas + Selectable Text Layer */}
         <div
           ref={viewportHostRef}
+          onScroll={() => doubleTapRef.current.reset()}
           onMouseUp={handleTextMouseUp}
           onTouchEnd={handleTextMouseUp}
+          onClick={(e) => {
+            if (!onToggleFullscreenReading) return;
+            if (!isDoubleTapFullscreenContext()) return;
+            if (isDoubleTapExcludedTarget(e.target)) return;
+            const pending = doubleTapRef.current.isPending();
+            const sel = window.getSelection()?.toString().trim();
+            if (!pending && sel) {
+              doubleTapRef.current.reset();
+              return;
+            }
+            if (doubleTapRef.current.recordTap(e.clientX, e.clientY)) {
+              e.preventDefault();
+              setSelectedText("");
+              setNoteInputOpen(false);
+              clearDoubleTapArtifacts();
+              onToggleFullscreenReading();
+            }
+          }}
           className="relative min-h-0 flex-1 overflow-auto bg-slate-950/90 p-3 sm:p-6"
         >
           {docLoading ? (

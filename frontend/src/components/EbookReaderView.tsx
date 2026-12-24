@@ -38,6 +38,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  clearDoubleTapArtifacts,
+  createDoubleTapTracker,
+  isDoubleTapExcludedTarget,
+  isDoubleTapFullscreenContext,
+} from "../lib/doubleTap";
+import {
   ebookAddAnnotation,
   ebookAddBookmark,
   ebookDeleteAnnotation,
@@ -210,6 +216,8 @@ interface EbookReaderViewProps {
   onLookupText?: (text: string) => void;
   onSpeakText?: (text: string, label: string) => void;
   jumpToChapter?: number | null;
+  fullscreenReading?: boolean;
+  onToggleFullscreenReading?: () => void;
 }
 
 const THEME_BOOK_COLORS: Record<
@@ -779,6 +787,8 @@ export default function EbookReaderView({
   onLookupText,
   onSpeakText,
   jumpToChapter,
+  fullscreenReading,
+  onToggleFullscreenReading,
 }: EbookReaderViewProps) {
   // Continuous stream of mounted chapters (in scroll mode: sliding contiguous window; in paginated mode: 1 chapter)
   const [loadedChapters, setLoadedChapters] = useState<EbookChapterPayload[]>(
@@ -793,6 +803,8 @@ export default function EbookReaderView({
   const [drawerTab, setDrawerTab] = useState<BookDrawerTab>("toc");
   const [typoSheetOpen, setTypoSheetOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
+  const effectiveChromeHidden = fullscreenReading ?? chromeHidden;
+  const doubleTapRef = useRef(createDoubleTapTracker());
 
   // Bookshelf search & sort
   const [shelfQuery, setShelfQuery] = useState("");
@@ -2594,7 +2606,7 @@ export default function EbookReaderView({
       {/* Top Book Control Bar: Uncluttered on Mobile (Back + Full Title + Bookmark + Search + Aa), Rich on Desktop */}
       <div
         className={`${
-          chromeHidden ? "hidden lg:flex" : "flex"
+          effectiveChromeHidden ? "hidden" : "flex"
         } items-center justify-between gap-1.5 border-b border-slate-800/80 bg-slate-900/85 px-2.5 py-1.5 text-[11px]`}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -2814,7 +2826,10 @@ export default function EbookReaderView({
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={scrollContainerRef}
-          onScroll={handleContinuousScroll}
+          onScroll={() => {
+            doubleTapRef.current.reset();
+            handleContinuousScroll();
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -2861,16 +2876,20 @@ export default function EbookReaderView({
 
             if (readMode === "paginated") {
               if (Math.abs(dx) > 42 && Math.abs(dy) < 60) {
+                doubleTapRef.current.reset();
                 handleTurnPage(dx < 0 ? 1 : -1);
               }
             } else if (dy > 48 && e.currentTarget.scrollTop <= 24) {
+              doubleTapRef.current.reset();
               void prependPrevChapter();
             }
           }}
           onClick={(e) => {
-            if ((e.target as HTMLElement)?.closest?.("button, a")) return;
-            if (selectedQuote) return;
+            // PdfReaderView manages its own double-tap fullscreen handler.
+            if (isPdfBook) return;
+            if (isDoubleTapExcludedTarget(e.target)) return;
             if (typoSheetOpen) {
+              doubleTapRef.current.reset();
               setTypoSheetOpen(false);
               return;
             }
@@ -2878,14 +2897,33 @@ export default function EbookReaderView({
             const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
             if (readMode === "paginated") {
               if (relX < 0.28) {
+                doubleTapRef.current.reset();
                 handleTurnPage(-1);
-              } else if (relX > 0.72) {
+                return;
+              }
+              if (relX > 0.72) {
+                doubleTapRef.current.reset();
                 handleTurnPage(1);
-              } else if (window.innerWidth < 1024) {
+                return;
+              }
+            }
+            if (!isDoubleTapFullscreenContext()) return;
+            const pending = doubleTapRef.current.isPending();
+            const sel = window.getSelection()?.toString().trim();
+            if (!pending && (selectedQuote || sel)) {
+              doubleTapRef.current.reset();
+              return;
+            }
+            if (doubleTapRef.current.recordTap(e.clientX, e.clientY)) {
+              e.preventDefault();
+              setSelectedQuote("");
+              setQuoteNoteMode(false);
+              clearDoubleTapArtifacts();
+              if (onToggleFullscreenReading) {
+                onToggleFullscreenReading();
+              } else {
                 setChromeHidden((v) => !v);
               }
-            } else if (window.innerWidth < 1024) {
-              setChromeHidden((v) => !v);
             }
           }}
           style={{
@@ -2937,6 +2975,11 @@ export default function EbookReaderView({
                     onSpeakText={onSpeakText}
                     jumpToPage={
                       typeof jumpToChapter === "number" ? jumpToChapter + 1 : null
+                    }
+                    fullscreenReading={effectiveChromeHidden}
+                    onToggleFullscreenReading={
+                      onToggleFullscreenReading ??
+                      (() => setChromeHidden((v) => !v))
                     }
                   />
                 </Suspense>
@@ -3028,7 +3071,7 @@ export default function EbookReaderView({
         </div>
 
         {/* Dedicated Left/Right Side Page-Turn Buttons for E-Ink Paginated Mode (tablet/desktop only) */}
-        {einkPaginated && (
+        {einkPaginated && !effectiveChromeHidden && (
           <EinkSidePageButtons
             canPrev={curIdx > 0 || pageInfo.page > 1}
             canNext={
@@ -3813,7 +3856,7 @@ export default function EbookReaderView({
       {/* Bottom Chapter & Page Navigation Footer */}
       <div
         className={`${
-          chromeHidden ? "hidden lg:flex" : "flex"
+          effectiveChromeHidden ? "hidden" : "flex"
         } items-center justify-between border-t border-slate-800/80 bg-slate-900/85 px-2.5 py-1.5 text-[11px] text-slate-400`}
       >
         <button
