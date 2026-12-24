@@ -2696,6 +2696,26 @@ export async function readerDeleteArticle(articleId: string): Promise<void> {
   await invoke("reader_delete_article", { articleId });
 }
 
+export async function readerPruneUnannotatedArticles(): Promise<number> {
+  if (!isTauriRuntime()) {
+    const items = await readerListArticles();
+    let removed = 0;
+    for (const item of items) {
+      try {
+        const loaded = await readerLoadArticle(item.id);
+        if (loaded.highlights.length === 0) {
+          await readerDeleteArticle(item.id);
+          removed += 1;
+        }
+      } catch {
+        // ignore missing item
+      }
+    }
+    return removed;
+  }
+  return invoke<number>("reader_prune_unannotated_articles");
+}
+
 export async function readerAddHighlight(params: {
   articleId: string;
   exactQuote: string;

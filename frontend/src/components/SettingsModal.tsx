@@ -85,6 +85,7 @@ import { exportVaultBundleHtml } from "../lib/exporter";
 import { generateQrMatrix } from "../lib/qrcode";
 import {
   CODE_FONT_OPTIONS,
+  DEFAULT_GITHUB_MIRROR_URL,
   DEFAULT_KEYBINDINGS,
   UI_FONT_OPTIONS,
   UI_ZOOM_DEFAULT,
@@ -1748,22 +1749,44 @@ export default function SettingsModal({
                 </SettingRow>
 
                 <SettingRow
-                  title={isEn ? "GitHub Update Mirror URL" : "GitHub 更新加速镜像（可选）"}
+                  title={isEn ? "GitHub Update Mirror URL" : "GitHub 更新加速镜像"}
                   desc={
                     isEn
-                      ? "Optional HTTPS mirror prefix used for release checks and downloads."
-                      : "国内网络访问 GitHub 较慢时，可填入 HTTPS 加速前缀（留空直连官方）。"
+                      ? "Built-in mirror speeds up release checks and downloads with automatic fallback to official GitHub. Leave blank to prefer direct GitHub."
+                      : "已内置加速镜像用于检测更新与下载安装包（异常时自动回退 GitHub 官方线路）；留空则优先直连官方。"
                   }
                 >
-                  <input
-                    type="url"
-                    value={settings.githubMirrorUrl}
-                    onChange={(e) =>
-                      updateSettings({ githubMirrorUrl: e.target.value })
-                    }
-                    placeholder="https://ghfast.top"
-                    className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none sm:w-56"
-                  />
+                  <div className="flex w-full flex-col gap-1.5 sm:w-64">
+                    <input
+                      type="url"
+                      value={settings.githubMirrorUrl}
+                      onChange={(e) =>
+                        updateSettings({ githubMirrorUrl: e.target.value })
+                      }
+                      placeholder={DEFAULT_GITHUB_MIRROR_URL}
+                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSettings({
+                            githubMirrorUrl: DEFAULT_GITHUB_MIRROR_URL,
+                          })
+                        }
+                        className="rounded border border-slate-700/80 px-1.5 py-0.5 text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                      >
+                        {isEn ? "Built-in Mirror" : "内置镜像"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateSettings({ githubMirrorUrl: "" })}
+                        className="rounded border border-slate-700/80 px-1.5 py-0.5 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                      >
+                        {isEn ? "Direct GitHub" : "直连官方"}
+                      </button>
+                    </div>
+                  </div>
                 </SettingRow>
 
                 <UpdateCheckCard isEn={isEn} onShowToast={onShowToast} />

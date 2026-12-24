@@ -765,6 +765,9 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(
     null
   );
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const dismissedUpdateVersionRef = useRef<string | null>(null);
+  const lastUpdateCheckAtRef = useRef<number>(0);
 
   // Phone / narrow-tablet layout (< lg) where the bottom tab bar drives navigation.
   const isCompactLayout = useIsCompactLayout();
@@ -829,24 +832,90 @@ export default function App() {
     BackPriority.Tab
   );
 
-  // Silent startup update check (delayed 4s so app launch stays instant)
+  const dismissUpdateModal = useCallback(() => {
+    setAvailableUpdate((cur) => {
+      if (cur?.latest_version) {
+        dismissedUpdateVersionRef.current = cur.latest_version;
+      }
+      return cur;
+    });
+    setUpdateModalOpen(false);
+  }, []);
+
+  useBackHandler(
+    updateModalOpen && Boolean(availableUpdate?.has_update),
+    dismissUpdateModal,
+    BackPriority.Overlay
+  );
+
+  // Resilient startup + retry + foreground-resume auto-update check.
+  // Retries transient cold-start network errors (e.g. Wi-Fi waking on Android/BOOX)
+  // and re-checks when returning to foreground after >= 30 min (single-instance / mobile background).
   useEffect(() => {
-    if (!isTauriRuntime() || !getAutoCheckUpdateEnabled()) return;
+    if (!isTauriRuntime()) return;
     let cancelled = false;
-    const timer = window.setTimeout(() => {
+    let inFlight = false;
+    let retryTimer: number | null = null;
+
+    const runCheck = (attempt: number) => {
+      if (cancelled || inFlight || !getAutoCheckUpdateEnabled()) return;
+      inFlight = true;
       const mirrorUrl =
         useDocRunStore.getState().settings.githubMirrorUrl || undefined;
       void appCheckUpdate(isEinkEdition() ? "eink" : "standard", mirrorUrl)
         .then((info) => {
-          if (!cancelled && info.has_update) {
+          lastUpdateCheckAtRef.current = Date.now();
+          if (cancelled) return;
+          if (info.has_update) {
             setAvailableUpdate(info);
+            if (dismissedUpdateVersionRef.current !== info.latest_version) {
+              setUpdateModalOpen(true);
+            }
           }
         })
-        .catch(() => {});
-    }, 4000);
+        .catch((err) => {
+          console.warn("[DocRun] Auto update check failed:", err);
+          if (cancelled) return;
+          if (attempt < 2) {
+            const delayMs = attempt === 0 ? 15000 : 45000;
+            retryTimer = window.setTimeout(() => runCheck(attempt + 1), delayMs);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const initialTimer = window.setTimeout(() => runCheck(0), 1800);
+
+    const checkIfStale = () => {
+      if (!getAutoCheckUpdateEnabled()) return;
+      const elapsed = Date.now() - lastUpdateCheckAtRef.current;
+      if (lastUpdateCheckAtRef.current === 0 || elapsed >= 30 * 60 * 1000) {
+        runCheck(0);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkIfStale();
+      }
+    };
+    const onOnline = () => {
+      if (lastUpdateCheckAtRef.current === 0) {
+        runCheck(0);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(initialTimer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
     };
   }, []);
 
@@ -5905,8 +5974,8 @@ export default function App() {
 
       {/* Auto-Detected New Release Update Modal */}
       <UpdateAvailableModal
-        info={availableUpdate}
-        onClose={() => setAvailableUpdate(null)}
+        info={updateModalOpen ? availableUpdate : null}
+        onClose={dismissUpdateModal}
         onShowToast={showToast}
       />
 

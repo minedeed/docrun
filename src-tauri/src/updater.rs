@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 pub const GITHUB_REPO: &str = "minedeed/docrun";
+pub const BUILTIN_GITHUB_MIRROR: &str = "https://github.godloveus.cn.eu.org";
 pub const UPDATE_PROGRESS_EVENT: &str = "app://update-progress";
 
 /// Lightweight zero-dependency streaming SHA-256 implementation (FIPS 180-4)
@@ -433,6 +434,277 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let idx = url.find("/releases/tag/")?;
+    let rest = &url[idx + "/releases/tag/".len()..];
+    let tag = rest.split(['/', '?', '#', '"', '\'', '<', '>']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn decode_percent_encoded(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn parse_expanded_assets_html(html: &str, repo: &str, tag: &str) -> Vec<GithubReleaseAsset> {
+    let needle = format!("/{repo}/releases/download/{tag}/");
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_idx) = html[cursor..].find(&needle) {
+        let start = cursor + rel_idx + needle.len();
+        let tail = &html[start..];
+        let end_rel = tail
+            .find(['"', '\'', '<', '>', ' ', '\n', '\r', '?', '#'])
+            .unwrap_or(tail.len());
+        let raw_name = tail[..end_rel].trim();
+        cursor = start + end_rel;
+
+        if raw_name.is_empty() || raw_name.contains('/') {
+            continue;
+        }
+        let decoded_name = decode_percent_encoded(raw_name);
+        if decoded_name.is_empty() || !seen.insert(decoded_name.clone()) {
+            continue;
+        }
+        assets.push(GithubReleaseAsset {
+            name: decoded_name,
+            browser_download_url: format!(
+                "https://github.com/{repo}/releases/download/{tag}/{raw_name}"
+            ),
+            size: 0,
+        });
+    }
+
+    assets
+}
+
+fn is_html_response(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false)
+}
+
+/// Build prioritized URL candidates for GitHub `github.com` requests.
+/// - When a user mirror is configured (including the built-in default), try the mirror first,
+///   then built-in mirror (if different), then direct GitHub as fallback.
+/// - When explicitly cleared ("direct mode"), try direct GitHub first, then fall back to the
+///   built-in mirror if direct fails.
+fn build_github_web_candidates(canonical_url: &str, user_mirror: Option<&str>) -> Vec<String> {
+    let mut urls = Vec::with_capacity(3);
+    if let Some(m) = user_mirror.map(str::trim).filter(|s| !s.is_empty()) {
+        urls.push(rewrite_with_mirror(canonical_url, Some(m)));
+        if !m.eq_ignore_ascii_case(BUILTIN_GITHUB_MIRROR) {
+            urls.push(rewrite_with_mirror(canonical_url, Some(BUILTIN_GITHUB_MIRROR)));
+        }
+        urls.push(canonical_url.to_string());
+    } else {
+        urls.push(canonical_url.to_string());
+        urls.push(rewrite_with_mirror(canonical_url, Some(BUILTIN_GITHUB_MIRROR)));
+    }
+    urls
+}
+
+/// Deterministic release bundle names produced by `.github/workflows/release.yml`, used when
+/// a GitHub file mirror proxies `/releases/latest` and `/releases/download/` but not `/expanded_assets/`.
+fn known_candidate_asset_names(
+    os: &str,
+    arch: &str,
+    edition: &str,
+    version: &str,
+    prefer_deb: bool,
+) -> Vec<String> {
+    let is_eink = edition.eq_ignore_ascii_case("eink");
+    match os {
+        "android" => {
+            if is_eink {
+                vec!["DocRun-Ink-android-arm64.apk".to_string()]
+            } else {
+                vec!["DocRun-android-arm64.apk".to_string()]
+            }
+        }
+        "linux" => {
+            if arch == "aarch64" {
+                if prefer_deb {
+                    vec![
+                        format!("DocRun_{version}_arm64.deb"),
+                        format!("DocRun_{version}_aarch64.AppImage"),
+                    ]
+                } else {
+                    vec![
+                        format!("DocRun_{version}_aarch64.AppImage"),
+                        format!("DocRun_{version}_arm64.deb"),
+                    ]
+                }
+            } else if prefer_deb {
+                vec![
+                    format!("DocRun_{version}_amd64.deb"),
+                    format!("DocRun_{version}_amd64.AppImage"),
+                ]
+            } else {
+                vec![
+                    format!("DocRun_{version}_amd64.AppImage"),
+                    format!("DocRun_{version}_amd64.deb"),
+                ]
+            }
+        }
+        "windows" => vec![
+            format!("DocRun_{version}_x64-setup.exe"),
+            format!("DocRun_{version}_x64_en-US.msi"),
+        ],
+        "macos" => {
+            if arch == "aarch64" {
+                vec![format!("DocRun_{version}_aarch64.dmg")]
+            } else {
+                vec![format!("DocRun_{version}_x64.dmg")]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+async fn fetch_text_with_mirror_fallback(
+    client: &reqwest::Client,
+    raw_url: &str,
+    user_mirror: Option<&str>,
+) -> Result<(String, String), String> {
+    let candidates = build_github_web_candidates(raw_url, user_mirror);
+    let mut last_err = String::from("网络请求失败");
+    for url in candidates {
+        match client.get(&url).timeout(Duration::from_secs(10)).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let final_url = resp.url().to_string();
+                let body = resp.text().await.map_err(|e| e.to_string())?;
+                return Ok((final_url, body));
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn probe_known_release_assets(
+    client: &reqwest::Client,
+    tag: &str,
+    os: &str,
+    arch: &str,
+    edition: &str,
+    user_mirror: Option<&str>,
+) -> Vec<GithubReleaseAsset> {
+    let version = tag.trim_start_matches(['v', 'V']);
+    let names = known_candidate_asset_names(os, arch, edition, version, prefer_linux_deb());
+    let mut found = Vec::new();
+
+    for name in names {
+        let canonical = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{name}");
+        let candidates = build_github_web_candidates(&canonical, user_mirror);
+        let mut verified = false;
+        let mut confirmed_missing = false;
+        let mut detected_size = 0u64;
+
+        for url in candidates {
+            match client.head(&url).timeout(Duration::from_secs(8)).send().await {
+                Ok(resp) if resp.status().is_success() && !is_html_response(&resp) => {
+                    detected_size = resp.content_length().unwrap_or(0);
+                    verified = true;
+                    break;
+                }
+                Ok(resp) if resp.status().as_u16() == 404 => {
+                    confirmed_missing = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        // If HEAD was rate-limited (e.g. 429 on mirror) rather than 404, still trust the
+        // deterministic CI artifact name because `/releases/latest` is only published after all
+        // bundles finish uploading.
+        if verified || !confirmed_missing {
+            found.push(GithubReleaseAsset {
+                name: name.clone(),
+                browser_download_url: canonical.clone(),
+                size: detected_size,
+            });
+            if os == "android" {
+                found.push(GithubReleaseAsset {
+                    name: format!("{name}.sha256"),
+                    browser_download_url: format!("{canonical}.sha256"),
+                    size: 0,
+                });
+            }
+            break;
+        }
+    }
+
+    found
+}
+
+/// Rate-limit-free fallback when `api.github.com` returns 403 (60 req/hr IP cap) or is
+/// blocked/slow, supporting both direct `github.com` and file mirrors like `github.godloveus.cn.eu.org`.
+async fn fetch_latest_release_via_web_fallback(
+    client: &reqwest::Client,
+    os: &str,
+    arch: &str,
+    edition: &str,
+    user_mirror: Option<&str>,
+) -> Result<GithubReleaseResp, String> {
+    let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let (final_url, html) =
+        fetch_text_with_mirror_fallback(client, &latest_url, user_mirror).await?;
+
+    let tag = extract_tag_from_release_url(&final_url)
+        .or_else(|| extract_tag_from_release_url(&html))
+        .ok_or_else(|| "无法从 GitHub Releases 页面解析最新版本号".to_string())?;
+
+    let expanded_url = format!("https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}");
+    let mut assets = match fetch_text_with_mirror_fallback(client, &expanded_url, user_mirror).await
+    {
+        Ok((_, expanded_html)) => parse_expanded_assets_html(&expanded_html, GITHUB_REPO, &tag),
+        Err(_) => Vec::new(),
+    };
+
+    if assets.is_empty() {
+        assets = probe_known_release_assets(client, &tag, os, arch, edition, user_mirror).await;
+    }
+
+    Ok(GithubReleaseResp {
+        tag_name: tag.clone(),
+        name: Some(format!("DocRun {tag}")),
+        body: None,
+        html_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"),
+        published_at: None,
+        assets,
+    })
+}
+
 pub async fn check_github_update(
     edition: Option<String>,
     mirror_url: Option<String>,
@@ -440,6 +712,8 @@ pub async fn check_github_update(
     let current = env!("CARGO_PKG_VERSION").to_string();
     let edition_str = edition.unwrap_or_else(|| "standard".to_string());
     let mirror_prefix = normalize_mirror_prefix(mirror_url.as_deref())?;
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
 
     let client = reqwest::Client::builder()
         .user_agent(format!("DocRun/{current}"))
@@ -448,53 +722,73 @@ pub async fn check_github_update(
         .map_err(|e| format!("初始化网络客户端失败: {e}"))?;
 
     let raw_api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    // Try direct GitHub API first; if a mirror is configured and direct fails, fall back to mirror
-    let resp = match client
-        .get(&raw_api_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        first_res => {
-            if let Some(ref prefix) = mirror_prefix {
-                let mirrored = rewrite_with_mirror(&raw_api_url, Some(prefix));
-                client
-                    .get(&mirrored)
-                    .header("Accept", "application/vnd.github+json")
-                    .send()
-                    .await
-                    .map_err(|e| format!("通过镜像检查更新失败: {e}"))?
-            } else {
-                match first_res {
-                    Ok(r) => {
-                        return Err(format!(
-                            "检查更新失败：GitHub API 返回状态码 {}",
-                            r.status().as_u16()
-                        ))
+    // Try direct GitHub API with a short timeout first (gives full release notes & exact sizes);
+    // if blocked/slow/rate-limited, fall back to mirror-backed Releases web lookup.
+    let api_result: Result<GithubReleaseResp, String> = async {
+        let resp = match client
+            .get(&raw_api_url)
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            first_res => {
+                if let Some(ref prefix) = mirror_prefix {
+                    if !prefix.eq_ignore_ascii_case(BUILTIN_GITHUB_MIRROR) {
+                        let mirrored = rewrite_with_mirror(&raw_api_url, Some(prefix));
+                        client
+                            .get(&mirrored)
+                            .header("Accept", "application/vnd.github+json")
+                            .timeout(Duration::from_secs(7))
+                            .send()
+                            .await
+                            .map_err(|e| format!("通过镜像检查更新失败: {e}"))?
+                    } else {
+                        return Err("GitHub API 不可达，切换到镜像通道".to_string());
                     }
-                    Err(e) => return Err(format!("检查更新失败（无法连接 GitHub）: {e}")),
+                } else {
+                    match first_res {
+                        Ok(r) => {
+                            return Err(format!(
+                                "检查更新失败：GitHub API 返回状态码 {}",
+                                r.status().as_u16()
+                            ))
+                        }
+                        Err(e) => return Err(format!("检查更新失败（无法连接 GitHub）: {e}")),
+                    }
                 }
             }
+        };
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "检查更新失败：GitHub API 返回状态码 {}",
+                resp.status().as_u16()
+            ));
         }
-    };
 
-    if !resp.status().is_success() {
-        return Err(format!(
-            "检查更新失败：GitHub API 返回状态码 {}",
-            resp.status().as_u16()
-        ));
+        resp.json::<GithubReleaseResp>()
+            .await
+            .map_err(|e| format!("解析版本信息失败: {e}"))
     }
+    .await;
 
-    let release: GithubReleaseResp = resp
-        .json()
+    let release = match api_result {
+        Ok(r) => r,
+        Err(api_err) => fetch_latest_release_via_web_fallback(
+            &client,
+            os,
+            arch,
+            &edition_str,
+            mirror_prefix.as_deref(),
+        )
         .await
-        .map_err(|e| format!("解析版本信息失败: {e}"))?;
+        .map_err(|web_err| format!("{api_err}（镜像回退亦失败：{web_err}）"))?,
+    };
 
     let latest = release.tag_name.trim_start_matches(['v', 'V']).to_string();
 
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
     let matched = pick_best_asset(&release.assets, os, arch, &edition_str);
     let has_update = should_report_update(&current, &latest, matched.is_some());
 
@@ -508,16 +802,22 @@ pub async fn check_github_update(
                 || n == format!("{}.sha256", asset.name.to_ascii_lowercase())
         });
         if let Some(cs) = checksum_asset {
-            let cs_url = rewrite_with_mirror(&cs.browser_download_url, mirror_prefix.as_deref());
-            if let Ok(cs_resp) = client
-                .get(&cs_url)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
+            for cs_url in
+                build_github_web_candidates(&cs.browser_download_url, mirror_prefix.as_deref())
             {
-                if cs_resp.status().is_success() {
-                    if let Ok(text) = cs_resp.text().await {
-                        expected_sha256 = parse_sha256sums_for_asset(&text, &asset.name);
+                if let Ok(cs_resp) = client
+                    .get(&cs_url)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if cs_resp.status().is_success() && !is_html_response(&cs_resp) {
+                        if let Ok(text) = cs_resp.text().await {
+                            if let Some(parsed) = parse_sha256sums_for_asset(&text, &asset.name) {
+                                expected_sha256 = Some(parsed);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -586,10 +886,19 @@ pub async fn download_update_asset(
         .as_deref()
         .and_then(|m| reqwest::Url::parse(m).ok())
         .and_then(|u| u.host_str().map(|s| s.to_string()));
+    let builtin_host = reqwest::Url::parse(BUILTIN_GITHUB_MIRROR)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()));
     // Always validate the underlying canonical GitHub URL first
     validate_download_url(download_url, None)?;
-    let effective_url = rewrite_with_mirror(download_url, mirror_prefix.as_deref());
-    validate_download_url(&effective_url, mirror_host.as_deref())?;
+    let candidate_urls = build_github_web_candidates(download_url, mirror_prefix.as_deref());
+    for candidate in &candidate_urls {
+        let valid_user = validate_download_url(candidate, mirror_host.as_deref()).is_ok();
+        let valid_builtin = validate_download_url(candidate, builtin_host.as_deref()).is_ok();
+        if !valid_user && !valid_builtin {
+            return Err(format!("不支持的更新下载地址: {candidate}"));
+        }
+    }
 
     let safe_name = sanitize_filename(file_name);
     let dir = resolve_download_dir(app)?;
@@ -603,18 +912,27 @@ pub async fn download_update_asset(
         .build()
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
 
-    let mut resp = client
-        .get(&effective_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载更新包失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "下载失败：服务器返回状态码 {}",
-            resp.status().as_u16()
-        ));
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err = String::from("下载更新包失败");
+    for url in &candidate_urls {
+        match client.get(url).send().await {
+            Ok(r) if r.status().is_success() && !is_html_response(&r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) if r.status().is_success() => {
+                last_err = "镜像返回了无效 HTML 页面，尝试切换备用线路".to_string();
+            }
+            Ok(r) => {
+                last_err = format!("服务器返回状态码 {}", r.status().as_u16());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
     }
+
+    let mut resp = resp_opt.ok_or_else(|| format!("下载更新包失败：{last_err}"))?;
 
     let total = resp.content_length().unwrap_or(0);
     let mut file = tokio::fs::File::create(&part_path)
@@ -971,6 +1289,58 @@ mod tests {
         assert_eq!(
             parse_sha256sums_for_asset(sums, "DocRun-android-arm64.apk").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/minedeed/docrun/releases/tag/v0.1.20"
+            )
+            .as_deref(),
+            Some("v0.1.20")
+        );
+        let sample_html = r#"
+            <a href="/minedeed/docrun/releases/download/v0.1.20/DocRun_0.1.20_amd64.deb">deb</a>
+            <a href="/minedeed/docrun/releases/download/v0.1.20/DocRun-android-arm64.apk">apk</a>
+            <a href="/minedeed/docrun/releases/download/v0.1.20/DocRun-Ink-android-arm64.apk">ink</a>
+        "#;
+        let parsed = parse_expanded_assets_html(sample_html, "minedeed/docrun", "v0.1.20");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            pick_best_asset(&parsed, "android", "aarch64", "eink")
+                .unwrap()
+                .name,
+            "DocRun-Ink-android-arm64.apk"
+        );
+
+        let with_default = build_github_web_candidates(
+            "https://github.com/minedeed/docrun/releases/latest",
+            Some(BUILTIN_GITHUB_MIRROR),
+        );
+        assert_eq!(
+            with_default,
+            vec![
+                "https://github.godloveus.cn.eu.org/https://github.com/minedeed/docrun/releases/latest",
+                "https://github.com/minedeed/docrun/releases/latest",
+            ]
+        );
+        let direct_first = build_github_web_candidates(
+            "https://github.com/minedeed/docrun/releases/latest",
+            None,
+        );
+        assert_eq!(
+            direct_first,
+            vec![
+                "https://github.com/minedeed/docrun/releases/latest",
+                "https://github.godloveus.cn.eu.org/https://github.com/minedeed/docrun/releases/latest",
+            ]
+        );
+        assert_eq!(
+            known_candidate_asset_names("linux", "x86_64", "standard", "0.1.20", true)[0],
+            "DocRun_0.1.20_amd64.deb"
+        );
+        assert_eq!(
+            known_candidate_asset_names("android", "aarch64", "eink", "0.1.20", false)[0],
+            "DocRun-Ink-android-arm64.apk"
         );
     }
 }

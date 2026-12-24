@@ -4,6 +4,7 @@ import {
   applyTypographyToDocument,
   clampUiZoom,
   DEFAULT_APP_SETTINGS,
+  DEFAULT_GITHUB_MIRROR_URL,
   loadInitialSettings,
   persistSettings,
   stepUiZoom,
@@ -68,6 +69,7 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     const defaults = loadInitialSettings();
     expect(defaults.rssAutoRefreshOnOpen).toBe(true);
     expect(defaults.rssAutoRefreshMins).toBe(30);
+    expect(defaults.githubMirrorUrl).toBe(DEFAULT_GITHUB_MIRROR_URL);
 
     persistSettings({
       ...DEFAULT_APP_SETTINGS,
@@ -79,6 +81,9 @@ describe("Global UI Zoom & Mobile/Tablet CSS Scaling", () => {
     expect(loaded.rssAutoRefreshOnOpen).toBe(false);
     expect(loaded.rssAutoRefreshMins).toBe(60);
     expect(loaded.githubMirrorUrl).toBe("https://ghfast.top");
+
+    persistSettings({ ...DEFAULT_APP_SETTINGS, githubMirrorUrl: "" });
+    expect(loadInitialSettings().githubMirrorUrl).toBe("");
 
     expect(translate("zh-CN", "mobile.books")).toBe("书架");
     expect(translate("en", "mobile.books")).toBe("Books");

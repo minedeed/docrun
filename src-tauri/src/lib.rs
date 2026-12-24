@@ -54,7 +54,8 @@ use docrun_reader::{
     import_book_file_to_shelf, import_book_to_shelf, import_ebook_file_to_reader,
     import_ebook_to_reader, import_opml_feeds, list_all_highlights, list_book_annotations,
     list_books_on_shelf, list_rss_state, list_saved_articles, load_saved_article,
-    lookup_or_translate_text, mark_rss_read, read_book_pdf_bytes, refresh_all_rss_feeds,
+    lookup_or_translate_text, mark_rss_read, prune_unannotated_articles, read_book_pdf_bytes,
+    refresh_all_rss_feeds,
     refresh_rss_feed, save_article_snapshot, save_remote_image_to_vault_dir, search_book_text,
     set_rss_starred, subscribe_rss_feed, unsubscribe_rss_feed, update_book_annotation_note,
     update_book_progress_with_time, update_highlight_note, update_rss_feed,
@@ -1620,6 +1621,16 @@ async fn reader_load_article(
 fn reader_delete_article(state: State<'_, AppState>, article_id: String) -> Result<(), String> {
     let root = active_vault_root(&state)?;
     delete_saved_article(&root, &article_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reader_prune_unannotated_articles(state: State<'_, AppState>) -> Result<usize, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || {
+        prune_unannotated_articles(&root).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("reader_prune_unannotated_articles task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3341,6 +3352,7 @@ pub fn run() {
             reader_list_articles,
             reader_load_article,
             reader_delete_article,
+            reader_prune_unannotated_articles,
             reader_add_highlight,
             reader_delete_highlight,
             reader_update_highlight_note,

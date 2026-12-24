@@ -5,6 +5,7 @@ export const UI_ZOOM_MIN = 75;
 export const UI_ZOOM_MAX = 200;
 export const UI_ZOOM_DEFAULT = 100;
 export const UI_ZOOM_PRESETS = [85, 100, 115, 125, 140, 160, 180, 200] as const;
+export const DEFAULT_GITHUB_MIRROR_URL = "https://github.godloveus.cn.eu.org";
 
 export function clampUiZoom(pct: number): number {
   if (!Number.isFinite(pct)) return UI_ZOOM_DEFAULT;
@@ -148,7 +149,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   baiduBackupRoot: "/apps/docrun/Backups",
   webdavBackupRoot: "DocRunBackups",
   cloudBackupTimestamped: false,
-  githubMirrorUrl: "",
+  githubMirrorUrl: DEFAULT_GITHUB_MIRROR_URL,
   keybindings: { ...DEFAULT_KEYBINDINGS },
 };
 
@@ -426,7 +427,7 @@ export function loadInitialSettings(): AppSettings {
       githubMirrorUrl:
         typeof parsed.githubMirrorUrl === "string"
           ? parsed.githubMirrorUrl.trim()
-          : "",
+          : DEFAULT_APP_SETTINGS.githubMirrorUrl,
       keybindings: {
         ...DEFAULT_KEYBINDINGS,
         ...(parsed.keybindings ?? {}),

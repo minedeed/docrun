@@ -568,6 +568,33 @@ pub fn delete_saved_article(vault_root: &Path, article_id: &str) -> Result<(), R
     Ok(())
 }
 
+/// Remove saved offline articles that have no highlights/annotations (such as legacy
+/// auto-cached RSS items), keeping any article that has highlights or notes.
+pub fn prune_unannotated_articles(vault_root: &Path) -> Result<usize, ReaderError> {
+    let items = list_saved_articles(vault_root)?;
+    let dir = reader_storage_dir(vault_root);
+    let mut kept = Vec::with_capacity(items.len());
+    let mut removed = 0usize;
+
+    for item in items {
+        let has_highlights = load_highlights(vault_root, &item.id)
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        if has_highlights {
+            kept.push(item);
+        } else {
+            let _ = fs::remove_file(dir.join(&item.html_rel_path));
+            let _ = fs::remove_file(highlights_file(vault_root, &item.id));
+            removed += 1;
+        }
+    }
+
+    if removed > 0 {
+        write_index(vault_root, &kept)?;
+    }
+    Ok(removed)
+}
+
 pub fn load_highlights(
     vault_root: &Path,
     article_id: &str,
@@ -1242,6 +1269,46 @@ mod tests {
         assert!(validate_http_url("https://docrun.ink/docs").is_ok());
         assert!(validate_http_url("file:///etc/passwd").is_err());
         assert!(validate_http_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn test_prune_unannotated_articles_keeps_highlighted_only() {
+        let dir = TempDir::new().unwrap();
+        let kept = save_article_snapshot(
+            dir.path(),
+            "https://example.com/annotated".into(),
+            "Annotated".into(),
+            None,
+            None,
+            "<article><p>Important quote</p></article>".into(),
+        )
+        .unwrap();
+        let _cached = save_article_snapshot(
+            dir.path(),
+            "https://example.com/rss-news".into(),
+            "Transient News".into(),
+            None,
+            None,
+            "<article><p>News</p></article>".into(),
+        )
+        .unwrap();
+
+        add_highlight(
+            dir.path(),
+            &kept.meta.id,
+            "Important quote".into(),
+            "".into(),
+            "".into(),
+            "amber".into(),
+            None,
+        )
+        .unwrap();
+
+        let removed = prune_unannotated_articles(dir.path()).unwrap();
+        assert_eq!(removed, 1);
+        let remaining = list_saved_articles(dir.path()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, kept.meta.id);
     }
 
     #[test]

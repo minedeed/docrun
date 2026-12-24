@@ -32,7 +32,6 @@ import {
   Highlighter,
   Image,
   Languages,
-  Library,
   Link2,
   ListTree,
   Loader2,
@@ -76,6 +75,7 @@ import {
   readerLoadArticle,
   readerLocalizeImages,
   readerOpenWebview,
+  readerPruneUnannotatedArticles,
   readerSaveArticle,
   readerUpdateHighlightNote,
   readerWebviewCapture,
@@ -106,8 +106,6 @@ import EinkSidePageButtons, { EinkNavModeToggle } from "./EinkSidePageButtons";
 const EbookReaderView = lazy(() => import("./EbookReaderView"));
 import {
   clipArticleToMarkdown,
-  DEMO_TUTORIAL_HTML,
-  DEMO_TUTORIAL_URL,
   detectVerificationChallenge,
   extractArticleHeadings,
   extractArticleImageUrls,
@@ -187,6 +185,33 @@ interface ReaderPaneProps {
 }
 
 const PROGRESS_STORAGE_PREFIX = "docrun_reader_progress_v1:";
+const TRANSIENT_ARTICLE_PREFIX = "transient:";
+
+function isTransientArticleId(id: string | null | undefined): boolean {
+  return Boolean(id && id.startsWith(TRANSIENT_ARTICLE_PREFIX));
+}
+
+function makeTransientArticle(params: {
+  sourceUrl: string;
+  title: string;
+  byline?: string | null;
+  siteName?: string | null;
+  html: string;
+}): LoadedArticle {
+  return {
+    meta: {
+      id: `${TRANSIENT_ARTICLE_PREFIX}${params.sourceUrl}`,
+      source_url: params.sourceUrl,
+      title: params.title,
+      byline: params.byline ?? null,
+      site_name: params.siteName ?? null,
+      saved_at_unix: Math.floor(Date.now() / 1000),
+      html_rel_path: "",
+    },
+    html: params.html,
+    highlights: [],
+  };
+}
 
 function normalizeRssUrlKey(url: string): string {
   return url
@@ -242,6 +267,9 @@ const ReaderPane = memo(function ReaderPane({
   const [clippedNotice, setClippedNotice] = useState(false);
 
   const [savedList, setSavedList] = useState<SavedArticle[]>([]);
+  const savedListRef = useRef<SavedArticle[]>(savedList);
+  savedListRef.current = savedList;
+  const [pruningSaved, setPruningSaved] = useState(false);
   const [article, setArticle] = useState<LoadedArticle | null>(null);
   const [panelView, setPanelView] = useState<
     "article" | "webpage" | "library" | "books" | "rss" | "highlights" | "toc"
@@ -971,6 +999,89 @@ const ReaderPane = memo(function ReaderPane({
     [pushNavHistory]
   );
 
+  const ensureArticlePersisted = async (
+    target: LoadedArticle
+  ): Promise<LoadedArticle> => {
+    if (!isTransientArticleId(target.meta.id)) {
+      return target;
+    }
+    const saved = await readerSaveArticle({
+      sourceUrl: target.meta.source_url,
+      title: target.meta.title,
+      byline: target.meta.byline ?? null,
+      siteName: target.meta.site_name ?? null,
+      cleanedHtml: target.html,
+    });
+    setArticle(saved);
+    await refreshSavedList();
+    return saved;
+  };
+
+  const handleToggleSaveArticle = async () => {
+    if (!article) return;
+    setError(null);
+    try {
+      if (isTransientArticleId(article.meta.id)) {
+        await ensureArticlePersisted(article);
+        onNotify?.("已加入稍后读");
+      } else {
+        if (
+          article.highlights.length > 0 &&
+          typeof window !== "undefined" &&
+          !window.confirm(
+            `该文章包含 ${article.highlights.length} 条高亮批注，移出稍后读将同时清除本文批注，确定移出吗？`
+          )
+        ) {
+          return;
+        }
+        await readerDeleteArticle(article.meta.id);
+        setArticle(
+          makeTransientArticle({
+            sourceUrl: article.meta.source_url,
+            title: article.meta.title,
+            byline: article.meta.byline,
+            siteName: article.meta.site_name,
+            html: article.html,
+          })
+        );
+        await refreshSavedList();
+        onNotify?.("已从稍后读移除");
+      }
+    } catch (err) {
+      setError(`更新稍后读失败: ${String(err)}`);
+    }
+  };
+
+  const handlePruneUnannotated = async () => {
+    if (pruningSaved || savedList.length === 0) return;
+    setPruningSaved(true);
+    setError(null);
+    try {
+      const removed = await readerPruneUnannotatedArticles();
+      await refreshSavedList();
+      if (article && !isTransientArticleId(article.meta.id) && article.highlights.length === 0) {
+        setArticle(
+          makeTransientArticle({
+            sourceUrl: article.meta.source_url,
+            title: article.meta.title,
+            byline: article.meta.byline,
+            siteName: article.meta.site_name,
+            html: article.html,
+          })
+        );
+      }
+      onNotify?.(
+        removed > 0
+          ? `已清理 ${removed} 篇无批注缓存文章`
+          : "所有文章均包含批注，无需清理"
+      );
+    } catch (err) {
+      setError(`清理缓存失败: ${String(err)}`);
+    } finally {
+      setPruningSaved(false);
+    }
+  };
+
   const saveAndOpenExtracted = async (
     finalUrl: string,
     rawHtml: string,
@@ -978,14 +1089,28 @@ const ReaderPane = memo(function ReaderPane({
     pushHistory: boolean
   ) => {
     const clean = extractCleanArticle(rawHtml, finalUrl);
-    const saved = await readerSaveArticle({
-      sourceUrl: finalUrl,
-      title: clean.title,
-      byline: clean.byline,
-      siteName: clean.siteName,
-      cleanedHtml: clean.html,
-    });
-    setArticle(saved);
+    const existing = savedListRef.current.find((s) => s.source_url === finalUrl);
+    if (existing) {
+      const saved = await readerSaveArticle({
+        sourceUrl: finalUrl,
+        title: clean.title,
+        byline: clean.byline,
+        siteName: clean.siteName,
+        cleanedHtml: clean.html,
+      });
+      setArticle(saved);
+      await refreshSavedList();
+    } else {
+      setArticle(
+        makeTransientArticle({
+          sourceUrl: finalUrl,
+          title: clean.title,
+          byline: clean.byline,
+          siteName: clean.siteName,
+          html: clean.html,
+        })
+      );
+    }
     setWebpageState({
       url: finalUrl,
       reason: null,
@@ -1000,7 +1125,6 @@ const ReaderPane = memo(function ReaderPane({
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
     }
-    await refreshSavedList();
   };
 
   /**
@@ -1279,30 +1403,6 @@ const ReaderPane = memo(function ReaderPane({
     }
   };
 
-  const handleLoadDemoTutorial = async () => {
-    setLoading(true);
-    setError(null);
-    setSelectionPopup(null);
-    try {
-      const clean = extractCleanArticle(DEMO_TUTORIAL_HTML, DEMO_TUTORIAL_URL);
-      const saved = await readerSaveArticle({
-        sourceUrl: DEMO_TUTORIAL_URL,
-        title: clean.title,
-        byline: "DocRun 官方示例",
-        siteName: "docrun.ink",
-        cleanedHtml: clean.html,
-      });
-      setArticle(saved);
-      setUrlInput(DEMO_TUTORIAL_URL);
-      setPanelView("article");
-      await refreshSavedList();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleClipToVault = async () => {
     if (!article || !onClipArticleToVault || clipping) return;
     setClipping(true);
@@ -1486,8 +1586,9 @@ const ReaderPane = memo(function ReaderPane({
     if (!article || !selectionPopup) return;
     const cleanNote = noteText?.trim() || null;
     try {
+      const persisted = await ensureArticlePersisted(article);
       const hl = await readerAddHighlight({
-        articleId: article.meta.id,
+        articleId: persisted.meta.id,
         exactQuote: selectionPopup.quote,
         prefix: selectionPopup.prefix,
         suffix: selectionPopup.suffix,
@@ -1498,9 +1599,9 @@ const ReaderPane = memo(function ReaderPane({
       if (alsoQuoteToNote) {
         const baseQuote = formatQuoteMarkdown({
           quote: selectionPopup.quote,
-          articleTitle: article.meta.title,
-          sourceUrl: article.meta.source_url,
-          articleId: article.meta.id,
+          articleTitle: persisted.meta.title,
+          sourceUrl: persisted.meta.source_url,
+          articleId: persisted.meta.id,
           highlightId: hl.id,
         });
         const fullMd = cleanNote
@@ -1857,21 +1958,36 @@ const ReaderPane = memo(function ReaderPane({
       setLoading(true);
       setError(null);
       try {
-        const clean = extractCleanArticle(
-          `<!doctype html><html><head><title>${item.title}</title></head><body><article><h1>${item.title}</h1>${rawHtml}</article></body></html>`,
-          item.link || "https://docrun.ink/rss"
+        const targetUrl = item.link || `rss://${item.id}`;
+        const existing = savedListRef.current.find(
+          (s) => s.source_url === targetUrl
         );
-        const saved = await readerSaveArticle({
-          sourceUrl: item.link || `rss://${item.id}`,
-          title: item.title,
-          byline: item.author ?? item.feed_title,
-          siteName: item.feed_title,
-          cleanedHtml: clean.html || rawHtml,
+        if (existing) {
+          const loaded = await readerLoadArticle(existing.id);
+          setArticle(loaded);
+        } else {
+          const clean = extractCleanArticle(
+            `<!doctype html><html><head><title>${item.title}</title></head><body><article><h1>${item.title}</h1>${rawHtml}</article></body></html>`,
+            item.link || "https://docrun.ink/rss"
+          );
+          setArticle(
+            makeTransientArticle({
+              sourceUrl: targetUrl,
+              title: item.title,
+              byline: item.author ?? item.feed_title,
+              siteName: item.feed_title,
+              html: clean.html || rawHtml,
+            })
+          );
+        }
+        setWebpageState({
+          url: targetUrl,
+          reason: null,
+          frameBlocked: isLikelyFrameBlockedHost(targetUrl),
+          forceIframe: false,
         });
-        setArticle(saved);
         setUrlInput(item.link);
         setPanelView("article");
-        await refreshSavedList();
         return;
       } catch (err) {
         setError(`渲染订阅正文失败: ${String(err)}`);
@@ -1993,22 +2109,6 @@ const ReaderPane = memo(function ReaderPane({
           <button
             type="button"
             onClick={() =>
-              setPanelView((v) => (v === "library" ? "article" : "library"))
-            }
-            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-              panelView === "library"
-                ? "bg-sky-500/20 text-sky-300"
-                : "hover:bg-slate-800 hover:text-slate-200"
-            }`}
-            title="稍后读离线库"
-          >
-            <Library className="h-3 w-3" />
-            <span>书库 ({savedList.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
               setPanelView((v) => {
                 if (v === "books") {
                   if (activeBook) {
@@ -2025,7 +2125,7 @@ const ReaderPane = memo(function ReaderPane({
                 ? "bg-emerald-500/20 text-emerald-300"
                 : "hover:bg-slate-800 hover:text-slate-200"
             }`}
-            title="原生电子书架（EPUB / AZW3 / MOBI 原版直读）"
+            title="原生电子书架（EPUB / AZW3 / MOBI / PDF / TXT / CBZ 原版直读）"
           >
             <BookOpen className="h-3 w-3 text-emerald-400" />
             <span>书架 ({books.length})</span>
@@ -2050,6 +2150,22 @@ const ReaderPane = memo(function ReaderPane({
                 {totalRssUnread > 99 ? "99+" : totalRssUnread}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setPanelView((v) => (v === "library" ? "article" : "library"))
+            }
+            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+              panelView === "library"
+                ? "bg-sky-500/20 text-sky-300"
+                : "hover:bg-slate-800 hover:text-slate-200"
+            }`}
+            title="稍后读收藏夹（仅保存主动收藏或已批注的网页文章）"
+          >
+            <Bookmark className="h-3 w-3" />
+            <span>稍后读 ({savedList.length})</span>
           </button>
 
           <button
@@ -2142,6 +2258,30 @@ const ReaderPane = memo(function ReaderPane({
 
           {article && (
             <>
+              <button
+                type="button"
+                onClick={() => void handleToggleSaveArticle()}
+                className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                  !isTransientArticleId(article.meta.id)
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "hover:bg-slate-800 hover:text-slate-200"
+                }`}
+                title={
+                  !isTransientArticleId(article.meta.id)
+                    ? "已保存在稍后读（点击移出）"
+                    : "收藏到稍后读离线阅读"
+                }
+              >
+                <Bookmark
+                  className={`h-3 w-3 ${
+                    !isTransientArticleId(article.meta.id) ? "fill-current" : ""
+                  }`}
+                />
+                <span>
+                  {!isTransientArticleId(article.meta.id) ? "已收藏" : "稍后读"}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() =>
@@ -2356,6 +2496,31 @@ const ReaderPane = memo(function ReaderPane({
             >
               A+
             </button>
+            {article && (
+              <button
+                type="button"
+                onClick={() => void handleToggleSaveArticle()}
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 ${
+                  !isTransientArticleId(article.meta.id)
+                    ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                    : "border-slate-800 text-slate-300"
+                }`}
+                title={
+                  !isTransientArticleId(article.meta.id)
+                    ? "已保存在稍后读（点击移出）"
+                    : "收藏到稍后读"
+                }
+              >
+                <Bookmark
+                  className={`h-3 w-3 ${
+                    !isTransientArticleId(article.meta.id) ? "fill-current" : ""
+                  }`}
+                />
+                <span>
+                  {!isTransientArticleId(article.meta.id) ? "已收藏" : "稍后读"}
+                </span>
+              </button>
+            )}
             {article && onClipArticleToVault && (
               <button
                 type="button"
@@ -3442,21 +3607,35 @@ const ReaderPane = memo(function ReaderPane({
               isEink ? "overflow-hidden" : "overflow-y-auto"
             }`}
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                离线稍后读文章（保存于 .docrun/reader）
-              </h3>
-              <button
-                type="button"
-                onClick={() => void handleLoadDemoTutorial()}
-                className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-500/25"
-              >
-                + 载入示例教程
-              </button>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-xs font-semibold tracking-wider text-slate-300">
+                  稍后读收藏夹
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  仅保存主动点「稍后读」或添加过高亮批注的网页文章，普通浏览 RSS 不会自动堆入此处。
+                </p>
+              </div>
+              {savedList.length > 0 && (
+                <button
+                  type="button"
+                  disabled={pruningSaved}
+                  onClick={() => void handlePruneUnannotated()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                  title="一键清理没有高亮批注的旧缓存文章（保留含批注的文章）"
+                >
+                  {pruningSaved ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3 w-3" />
+                  )}
+                  <span>清理无批注缓存</span>
+                </button>
+              )}
             </div>
             {savedList.length === 0 ? (
               <p className="py-8 text-center text-xs text-slate-500">
-                暂无离线文章，粘贴网页 URL 或载入示例教程开始体验。
+                暂无稍后读文章。阅读网页或 RSS 时点击「稍后读」或划词高亮后，文章会自动收藏到这里。
               </p>
             ) : (
               <ul ref={libraryPager.listRef} className="space-y-2">
@@ -3477,15 +3656,20 @@ const ReaderPane = memo(function ReaderPane({
                       <div className="truncate text-xs font-medium text-slate-100">
                         {item.title}
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-slate-500">
-                        {item.source_url}
+                      <div className="mt-1 flex items-center gap-2 truncate font-mono text-[11px] text-slate-500">
+                        {item.site_name && (
+                          <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-sans text-[10px] text-slate-400">
+                            {item.site_name}
+                          </span>
+                        )}
+                        <span className="truncate">{item.source_url}</span>
                       </div>
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleDeleteSaved(item.id)}
                       className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                      title="删除离线文章"
+                      title="移出稍后读"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -3796,22 +3980,25 @@ const ReaderPane = memo(function ReaderPane({
                 color: "amber" | "emerald" | "sky" | "rose",
                 alsoQuote: boolean
               ) => {
-                void readerAddHighlight({
-                  articleId: article.meta.id,
-                  exactQuote: selText,
-                  prefix: "",
-                  suffix: "",
-                  color,
-                })
-                  .then((hl) => {
+                void ensureArticlePersisted(article)
+                  .then((persisted) =>
+                    readerAddHighlight({
+                      articleId: persisted.meta.id,
+                      exactQuote: selText,
+                      prefix: "",
+                      suffix: "",
+                      color,
+                    }).then((hl) => ({ persisted, hl }))
+                  )
+                  .then(({ persisted, hl }) => {
                     upsertArticleHighlight(hl);
                     if (alsoQuote) {
                       onAppendToNote(
                         formatQuoteMarkdown({
                           quote: selText,
-                          articleTitle: article.meta.title,
-                          sourceUrl: article.meta.source_url,
-                          articleId: article.meta.id,
+                          articleTitle: persisted.meta.title,
+                          sourceUrl: persisted.meta.source_url,
+                          articleId: persisted.meta.id,
                           highlightId: hl.id,
                         })
                       );
@@ -4129,14 +4316,6 @@ const ReaderPane = memo(function ReaderPane({
             >
               <Rss className="h-3.5 w-3.5" />
               <span>浏览 RSS 订阅</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleLoadDemoTutorial()}
-              className="flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 transition hover:bg-sky-500/30"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>体验示例文档</span>
             </button>
           </div>
         </div>
