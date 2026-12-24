@@ -38,7 +38,12 @@ import {
 } from "lucide-react";
 import type { EditorMode } from "./MarkdownEditor";
 import { useT } from "../lib/i18n";
-import { isMobilePlatform, isTauriRuntime, type AppStatus } from "../lib/ipc";
+import {
+  isMobilePlatform,
+  isTauriRuntime,
+  toggleWindowMaximize,
+  type AppStatus,
+} from "../lib/ipc";
 import {
   stepUiZoom,
   UI_ZOOM_DEFAULT,
@@ -195,6 +200,22 @@ export default function TitleBar({
   const updateSettings = useDocRunStore((s) => s.updateSettings);
   const isDesktopTauri =
     isTauriRuntime() && !isMobilePlatform(status?.sandbox?.platform);
+  const isMacDesktop =
+    isDesktopTauri && status?.sandbox?.platform === "macos";
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  const handleToggleMaximize = () => {
+    void toggleWindowMaximize()
+      .then((next) => {
+        setMaximized(next);
+        window.requestAnimationFrame(() => {
+          window.dispatchEvent(new Event("resize"));
+        });
+      })
+      .catch(() => {
+        void getCurrentWindow().toggleMaximize();
+      });
+  };
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280
   );
@@ -263,6 +284,47 @@ export default function TitleBar({
       unlisten?.();
     };
   }, [isDesktopTauri]);
+
+  // On macOS, intercept double-click on the frameless TitleBar in capture phase before
+  // Tauri's built-in drag.js invokes tao's `internal_toggle_maximize` (which triggers
+  // AppKit's `setFrame:display:NO animate:YES` black-border bug on borderless windows).
+  useEffect(() => {
+    if (!isMacDesktop) return;
+    let downX = 0;
+    let downY = 0;
+    const isInteractiveInHeader = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return true;
+      return Boolean(
+        target.closest(
+          'button, a, input, select, textarea, label, summary, [role="button"], [data-tauri-drag-region="false"]'
+        )
+      );
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && e.detail === 2) {
+        downX = e.clientX;
+        downY = e.clientY;
+      }
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button !== 0 || e.detail !== 2) return;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 4) return;
+      const header = headerRef.current;
+      if (!header || !(e.target instanceof Node) || !header.contains(e.target)) {
+        return;
+      }
+      if (isInteractiveInHeader(e.target)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      handleToggleMaximize();
+    };
+    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("mouseup", onMouseUp, true);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("mouseup", onMouseUp, true);
+    };
+  }, [isMacDesktop]);
 
   // Close menus on outside click/tap or Escape
   useEffect(() => {
@@ -564,7 +626,7 @@ export default function TitleBar({
           ? [
               {
                 label: maximized ? t("menu.restore") : t("menu.maximize"),
-                onClick: () => void getCurrentWindow().toggleMaximize(),
+                onClick: () => handleToggleMaximize(),
               },
             ]
           : []),
@@ -645,6 +707,7 @@ export default function TitleBar({
 
   return (
     <header
+      ref={headerRef}
       data-tauri-drag-region={isDesktopTauri ? "deep" : undefined}
       className={`docrun-no-print relative z-40 h-10 shrink-0 select-none items-center justify-between border-b border-slate-800/80 bg-slate-900 pl-2 pr-1 ${
         fullscreenHidden
@@ -1692,7 +1755,7 @@ export default function TitleBar({
             </button>
             <button
               type="button"
-              onClick={() => void getCurrentWindow().toggleMaximize()}
+              onClick={() => handleToggleMaximize()}
               className="flex h-7 w-8 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
               title={maximized ? "还原" : "最大化"}
             >

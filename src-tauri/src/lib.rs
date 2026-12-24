@@ -225,6 +225,8 @@ pub struct AppState {
     save_worker: SaveWorker,
     pending_open_files: Mutex<Vec<String>>,
     #[allow(dead_code)]
+    saved_window_bounds: Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
+    #[allow(dead_code)]
     reader_webview_load_seq: Arc<AtomicU64>,
     #[allow(dead_code)]
     reader_webview_finished: Arc<Notify>,
@@ -248,6 +250,7 @@ impl Default for AppState {
             last_internal_write,
             save_worker,
             pending_open_files: Mutex::new(initial_open_files),
+            saved_window_bounds: Mutex::new(None),
             reader_webview_load_seq: Arc::new(AtomicU64::new(0)),
             reader_webview_finished: Arc::new(Notify::new()),
             reader_webview_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2953,6 +2956,137 @@ fn set_ui_zoom(window: WebviewWindow, factor: f64) -> Result<f64, String> {
     }
 }
 
+fn parse_hex_window_color(raw: &str) -> Option<tauri::window::Color> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(tauri::window::Color(r, g, b, 255))
+}
+
+#[allow(dead_code)]
+fn is_size_near_work_area(
+    cur_size: tauri::PhysicalSize<u32>,
+    work_size: tauri::PhysicalSize<u32>,
+) -> bool {
+    cur_size.width.abs_diff(work_size.width) <= 12
+        && cur_size.height.abs_diff(work_size.height) <= 12
+}
+
+/// On macOS with `decorations: false`, tao's built-in `window.maximize()` calls
+/// `NSWindow::setFrame:display:NO animate:YES`, which expands the NSWindow backing store
+/// without flushing WKWebView layout/display and leaves a black L-shaped void on the
+/// right and bottom edges. Sizing via `set_size` (`setContentSize:`, synchronous display)
+/// + `set_position` (`setFrameTopLeftPoint:`) to `monitor.work_area()` avoids that bug
+/// cleanly and also supports multi-monitor setups.
+#[cfg(desktop)]
+#[allow(dead_code)]
+fn toggle_workarea_maximize(
+    window: &WebviewWindow,
+    state: &AppState,
+) -> Result<bool, String> {
+    let monitor = window
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .ok_or_else(|| "无法获取当前显示器信息".to_string())?;
+    let work = *monitor.work_area();
+    let cur_size = window.inner_size().map_err(|e| e.to_string())?;
+    let cur_pos = window.outer_position().map_err(|e| e.to_string())?;
+
+    let is_currently_max = is_size_near_work_area(cur_size, work.size);
+    if is_currently_max {
+        let saved = state
+            .saved_window_bounds
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let (restore_pos, restore_size) = saved.unwrap_or_else(|| {
+            let scale = monitor.scale_factor().max(1.0);
+            let w = (1280.0 * scale).round() as u32;
+            let h = (820.0 * scale).round() as u32;
+            let w = w.min(work.size.width.saturating_sub(40).max(640));
+            let h = h.min(work.size.height.saturating_sub(40).max(480));
+            let x = work.position.x + ((work.size.width.saturating_sub(w)) / 2) as i32;
+            let y = work.position.y + ((work.size.height.saturating_sub(h)) / 2) as i32;
+            (
+                tauri::PhysicalPosition::new(x, y),
+                tauri::PhysicalSize::new(w, h),
+            )
+        });
+        window
+            .set_size(tauri::Size::Physical(restore_size))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_position(tauri::Position::Physical(restore_pos))
+            .map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        if let Ok(mut guard) = state.saved_window_bounds.lock() {
+            *guard = Some((cur_pos, cur_size));
+        }
+        // Anchor to monitor work area, apply synchronous `setContentSize:` (`display: YES`),
+        // then re-pin top-left so AppKit's bottom-left origin growth never shifts past the menu bar.
+        window
+            .set_position(tauri::Position::Physical(work.position))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_size(tauri::Size::Physical(work.size))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_position(tauri::Position::Physical(work.position))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn toggle_window_maximize(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        toggle_workarea_maximize(&window, &state)
+    }
+    #[cfg(all(desktop, not(target_os = "macos")))]
+    {
+        let _ = state;
+        let is_max = window.is_maximized().unwrap_or(false);
+        if is_max {
+            window.unmaximize().map_err(|e| e.to_string())?;
+            Ok(false)
+        } else {
+            window.maximize().map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (window, state);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn set_window_background_color(window: WebviewWindow, hex: String) -> Result<(), String> {
+    let Some(color) = parse_hex_window_color(&hex) else {
+        return Ok(());
+    };
+    #[cfg(desktop)]
+    {
+        let _ = window.set_background_color(Some(color));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (window, color);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn read_local_text_file(path: String, max_bytes: Option<usize>) -> Result<String, String> {
     let p = PathBuf::from(path);
@@ -3402,6 +3536,8 @@ pub fn run() {
             inspect_base64_cmd,
             list_system_fonts,
             set_ui_zoom,
+            toggle_window_maximize,
+            set_window_background_color,
             read_local_text_file,
             write_local_text_file,
             get_launch_open_files,
@@ -3463,5 +3599,23 @@ mod open_files_tests {
         assert!(results.iter().any(|p| p.ends_with("book.EPUB")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_color_parsing_and_workarea_match() {
+        let white = parse_hex_window_color("#ffffff").unwrap();
+        assert_eq!((white.0, white.1, white.2, white.3), (255, 255, 255, 255));
+        let dark = parse_hex_window_color("020617").unwrap();
+        assert_eq!((dark.0, dark.1, dark.2, dark.3), (2, 6, 23, 255));
+        assert!(parse_hex_window_color("#fff").is_none());
+
+        assert!(is_size_near_work_area(
+            tauri::PhysicalSize::new(3456, 1950),
+            tauri::PhysicalSize::new(3456, 1954),
+        ));
+        assert!(!is_size_near_work_area(
+            tauri::PhysicalSize::new(2560, 1640),
+            tauri::PhysicalSize::new(3456, 1954),
+        ));
     }
 }

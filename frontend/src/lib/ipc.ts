@@ -3562,6 +3562,20 @@ export interface AppUpdateDownloadResult {
   verified?: boolean;
 }
 
+export async function toggleWindowMaximize(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_window_maximize");
+}
+
+export async function setWindowBackgroundColor(hex: string): Promise<void> {
+  if (!isTauriRuntime() || isMobilePlatform()) return;
+  try {
+    await invoke("set_window_background_color", { hex });
+  } catch {
+    // Ignore on older backends or unsupported platforms
+  }
+}
+
 export async function appCheckUpdate(
   edition: "standard" | "eink",
   mirrorUrl?: string

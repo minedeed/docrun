@@ -475,5 +475,21 @@ export function syncSystemBarsWithTheme(themeId: AppTheme): void {
     } catch {
       // Ignore if running outside Android WebView
     }
+    // Sync native desktop window background (macOS NSWindow / WKWebView under-page)
+    // so resizing or maximizing never flashes a mismatched black void in light/E-Ink themes.
+    if ("__TAURI_INTERNALS__" in window && !bridge) {
+      const invokeFn = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+          };
+        }
+      ).__TAURI_INTERNALS__?.invoke;
+      if (typeof invokeFn === "function") {
+        void invokeFn("set_window_background_color", {
+          hex: meta.swatchBg,
+        }).catch(() => {});
+      }
+    }
   }
 }
