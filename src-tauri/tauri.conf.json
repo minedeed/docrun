@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DocRun",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "identifier": "ink.docrun.desktop",
   "build": {
     "beforeDevCommand": "pnpm --dir frontend dev",
