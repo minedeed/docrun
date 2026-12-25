@@ -356,6 +356,80 @@ export default function CompanionModal({
                           void copyText("token", hostStatus.token ?? "")
                         }
                       />
+
+                      {/* Built-in Local MCP Server (JSON-RPC 2.0 Streamable HTTP) */}
+                      <div className="space-y-2 rounded-xl border border-violet-500/30 bg-violet-500/5 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-violet-300">
+                            内置本地 MCP Server（Claude Code / Cursor / Antigravity）
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const mcpUrl = `${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`;
+                              const snippet = JSON.stringify(
+                                {
+                                  mcpServers: {
+                                    docrun: {
+                                      type: "http",
+                                      url: mcpUrl,
+                                      headers: {
+                                        Authorization: `Bearer ${hostStatus.token ?? ""}`,
+                                      },
+                                    },
+                                  },
+                                },
+                                null,
+                                2
+                              );
+                              void copyText("mcp_json", snippet);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/25"
+                          >
+                            {copiedKey === "mcp_json" ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-400" />
+                                <span>已复制配置 JSON</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>复制 MCP 配置 JSON</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <CopyRow
+                          label="MCP 端点 (POST /mcp)"
+                          value={`${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`}
+                          copied={copiedKey === "mcp_url"}
+                          onCopy={() =>
+                            void copyText(
+                              "mcp_url",
+                              `${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`
+                            )
+                          }
+                        />
+                        <div className="flex flex-wrap gap-1 pt-0.5 font-mono text-[10px] text-slate-400">
+                          {[
+                            "vault_search",
+                            "vault_read_note",
+                            "vault_write_note",
+                            "vault_list_notes",
+                            "vault_list_tags",
+                            "vault_get_backlinks",
+                            "reader_list_highlights",
+                            "sandbox_run_code",
+                          ].map((tool) => (
+                            <span
+                              key={tool}
+                              className="rounded border border-slate-800 bg-slate-950/70 px-1.5 py-0.5 text-violet-200/85"
+                            >
+                              {tool}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   )}
                 </>

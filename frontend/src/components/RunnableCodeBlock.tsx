@@ -36,7 +36,9 @@ import {
   type RunEvent,
 } from "../lib/ipc";
 import {
+  maybeInjectPythonRichHook,
   normalizeNotebookLang,
+  parseRichOutputs,
   parseSqlOutput,
   stitchNotebookContext,
   stripContextOutput,
@@ -48,11 +50,13 @@ import {
   pickBinaryFileAsBase64,
 } from "../lib/encodeDecodeActions";
 import { decodeBase64Utf8, encodeBase64Utf8 } from "../lib/textTools";
+import CodeAiFixPanel from "./CodeAiFixPanel";
 import CodeMirrorBox from "./CodeMirrorBox";
 import ContextMenu, {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./ContextMenu";
+import RichOutputPanel from "./RichOutputPanel";
 import SqlResultTables from "./SqlResultTables";
 
 const MermaidPreview = lazy(() => import("./MermaidPreview"));
@@ -188,6 +192,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
     const codeSnapshot = codeRef.current;
     const preceding = collectPrecedingSameLangBlocks();
     const stitched = stitchNotebookContext(language, preceding, codeSnapshot);
+    const hooked = maybeInjectPythonRichHook(language, stitched.code);
     setContextCount(stitched.usedCount);
 
     let rawStdout = "";
@@ -197,7 +202,7 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
       await runCodeSnippet({
         runId,
         language: matchedRunner.id,
-        code: stitched.code,
+        code: hooked.code,
         options: {
           stdin: stdin || undefined,
           allow_network: allowNetwork,
@@ -404,6 +409,10 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
     }
   }, [editorMounted, errorLines.length]);
   const sqlParsed = useMemo(() => parseSqlOutput(stdout), [stdout]);
+  const richParsed = useMemo(
+    () => parseRichOutputs(sqlParsed.plainText),
+    [sqlParsed.plainText]
+  );
   const missingGuide = useMemo(
     () =>
       matchedRunner && !matchedRunner.installed
@@ -1215,9 +1224,14 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
             <SqlResultTables tables={sqlParsed.tables} />
           )}
 
-          {sqlParsed.plainText && (
+          {/* Rich Media Outputs (Charts, SVG, Collapsible JSON, Tables) */}
+          {richParsed.items.length > 0 && (
+            <RichOutputPanel items={richParsed.items} />
+          )}
+
+          {richParsed.plainText && (
             <pre className="m-0 whitespace-pre-wrap break-words bg-transparent p-0 text-emerald-200">
-              {sqlParsed.plainText}
+              {richParsed.plainText}
             </pre>
           )}
           {stderr && (
@@ -1225,6 +1239,26 @@ const RunnableCodeBlockView = memo(function RunnableCodeBlockView({
               {stderr}
             </pre>
           )}
+          {!running &&
+            (Boolean(stderr.trim()) ||
+              (summary !== null &&
+                summary.exitCode !== null &&
+                summary.exitCode !== 0)) && (
+              <CodeAiFixPanel
+                language={language}
+                code={codeRef.current}
+                stderr={stderr}
+                stdout={richParsed.plainText}
+                exitCode={summary?.exitCode ?? null}
+                onApplyFix={(fixedCode, runAfter) => {
+                  setEditorMounted(true);
+                  syncCodeToDoc(fixedCode);
+                  if (runAfter) {
+                    window.setTimeout(() => void handleRun(), 60);
+                  }
+                }}
+              />
+            )}
           {truncated && (
             <p className="mt-1.5 text-amber-300">
               [输出超过安全上限，已自动截断]

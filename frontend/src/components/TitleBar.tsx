@@ -129,6 +129,7 @@ interface TitleBarProps {
   onOpenGraph: () => void;
   onOpenCompanion: () => void;
   onOpenHighlightsHub?: () => void;
+  onOpenFlashcards?: () => void;
   onOpenAiAssistant?: () => void;
   onOpenCalendarStats?: () => void;
   onExportHtml: () => void;
@@ -185,6 +186,7 @@ export default function TitleBar({
   onOpenGraph,
   onOpenCompanion,
   onOpenHighlightsHub,
+  onOpenFlashcards,
   onOpenAiAssistant,
   onOpenCalendarStats,
   onExportHtml,
@@ -572,6 +574,14 @@ export default function TitleBar({
               {
                 label: "全局高亮与批注汇总中心",
                 onClick: onOpenHighlightsHub,
+              },
+            ]
+          : []),
+        ...(onOpenFlashcards
+          ? [
+              {
+                label: "FSRS 间隔重复闪卡复习",
+                onClick: onOpenFlashcards,
                 dividerAfter: true,
               },
             ]
@@ -1110,6 +1120,15 @@ export default function TitleBar({
                             label: "全局高亮与批注汇总（读书笔记）",
                             icon: <Highlighter className="h-4 w-4 text-amber-400" />,
                             action: onOpenHighlightsHub,
+                          },
+                        ]
+                      : []),
+                    ...(onOpenFlashcards
+                      ? [
+                          {
+                            label: "FSRS 间隔重复闪卡复习",
+                            icon: <Sparkles className="h-4 w-4 text-sky-400" />,
+                            action: onOpenFlashcards,
                           },
                         ]
                       : []),

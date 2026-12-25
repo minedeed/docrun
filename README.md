@@ -1,6 +1,8 @@
 # DocRun (`docrun.ink`)
 
-本地优先的跨端编程学习、技术写作与沉浸阅读软件：**标准 Markdown 双模笔记 × 网页/RSS/原生电子书阅读空间 × 不限制语言的本地隔离沙箱 × 墨水屏（E-Ink）与移动端适配**。
+[English README](README_EN.md) · [系统架构](ARCHITECTURE.md) · [安全模型](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [自定义 Runner](docs/RUNNERS.md)
+
+本地优先的跨端编程学习、技术写作与沉浸阅读软件：**标准 Markdown 双模笔记 × 网页/RSS/原生电子书阅读空间 × 不限制语言的本地隔离沙箱 × FSRS 闪卡与本地 MCP Server × 墨水屏（E-Ink）与移动端适配**。
 
 > **核心闭环**：在沉浸阅读器里读网页教程、RSS 订阅或原版 EPUB/AZW3 电子书 → 原地修改并安全试跑教程里的代码 → 划词多色高亮、写批注或一键摘录进左侧笔记 → 在本地沙箱中继续实验、用双链图谱与全文检索沉淀知识。
 
@@ -9,7 +11,10 @@
 ## 核心特性
 
 - **100% 本地标准 `.md` 文件 & 三向安全云同步**：不锁死用户数据，磁盘上始终保存干净的 CommonMark + GFM `.md` 文件，支持重命名笔记/文件夹自动同步重写全库 `[[wikilinks]]`、目录树拖拽移动、笔记置顶、历史快照、回收站、孤立图片/附件（`assets/`、`**/assets/**` 与散落图）缩略图预览与按项清理（支持同步清理云端）；内置 **百度网盘官方 OpenAPI**、**WebDAV（坚果云 / Nextcloud / Alist）**、**S3 / Cloudflare R2 / OSS / MinIO** 三向双向云同步与多目标备份，以及 **Git 一键同步**——支持双向删除与重命名传播、远程清空保护、RSS/电子书进度与批注 JSON 智能合并、打开/保存/定时自动同步、**同步冲突可视化合并**、**本机 AES-256-GCM 凭据加密库**，以及可选 **端到端加密（E2EE）云同步**。
-- **双模编辑器 & BYOK AI 助手**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图按需懒加载预览、YAML Frontmatter、折叠块、Callout、脚注、文档内正则查找跳转、`Ctrl+滚轮` 全局缩放与粘贴截图自动落盘 `assets/`；内置 **BYOK 本地 / 云端 AI 写作与知识助手**（直连本机 **Ollama** 或 DeepSeek / OpenAI / SiliconFlow / OpenRouter 兼容接口，支持当前笔记上下文、全库 FTS5 RAG 检索问答与流式输出）。
+- **双模编辑器、富媒体输出与 BYOK AI 协作**：所见即所得（TipTap）与纯源码模式（CodeMirror 6）随时无损切换（`Ctrl+/`），支持 `/` 快捷插入块、`[[` 双向链接自动补全、KaTeX 数学公式、Mermaid 流程图按需懒加载预览、YAML Frontmatter、折叠块、Callout、脚注、文档内正则查找跳转、`Ctrl+滚轮` 全局缩放与粘贴截图自动落盘 `assets/`；内置 **BYOK 本地 / 云端 AI 写作与知识助手**（直连本机 **Ollama** 或 DeepSeek / OpenAI / SiliconFlow / OpenRouter 兼容接口，支持当前笔记上下文、全库 FTS5 RAG 检索问答、流式输出以及**沙箱报错 AI 一键诊断与行级 Diff 应用修复**）。
+- **FSRS 间隔重复闪卡 & 内置本地 MCP Server**：
+  - **FSRS 闪卡复习（跨端云同步 + 墨水屏适配）**：一键同步阅读高亮、生词本 `Vocabulary.md` 与笔记 `Q:/A:`、`词条 :: 释义` 问答生成复习队列，通过 `.docrun/srs_cards.json` 参与三向云同步与智能合并，支持键盘与墨水屏音量键操作及 Anki TSV 导出；
+  - **内置本地 MCP Server（`POST /mcp`）**：在伴侣服务中以标准 JSON-RPC 2.0 Streamable HTTP 暴露 8 个本地工具（`vault_search` / `vault_read_note` / `vault_write_note` / `vault_list_notes` / `vault_list_tags` / `vault_get_backlinks` / `reader_list_highlights` / `sandbox_run_code`），支持在伴侣弹窗一键复制 Claude Code / Cursor / Antigravity 配置 JSON。
 - **三合一沉浸阅读空间 × 全局批注沉淀**：
   - **类简悦网页阅读器 & 浏览器剪藏扩展**：Rust 侧 `reqwest` 抓取任意网页并缓存防盗链图片，Readability + DOMPurify 清洗正文，支持 9 套浅色/护眼/深色/E-Ink 主题、原网页/内置窗口切换、划词多色高亮与点击浮窗批注、摘录回链卡片、**划词查词翻译与生词本（`Vocabulary.md`）**、**语音朗读（TTS）**，以及**教程代码块原地断网沙箱试运行**；附带 Chrome / Edge MV3 **浏览器剪藏插件（`extensions/web-clipper`）**，通过本地 Companion `/api/clip` 直接剪藏已登录渲染好的网页（公众号/知乎/付费专栏/内网文档）；
   - **原生电子书 & PDF.js 直读（EPUB / AZW3 / MOBI / TXT / CBZ 漫画 / PDF）**：PDF 采用 **PDF.js 原生 Canvas + TextLayer 引擎**，支持目录、全文搜索、页码记忆、夜间反色/水墨高对比滤镜、音量键翻页与划词高亮批注；EPUB/AZW3/TXT 支持跨章无缝滚动、左右翻页与宽屏双栏对开、章节 TTS 朗读、阅读时长统计与书内全文搜索；
@@ -22,7 +27,7 @@
   - **Linux**：优先使用 **Bubblewrap (`bwrap`)** 无特权命名空间（只读宿主机、隔离 `$HOME`、默认断网、物理 RSS 内存限额、临时 `/workspace` 可写、超时自动强杀），无 `bwrap` 或受 AppArmor 限制时自动降级为纯 Rust **Landlock + `rlimit`**；
   - **macOS**：`sandbox-exec`（Apple Seatbelt 策略）+ `setrlimit` + 进程组清理；
   - **Windows**：Win32 **Job Objects**（强制进程树销毁 + 进程数与内存上限 + 隔离环境）；
-  - **实时交互输入与可视化扩展**：支持代码块运行时实时交互标准输入（**Live Stdin + EOF**）；内置 **12 种语言模板**（Python / JavaScript / TypeScript / SQL(内置SQLite) / C / C++ / Rust / Go / Java / Ruby / Zig / Bash），并在设置页内置 **自定义 Runner（`<Vault>/.docrun/runners/*.toml`）可视化管理器**（详见 [docs/RUNNERS.md](docs/RUNNERS.md)）；
+  - **实时交互输入、富媒体图表输出与可视化扩展**：支持代码块运行时实时交互标准输入（**Live Stdin + EOF**）、`__DOCRUN_RICH__` 图表/SVG/折叠 JSON 树富媒体渲染与 Python `matplotlib` `plt.show()` 自动内联 PNG 输出；内置 **12 种语言模板**（Python / JavaScript / TypeScript / SQL(内置SQLite) / C / C++ / Rust / Go / Java / Ruby / Zig / Bash），并在设置页内置 **自定义 Runner（`<Vault>/.docrun/runners/*.toml`）可视化管理器**（详见 [docs/RUNNERS.md](docs/RUNNERS.md)）；
   - **移动端 / 浏览器**：内置离线 **Web Worker** 本地运行 JavaScript，并可一键配对同 Wi-Fi 下的 **局域网桌面伴侣**（带按 IP 认证速率保护）远程读写笔记/图片/书架/文章库并调用桌面沙箱执行多语言代码。
 - **知识管理、自动更新与专业效率工具箱**：
   - SQLite FTS5 + 中文子串全文检索（`Ctrl+K` / `Ctrl+P`）、`#tag` 标签聚合、双向链接知识图谱、跨文档正则批量替换；

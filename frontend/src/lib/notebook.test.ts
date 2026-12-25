@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { extractFixedCodeBlock } from "./aiConfig";
 import {
+  maybeInjectPythonRichHook,
   NOTEBOOK_CTX_SENTINEL,
+  parseRichOutputs,
   parseSqlOutput,
+  RICH_OUTPUT_PREFIX,
   SQL_TABLE_PREFIX,
   stitchNotebookContext,
   stripContextOutput,
@@ -51,5 +55,55 @@ describe("Notebook cross-block context & SQL table parsing", () => {
     expect(parsed.tables[0].columns).toEqual(["name", "score"]);
     expect(parsed.tables[0].rows).toEqual([["Alice", "98"]]);
     expect(parsed.plainText).toBe("");
+  });
+
+  it("parses rich image/json/table payloads and standalone SVG from stdout", () => {
+    const imgLine = `${RICH_OUTPUT_PREFIX}${JSON.stringify({
+      kind: "image",
+      mime: "image/png",
+      data: "iVBORw0KGgo=",
+      caption: "Sine Wave",
+    })}`;
+    const jsonLine = `${RICH_OUTPUT_PREFIX}${JSON.stringify({
+      kind: "json",
+      title: "Metrics",
+      data: { ok: true, count: 3 },
+    })}`;
+    const stdout = [
+      "hello",
+      imgLine,
+      jsonLine,
+      '<svg width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>',
+      "done",
+    ].join("\n");
+
+    const parsed = parseRichOutputs(stdout);
+    expect(parsed.items).toHaveLength(3);
+    expect(parsed.items[0]).toMatchObject({ kind: "image", mime: "image/png", caption: "Sine Wave" });
+    expect(parsed.items[1]).toMatchObject({ kind: "json", title: "Metrics" });
+    expect(parsed.items[2]).toMatchObject({ kind: "svg" });
+    expect(parsed.plainText).toBe("hello\n\ndone");
+  });
+
+  it("injects matplotlib headless hook only for python snippets importing matplotlib", () => {
+    const plain = maybeInjectPythonRichHook("python", "print(1 + 1)");
+    expect(plain.injected).toBe(false);
+
+    const mpl = maybeInjectPythonRichHook(
+      "python",
+      "import matplotlib.pyplot as plt\nplt.plot([1,2,3])\nplt.show()"
+    );
+    expect(mpl.injected).toBe(true);
+    expect(mpl.code).toContain("_dr_mpl.use('Agg')");
+    expect(mpl.code).toContain("__DOCRUN_RICH__:");
+
+    const rust = maybeInjectPythonRichHook("rust", "// matplotlib comment");
+    expect(rust.injected).toBe(false);
+  });
+
+  it("extracts fenced fixed code blocks from AI diagnostic replies", () => {
+    const reply = "报错原因是除以 0。\n\n```python\nx = 10 / 2\nprint(x)\n```\n";
+    expect(extractFixedCodeBlock(reply)).toBe("x = 10 / 2\nprint(x)");
+    expect(extractFixedCodeBlock("no code fence here")).toBeNull();
   });
 });

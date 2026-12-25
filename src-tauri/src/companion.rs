@@ -669,8 +669,8 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Serve Mobile Web / PWA static assets on non-`/api/` GET routes (no token header required)
-    if method == "GET" && !path.starts_with("/api/") {
+    // Serve Mobile Web / PWA static assets on non-`/api/` and non-`/mcp` GET routes (no token header required)
+    if method == "GET" && !path.starts_with("/api/") && path != "/mcp" {
         serve_static_web(&mut stream, &ctx, &path).await?;
         return Ok(());
     }
@@ -686,14 +686,20 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Require pairing token on all `/api/*` routes
+    // Require pairing token on all `/api/*` and `/mcp` routes (accepts `X-DocRun-Token` or `Authorization: Bearer <token>`)
+    let bearer_token = headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
     let provided_token = headers
         .get("x-docrun-token")
         .map(|s| s.as_str())
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bearer_token);
     if provided_token != ctx.token {
         record_auth_failure(&ctx, peer_ip);
-        let body = serde_json::json!({ "error": "Unauthorized: invalid or missing X-DocRun-Token" })
+        let body = serde_json::json!({ "error": "Unauthorized: invalid or missing X-DocRun-Token / Bearer token" })
             .to_string();
         write_json_response(&mut stream, 401, "Unauthorized", &body).await?;
         return Ok(());
@@ -701,6 +707,18 @@ async fn handle_connection(
     clear_auth_failure(&ctx, peer_ip);
 
     match (method.as_str(), path.as_str()) {
+        ("POST", "/mcp") => {
+            let root = current_vault_root(&ctx);
+            let runners_dir = ctx.runners_dir.clone();
+            match crate::mcp::handle_mcp_request(&body_bytes, root, runners_dir).await {
+                Some(resp_json) => {
+                    write_json_response(&mut stream, 200, "OK", &resp_json).await?;
+                }
+                None => {
+                    write_json_response(&mut stream, 202, "Accepted", "").await?;
+                }
+            }
+        }
         ("GET", "/api/ping") => {
             let status = AppStatus {
                 app: "DocRun Companion",
@@ -2303,7 +2321,7 @@ async fn handle_remote_run(
         "Cache-Control: no-cache\r\n",
         "Access-Control-Allow-Origin: *\r\n",
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Content-Type, X-DocRun-Token\r\n",
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-DocRun-Token\r\n",
         "Connection: close\r\n\r\n"
     );
     stream.write_all(header.as_bytes()).await?;
@@ -2412,7 +2430,7 @@ async fn write_bytes_response(
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, X-DocRun-Token\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-DocRun-Token\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );

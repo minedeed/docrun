@@ -6,7 +6,6 @@ import {
   BookOpen,
   BookPlus,
   Calendar,
-  Check,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -37,7 +36,6 @@ import {
   Rss,
   Sparkles,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import CommandPalette, { type PaletteAction } from "./components/CommandPalette";
@@ -49,7 +47,6 @@ import type { EncodeDecodeTab } from "./components/EncodeDecodeModal";
 import MarkdownEditor, {
   type EditorMode,
   type EditorSelectionActions,
-  type VaultNoteOption,
 } from "./components/MarkdownEditor";
 import ReaderPane, { type ReaderJumpTarget } from "./components/ReaderPane";
 import type { WorkbenchTab } from "./components/TextWorkbenchModal";
@@ -57,7 +54,6 @@ import TitleBar, { type WorkspaceViewMode } from "./components/TitleBar";
 import {
   getAutoCheckUpdateEnabled,
   UpdateAvailableModal,
-  UpdateCheckCard,
 } from "./components/UpdatePanel";
 
 import TtsPlayerBar from "./components/TtsPlayerBar";
@@ -72,6 +68,7 @@ import {
 
 const AiAssistantModal = lazy(() => import("./components/AiAssistantModal"));
 const CalendarStatsModal = lazy(() => import("./components/CalendarStatsModal"));
+const FlashcardsModal = lazy(() => import("./components/FlashcardsModal"));
 const CompanionModal = lazy(() => import("./components/CompanionModal"));
 const CsvEditorModal = lazy(() => import("./components/CsvEditorModal"));
 const DiffCompareModal = lazy(() => import("./components/DiffCompareModal"));
@@ -96,13 +93,10 @@ import {
   matchesShortcut,
   stepUiZoom,
   UI_ZOOM_DEFAULT,
-  UI_ZOOM_MAX,
-  UI_ZOOM_MIN,
 } from "./lib/settings";
 import {
   APP_THEMES,
   isEinkEdition,
-  THEME_BY_ID,
   syncSystemBarsWithTheme,
 } from "./lib/themes";
 import {
@@ -186,114 +180,23 @@ import { BackPriority, useBackHandler } from "./lib/backStack";
 import { useIsCompactLayout } from "./lib/useCompactLayout";
 import { useDocRunStore } from "./store/docrunStore";
 
-type MobileTab = "files" | "editor" | "books" | "rss";
-
-const EXTERNAL_NOTE_PREFIX = "external:";
-
-function formatRssRelativeTime(unixSec: number): string {
-  if (!unixSec) return "";
-  const diff = Math.floor(Date.now() / 1000) - unixSec;
-  if (diff < 60) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
-  try {
-    const d = new Date(unixSec * 1000);
-    return `${d.getMonth() + 1}月${d.getDate()}日`;
-  } catch {
-    return "";
-  }
-}
-
-function isExternalNotePath(path: string | null | undefined): boolean {
-  return Boolean(path && path.startsWith(EXTERNAL_NOTE_PREFIX));
-}
-
-function toExternalNoteKey(absPath: string): string {
-  return `${EXTERNAL_NOTE_PREFIX}${absPath}`;
-}
-
-function unwrapExternalNotePath(path: string): string {
-  return path.startsWith(EXTERNAL_NOTE_PREFIX)
-    ? path.slice(EXTERNAL_NOTE_PREFIX.length)
-    : path;
-}
-
-function getNoteDisplayName(noteKey: string): string {
-  const raw = unwrapExternalNotePath(noteKey);
-  return raw.split(/[\\/]/).pop()?.replace(/\.(md|markdown)$/i, "") || raw;
-}
-
-function resolveVaultRelPathIfInside(
-  absPath: string,
-  vaultRoot: string | null | undefined
-): string | null {
-  if (!vaultRoot) return null;
-  const normFile = absPath.replace(/\\/g, "/");
-  const normRoot = vaultRoot.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normFile.startsWith(`${normRoot}/`)) {
-    return normFile.slice(normRoot.length + 1);
-  }
-  return null;
-}
-
-function isEbookExt(nameOrPath: string): boolean {
-  return /\.(epub|azw3|mobi|kf8|azw|cbz|pdf)$/i.test(nameOrPath);
-}
-
-function isMarkdownLikeExt(nameOrPath: string): boolean {
-  return /\.(md|markdown|txt)$/i.test(nameOrPath);
-}
-
-function findFirstNote(entries: NoteEntry[]): string | null {
-  for (const e of entries) {
-    if (!e.is_dir) return e.rel_path;
-    const nested = findFirstNote(e.children);
-    if (nested) return nested;
-  }
-  return null;
-}
-
-function flattenNotes(entries: NoteEntry[]): VaultNoteOption[] {
-  const out: VaultNoteOption[] = [];
-  const walk = (list: NoteEntry[]) => {
-    for (const e of list) {
-      if (e.is_dir) {
-        walk(e.children);
-      } else {
-        out.push({ relPath: e.rel_path, title: e.title });
-      }
-    }
-  };
-  walk(entries);
-  return out;
-}
-
-function filterTreeBySet(
-  entries: NoteEntry[],
-  allowed: Set<string>
-): NoteEntry[] {
-  const result: NoteEntry[] = [];
-  for (const e of entries) {
-    if (e.is_dir) {
-      const children = filterTreeBySet(e.children, allowed);
-      if (children.length > 0) {
-        result.push({ ...e, children });
-      }
-    } else if (allowed.has(e.rel_path)) {
-      result.push(e);
-    }
-  }
-  return result;
-}
-
-function formatTodayDate(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
+import HelpAndToolchainModals from "./components/HelpAndToolchainModals";
+import StatusBar from "./components/StatusBar";
+import {
+  filterTreeBySet,
+  findFirstNote,
+  flattenNotes,
+  formatRssRelativeTime,
+  formatTodayDate,
+  getNoteDisplayName,
+  isEbookExt,
+  isExternalNotePath,
+  isMarkdownLikeExt,
+  resolveVaultRelPathIfInside,
+  toExternalNoteKey,
+  unwrapExternalNotePath,
+  type MobileTab,
+} from "./lib/vaultHelpers";
 
 export default function App() {
   const {
@@ -302,7 +205,6 @@ export default function App() {
     vault,
     activeNotePath,
     codeOutputs,
-    notebookContextMode,
     appTheme,
     settings,
     setStatus,
@@ -754,6 +656,7 @@ export default function App() {
   } | null>(null);
   const [syncConflicts, setSyncConflicts] = useState<SyncConflictPair[]>([]);
   const [highlightsHubOpen, setHighlightsHubOpen] = useState(false);
+  const [flashcardsOpen, setFlashcardsOpen] = useState(false);
   const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
   const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
   const [calendarStatsOpen, setCalendarStatsOpen] = useState(false);
@@ -794,6 +697,10 @@ export default function App() {
     largeFileOpen ||
     diffCompareOpen ||
     macroOpen ||
+    flashcardsOpen ||
+    highlightsHubOpen ||
+    aiAssistantOpen ||
+    calendarStatsOpen ||
     appCtxMenu !== null;
   useBackHandler(
     anyAppModalOpen,
@@ -812,6 +719,10 @@ export default function App() {
       setLargeFileOpen(false);
       setDiffCompareOpen(false);
       setMacroOpen(false);
+      setFlashcardsOpen(false);
+      setHighlightsHubOpen(false);
+      setAiAssistantOpen(false);
+      setCalendarStatsOpen(false);
       setAppCtxMenu(null);
     },
     BackPriority.Overlay
@@ -2694,6 +2605,13 @@ export default function App() {
         },
       },
       {
+        id: "flashcards-srs",
+        label: "打开 FSRS 间隔重复闪卡复习（生词/高亮/问答）",
+        hint: "闪卡",
+        icon: "focus",
+        run: () => setFlashcardsOpen(true),
+      },
+      {
         id: "calendar-stats",
         label: "打开日记月历与写作/阅读统计热力图",
         hint: "统计",
@@ -3944,6 +3862,7 @@ export default function App() {
         onOpenGraph={() => setGraphOpen(true)}
         onOpenCompanion={() => setCompanionOpen(true)}
         onOpenHighlightsHub={() => setHighlightsHubOpen(true)}
+        onOpenFlashcards={() => setFlashcardsOpen(true)}
         onOpenAiAssistant={() => {
           setAiInitialPrompt(null);
           setAiAssistantOpen(true);
@@ -5226,119 +5145,7 @@ export default function App() {
 
       {/* Desktop Bottom Status Bar */}
       {!mobileFullscreen && settings.showStatusBar && (
-        <footer className="docrun-no-print hidden h-6 shrink-0 items-center justify-between border-t border-slate-800/80 bg-slate-900 px-3 text-[11px] text-slate-400 lg:flex">
-          <div className="flex items-center gap-3">
-            <span>
-              {docStats.chars} {t("status.chars")}
-            </span>
-            <span>
-              {docStats.codeBlocks} {t("status.codeBlocks")}
-            </span>
-            <span>
-              {docStats.readMins} {t("status.readMins")}
-            </span>
-            <span>
-              {t("status.backlinks")} {backlinks.length}
-            </span>
-            {settings.dailyWordGoal > 0 && (
-              <span
-                className="inline-flex items-center gap-1.5"
-                title={`${t("status.goal")}: ${docStats.chars} / ${settings.dailyWordGoal}`}
-              >
-                <span>
-                  {t("status.goal")}{" "}
-                  {Math.min(
-                    100,
-                    Math.round((docStats.chars / settings.dailyWordGoal) * 100)
-                  )}
-                  %
-                </span>
-                <span className="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
-                  <span
-                    className="block h-full bg-sky-400 transition-all"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round(
-                          (docStats.chars / settings.dailyWordGoal) * 100
-                        )
-                      )}%`,
-                    }}
-                  />
-                </span>
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-3">
-            <span>
-              {t("status.notebook")}：
-              {notebookContextMode ? t("status.on") : t("status.off")}
-            </span>
-            <div className="inline-flex items-center gap-0.5 rounded px-1">
-              <button
-                type="button"
-                disabled={settings.uiZoom <= UI_ZOOM_MIN}
-                onClick={() => {
-                  const next = stepUiZoom(settings.uiZoom, -10);
-                  useDocRunStore.getState().updateSettings({ uiZoom: next });
-                }}
-                className="rounded px-1 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-35"
-                title="整体缩小 (-10%)"
-              >
-                −
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  useDocRunStore
-                    .getState()
-                    .updateSettings({ uiZoom: UI_ZOOM_DEFAULT })
-                }
-                className={`rounded px-1 font-mono hover:bg-slate-800 hover:text-slate-100 ${
-                  settings.uiZoom !== UI_ZOOM_DEFAULT ? "text-sky-300" : ""
-                }`}
-                title="点击还原默认缩放 (100%)"
-              >
-                {t("status.zoom")} {settings.uiZoom}%
-              </button>
-              <button
-                type="button"
-                disabled={settings.uiZoom >= UI_ZOOM_MAX}
-                onClick={() => {
-                  const next = stepUiZoom(settings.uiZoom, 10);
-                  useDocRunStore.getState().updateSettings({ uiZoom: next });
-                }}
-                className="rounded px-1 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-35"
-                title="整体放大 (+10%)"
-              >
-                +
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                const idx = APP_THEMES.findIndex((th) => th.id === appTheme);
-                const next = APP_THEMES[(idx + 1) % APP_THEMES.length];
-                setAppTheme(next.id);
-              }}
-              className="inline-flex items-center gap-1 rounded px-1 hover:bg-slate-800 hover:text-slate-200"
-              title="点击循环切换全局主题（或在顶部标题栏选择）"
-            >
-              <span
-                className="inline-block h-2 w-2 rounded-full border border-slate-500/60"
-                style={{ backgroundColor: THEME_BY_ID[appTheme].swatchAccent }}
-              />
-              <span>
-                {t("status.theme")}：{THEME_BY_ID[appTheme].name}
-              </span>
-            </button>
-            {status && (
-              <span className="font-mono text-slate-500">
-                {status.sandbox.backend}
-              </span>
-            )}
-          </div>
-        </footer>
+        <StatusBar docStats={docStats} backlinksCount={backlinks.length} />
       )}
 
       {/* Global Command Palette & Full-Text Search (Ctrl+K / Ctrl+P) */}
@@ -5664,6 +5471,19 @@ export default function App() {
         </Suspense>
       )}
 
+      {/* FSRS Spaced Repetition Flashcards Modal */}
+      {flashcardsOpen && (
+        <Suspense fallback={null}>
+          <FlashcardsModal
+            open={flashcardsOpen}
+            activeNotePath={activeNotePath}
+            activeNoteMarkdown={markdown}
+            onClose={() => setFlashcardsOpen(false)}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
       {/* Daily Notes Calendar & Writing/Reading Activity Heatmap */}
       {calendarStatsOpen && (
         <Suspense fallback={null}>
@@ -5773,204 +5593,20 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Toolchain Install Guide Modal */}
-      {activeToolchainGuide && (
-        <div
-          className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
-          onClick={() => setToolchainModalLang(null)}
-        >
-          <div
-            className="docrun-popover w-full max-w-lg rounded-xl border border-slate-700/80 p-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Wrench className="h-4 w-4 text-sky-400" />
-                <h3 className="text-sm font-semibold text-slate-100">
-                  {activeToolchainGuide.displayName} 工具链状态与安装指引
-                </h3>
-              </div>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                  activeToolchainRunner?.installed
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
-              >
-                {activeToolchainRunner?.installed ? "已就绪" : "未安装"}
-              </span>
-            </div>
-
-            {activeToolchainRunner?.resolved_program && (
-              <p className="mt-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-1.5 font-mono text-[11px] text-emerald-200">
-                已探测到路径：{activeToolchainRunner.resolved_program}
-              </p>
-            )}
-
-            <p className="mt-2.5 text-xs leading-relaxed text-slate-400">
-              {activeToolchainGuide.note}
-            </p>
-
-            <div className="mt-4 space-y-2.5 text-xs">
-              {(
-                [
-                  ["Ubuntu / Debian", activeToolchainGuide.ubuntu],
-                  ["Arch Linux", activeToolchainGuide.arch],
-                  ["Fedora / RHEL", activeToolchainGuide.fedora],
-                  ...(activeToolchainGuide.official
-                    ? [["官方脚本 / 下载", activeToolchainGuide.official] as const]
-                    : []),
-                ] as const
-              ).map(([distro, cmd]) => (
-                <div
-                  key={distro}
-                  className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5"
-                >
-                  <div className="mb-1 flex items-center justify-between text-[11px] text-slate-400">
-                    <span>{distro}</span>
-                    <button
-                      type="button"
-                      onClick={() => void copyCommand(cmd)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-400 hover:bg-slate-800"
-                    >
-                      {copiedCmd === cmd ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-400" />
-                          <span className="text-emerald-300">已复制</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>复制</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <code className="block break-all font-mono text-[11px] text-slate-200">
-                    {cmd}
-                  </code>
-                </div>
-              ))}
-            </div>
-
-            <div className="mt-4 flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => {
-                  void fetchRunners().then(setRunners);
-                  showToast("已重新探测本机工具链");
-                }}
-                className="rounded-md border border-slate-700 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                重新探测 PATH
-              </button>
-              <button
-                type="button"
-                onClick={() => setToolchainModalLang(null)}
-                className="rounded-md bg-sky-500/20 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Shortcuts / About Modal */}
-      {modal && (
-        <div
-          className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
-          onClick={() => setModal(null)}
-        >
-          <div
-            className="docrun-popover max-h-[86dvh] w-full max-w-md overflow-y-auto rounded-xl border border-slate-700/80 p-4 sm:p-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {modal === "shortcuts" ? (
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-slate-100">
-                  快捷键一览
-                </h3>
-                <div className="space-y-1.5 text-xs">
-                  {[
-                    ["Ctrl+K / Ctrl+P", "全局命令面板与全文搜索"],
-                    ["Ctrl+F", "当前笔记内查找与替换"],
-                    ["Ctrl+N", "新建笔记"],
-                    ["Ctrl+O", "打开本地笔记库"],
-                    ["Ctrl+S", "立即保存当前笔记"],
-                    ["Ctrl+/", "切换渲染 / 纯源码模式"],
-                    ["Ctrl+B", "显示 / 隐藏左侧边栏"],
-                    ["Ctrl+\\", "显示 / 隐藏右侧阅读器"],
-                    ["Ctrl+Enter", "在代码块内运行当前代码"],
-                    ["Ctrl+Shift+E", "文本清洗、排序去重与批量正则替换"],
-                    ["Ctrl+Shift+G", "表格数据单元格编辑"],
-                    ["Ctrl+Shift+L", "超大文件流式查看与拆分合并"],
-                    ["Ctrl+Shift+D", "文档同步对比与逐块合并"],
-                    ["Ctrl+Shift+M", "自动化宏脚本工作室"],
-                    ["Alt+拖动 / Ctrl+D", "源码区列块选择与多光标编辑"],
-                    ["Ctrl+F2 / F2", "源码区切换行书签 / 跳转下一书签"],
-                    ["Ctrl+滚轮 / Ctrl+= / - / 0", "放大 / 缩小 / 重置全局界面缩放"],
-                    ["/", "在正文唤起快捷插入块菜单"],
-                    ["[[", "在正文唤起双向链接自动补全"],
-                  ].map(([k, desc]) => (
-                    <div
-                      key={k}
-                      className="flex items-center justify-between rounded-md bg-slate-950/60 px-3 py-1.5"
-                    >
-                      <span className="text-slate-300">{desc}</span>
-                      <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
-                        {k}
-                      </kbd>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3 text-xs text-slate-300">
-                <h3 className="text-base font-semibold text-slate-100">
-                  DocRun{" "}
-                  <span className="font-mono text-xs font-normal text-sky-400">
-                    v{status?.version ?? "0.1.0"}
-                  </span>
-                </h3>
-                <p className="leading-relaxed text-slate-400">
-                  本地优先的跨端 Markdown 笔记 × 沉浸阅读空间 × 多语言本地沙箱（
-                  <span className="text-sky-300">docrun.ink</span>）。
-                </p>
-                {status && (
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 font-mono text-[11px] text-slate-300">
-                    <div>平台: {status.sandbox.platform}</div>
-                    <div>沙箱后端: {status.sandbox.backend}</div>
-                    <div>
-                      隔离能力: 文件系统{" "}
-                      {status.sandbox.fs_isolation ? "✓" : "✗"} · 断网隔离{" "}
-                      {status.sandbox.net_isolation ? "✓" : "✗"}
-                    </div>
-                    {status.sandbox.note && (
-                      <div className="mt-1 text-slate-400">
-                        {status.sandbox.note}
-                      </div>
-                    )}
-                  </div>
-                )}
-                <UpdateCheckCard
-                  initialInfo={availableUpdate}
-                  onShowToast={showToast}
-                />
-              </div>
-            )}
-            <div className="mt-4 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="rounded-md bg-sky-500/20 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Toolchain Install Guide & Shortcuts / About Modals */}
+      <HelpAndToolchainModals
+        activeToolchainGuide={activeToolchainGuide}
+        activeToolchainRunner={activeToolchainRunner}
+        copiedCmd={copiedCmd}
+        onCopyCommand={(cmd) => void copyCommand(cmd)}
+        onRefreshRunners={setRunners}
+        onCloseToolchain={() => setToolchainModalLang(null)}
+        modal={modal}
+        onCloseModal={() => setModal(null)}
+        status={status}
+        availableUpdate={availableUpdate}
+        onShowToast={showToast}
+      />
 
       {/* Auto-Detected New Release Update Modal */}
       <UpdateAvailableModal

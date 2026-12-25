@@ -141,6 +141,11 @@ pub fn should_sync_rel_path(rel: &str, sync_ebook_files: bool) -> bool {
             || (!rest.contains('/') && (rest.ends_with(".html") || rest.ends_with(".highlights.json")));
     }
 
+    // FSRS flashcard deck & review schedule (synced across desktop, mobile & DocRun Ink)
+    if rel == ".docrun/srs_cards.json" {
+        return true;
+    }
+
     // Custom language runners
     if rel.starts_with(".docrun/runners/") && rel.ends_with(".toml") {
         return true;
@@ -312,7 +317,66 @@ pub fn merge_docrun_metadata_json(
     if rel.starts_with(".docrun/reader/") && rel.ends_with(".highlights.json") {
         return merge_article_highlights_json(local_bytes, remote_bytes);
     }
+    if rel == ".docrun/srs_cards.json" {
+        return merge_srs_cards_json(local_bytes, remote_bytes);
+    }
     None
+}
+
+fn merge_srs_cards_json(local_bytes: &[u8], remote_bytes: &[u8]) -> Option<Vec<u8>> {
+    let local: serde_json::Value = serde_json::from_slice(local_bytes).ok()?;
+    let remote: serde_json::Value = serde_json::from_slice(remote_bytes).ok()?;
+    let l_cards = local.get("cards")?.as_array()?;
+    let r_cards = remote.get("cards")?.as_array()?;
+
+    let mut card_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for card in l_cards.iter().chain(r_cards.iter()) {
+        let Some(id) = card.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let new_upd = card
+            .get("updatedAt")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let new_reps = card.get("reps").and_then(|v| v.as_u64()).unwrap_or(0);
+        match card_map.get(id) {
+            Some(existing) => {
+                let old_upd = existing
+                    .get("updatedAt")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let old_reps = existing.get("reps").and_then(|v| v.as_u64()).unwrap_or(0);
+                if (new_upd, new_reps) > (old_upd, old_reps) {
+                    card_map.insert(id.to_string(), card.clone());
+                }
+            }
+            None => {
+                card_map.insert(id.to_string(), card.clone());
+            }
+        }
+    }
+
+    let mut daily_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for root in [&local, &remote] {
+        if let Some(obj) = root.get("dailyReviews").and_then(|v| v.as_object()) {
+            for (day, cnt) in obj {
+                if let Some(n) = cnt.as_u64() {
+                    let entry = daily_counts.entry(day.clone()).or_insert(0);
+                    if n > *entry {
+                        *entry = n;
+                    }
+                }
+            }
+        }
+    }
+
+    let cards: Vec<serde_json::Value> = card_map.into_values().collect();
+    let merged = serde_json::json!({
+        "version": 1,
+        "cards": cards,
+        "dailyReviews": daily_counts,
+    });
+    serde_json::to_vec_pretty(&merged).ok()
 }
 
 fn norm_url_key(url: &str) -> String {
@@ -939,6 +1003,7 @@ mod tests {
         assert!(should_sync_rel_path("notes/rust/async.md", false));
         assert!(should_sync_rel_path("assets/diagram.png", false));
         assert!(should_sync_rel_path(".docrun/runners/lua.toml", false));
+        assert!(should_sync_rel_path(".docrun/srs_cards.json", false));
 
         // Actual RSS, saved web articles & highlights paths
         assert!(should_sync_rel_path(".docrun/reader/rss_feeds.json", false));
@@ -1264,6 +1329,705 @@ mod tests {
         // Missing passphrase rejects encrypted payload cleanly
         assert!(decrypt_remote_bytes_opt(None, &ct).is_err());
         assert_eq!(decrypt_remote_bytes_opt(None, b"plain").unwrap(), b"plain");
+    }
+
+    #[test]
+    fn test_three_way_decision_exhaustive_matrix() {
+        for has_local in [false, true] {
+            for has_remote in [false, true] {
+                for has_prev in [false, true] {
+                    for local_changed in [false, true] {
+                        for remote_changed in [false, true] {
+                            for guard_wipe in [false, true] {
+                                let act = decide_three_way_action(
+                                    has_local,
+                                    has_remote,
+                                    has_prev,
+                                    local_changed,
+                                    remote_changed,
+                                    guard_wipe,
+                                );
+
+                                // Invariant 1: wipe guard MUST NEVER delete local files
+                                if guard_wipe {
+                                    assert_ne!(
+                                        act,
+                                        ThreeWayAction::DeleteLocal,
+                                        "wipe guard violated for ({has_local},{has_remote},{has_prev},{local_changed},{remote_changed})"
+                                    );
+                                }
+                                // Invariant 2: a locally modified file MUST NEVER be deleted locally
+                                if has_local && local_changed {
+                                    assert_ne!(act, ThreeWayAction::DeleteLocal);
+                                }
+                                // Invariant 3: a remotely modified file MUST NEVER be deleted remotely
+                                if has_remote && remote_changed {
+                                    assert_ne!(act, ThreeWayAction::DeleteRemote);
+                                }
+                                // Invariant 4: missing on both sides or unchanged on both sides -> Skip
+                                if (!has_local && !has_remote)
+                                    || (has_local && has_remote && !local_changed && !remote_changed)
+                                {
+                                    assert_eq!(act, ThreeWayAction::Skip);
+                                }
+                                // Invariant 5: brand-new file (no prev) MUST NEVER delete either side
+                                if !has_prev {
+                                    assert_ne!(act, ThreeWayAction::DeleteLocal);
+                                    assert_ne!(act, ThreeWayAction::DeleteRemote);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_remote_wipe_guard_and_book_orphan_download_guard() {
+        // Remote wipe guard requires remote_count == 0, prev >= 3, and ALL prev files still present locally
+        assert!(!should_guard_remote_wipe(0, 0, 0));
+        assert!(!should_guard_remote_wipe(0, 1, 1));
+        assert!(!should_guard_remote_wipe(0, 2, 2));
+        assert!(should_guard_remote_wipe(0, 3, 3));
+        assert!(should_guard_remote_wipe(0, 50, 50));
+        assert!(!should_guard_remote_wipe(0, 50, 49));
+        assert!(!should_guard_remote_wipe(1, 50, 50));
+
+        // Book orphan download guard when `sync_ebook_files == false`
+        let dir = std::env::temp_dir().join(format!(
+            "docrun-sync-book-guard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join(".docrun/books/installed-book")).unwrap();
+        fs::write(
+            dir.join(".docrun/books/installed-book/manifest.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        assert!(should_download_book_rel_path(&dir, "notes/a.md", false));
+        assert!(should_download_book_rel_path(
+            &dir,
+            ".docrun/books/installed-book/progress.json",
+            false
+        ));
+        assert!(!should_download_book_rel_path(
+            &dir,
+            ".docrun/books/missing-book/progress.json",
+            false
+        ));
+        assert!(!should_download_book_rel_path(
+            &dir,
+            ".docrun/books/missing-book/annotations.json",
+            false
+        ));
+        assert!(should_download_book_rel_path(
+            &dir,
+            ".docrun/books/missing-book/progress.json",
+            true
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_smart_json_merge_annotations_articles_highlights_and_malformed() {
+        // 1. Ebook annotations & bookmarks merge (commutativity + note upgrade + idempotence)
+        let ann_a = EbookAnnotationsState {
+            bookmarks: vec![EbookBookmark {
+                id: "bm-1".into(),
+                book_id: "b1".into(),
+                chapter_index: 1,
+                chapter_title: "Ch 1".into(),
+                progress: 0.25,
+                excerpt: "opening".into(),
+                created_at_unix: 100,
+            }],
+            annotations: vec![
+                EbookAnnotation {
+                    id: "an-1".into(),
+                    book_id: "b1".into(),
+                    chapter_index: 1,
+                    chapter_title: "Ch 1".into(),
+                    quote: "important line".into(),
+                    note: "".into(),
+                    color: "amber".into(),
+                    created_at_unix: 100,
+                },
+                EbookAnnotation {
+                    id: "an-local".into(),
+                    book_id: "b1".into(),
+                    chapter_index: 2,
+                    chapter_title: "Ch 2".into(),
+                    quote: "local quote".into(),
+                    note: "local note".into(),
+                    color: "sky".into(),
+                    created_at_unix: 120,
+                },
+            ],
+        };
+        let ann_b = EbookAnnotationsState {
+            bookmarks: vec![EbookBookmark {
+                id: "bm-2".into(),
+                book_id: "b1".into(),
+                chapter_index: 3,
+                chapter_title: "Ch 3".into(),
+                progress: 0.8,
+                excerpt: "ending".into(),
+                created_at_unix: 200,
+            }],
+            annotations: vec![
+                EbookAnnotation {
+                    id: "an-1".into(),
+                    book_id: "b1".into(),
+                    chapter_index: 1,
+                    chapter_title: "Ch 1".into(),
+                    quote: "important line".into(),
+                    note: "added note on device B".into(),
+                    color: "amber".into(),
+                    created_at_unix: 100,
+                },
+                EbookAnnotation {
+                    id: "an-remote".into(),
+                    book_id: "b1".into(),
+                    chapter_index: 4,
+                    chapter_title: "Ch 4".into(),
+                    quote: "remote quote".into(),
+                    note: "remote note".into(),
+                    color: "rose".into(),
+                    created_at_unix: 150,
+                },
+            ],
+        };
+        let ba = serde_json::to_vec(&ann_a).unwrap();
+        let bb = serde_json::to_vec(&ann_b).unwrap();
+        let m_ab = merge_docrun_metadata_json(".docrun/books/b1/annotations.json", &ba, &bb).unwrap();
+        let m_ba = merge_docrun_metadata_json(".docrun/books/b1/annotations.json", &bb, &ba).unwrap();
+        assert_eq!(m_ab, m_ba, "annotations merge must be commutative");
+        let m_idem = merge_docrun_metadata_json(".docrun/books/b1/annotations.json", &m_ab, &m_ab).unwrap();
+        assert_eq!(m_ab, m_idem, "annotations merge must be idempotent");
+        let parsed: EbookAnnotationsState = serde_json::from_slice(&m_ab).unwrap();
+        assert_eq!(parsed.bookmarks.len(), 2);
+        assert_eq!(parsed.annotations.len(), 3);
+        let upgraded = parsed.annotations.iter().find(|a| a.id == "an-1").unwrap();
+        assert_eq!(upgraded.note, "added note on device B");
+
+        // 2. Saved articles merge
+        let arts_a = vec![SavedArticle {
+            id: "art-1".into(),
+            source_url: "https://example.com/1".into(),
+            title: "Old Title".into(),
+            byline: None,
+            site_name: Some("Ex".into()),
+            saved_at_unix: 100,
+            html_rel_path: "art-1.html".into(),
+        }];
+        let arts_b = vec![
+            SavedArticle {
+                id: "art-1".into(),
+                source_url: "https://example.com/1".into(),
+                title: "Updated Title".into(),
+                byline: Some("Author".into()),
+                site_name: Some("Ex".into()),
+                saved_at_unix: 200,
+                html_rel_path: "art-1.html".into(),
+            },
+            SavedArticle {
+                id: "art-2".into(),
+                source_url: "https://example.com/2".into(),
+                title: "Second Article".into(),
+                byline: None,
+                site_name: None,
+                saved_at_unix: 150,
+                html_rel_path: "art-2.html".into(),
+            },
+        ];
+        let merged_arts_bytes = merge_docrun_metadata_json(
+            ".docrun/reader/articles.json",
+            &serde_json::to_vec(&arts_a).unwrap(),
+            &serde_json::to_vec(&arts_b).unwrap(),
+        )
+        .unwrap();
+        let merged_arts: Vec<SavedArticle> = serde_json::from_slice(&merged_arts_bytes).unwrap();
+        assert_eq!(merged_arts.len(), 2);
+        assert_eq!(merged_arts[0].title, "Updated Title");
+
+        // 3. Article highlights merge
+        let hl_a = vec![HighlightAnnotation {
+            id: "h1".into(),
+            article_id: "art-1".into(),
+            exact_quote: "quote 1".into(),
+            prefix: "".into(),
+            suffix: "".into(),
+            color: "amber".into(),
+            note: None,
+            created_at_unix: 100,
+        }];
+        let hl_b = vec![
+            HighlightAnnotation {
+                id: "h1".into(),
+                article_id: "art-1".into(),
+                exact_quote: "quote 1".into(),
+                prefix: "".into(),
+                suffix: "".into(),
+                color: "amber".into(),
+                note: Some("thoughtful note".into()),
+                created_at_unix: 100,
+            },
+            HighlightAnnotation {
+                id: "h2".into(),
+                article_id: "art-1".into(),
+                exact_quote: "quote 2".into(),
+                prefix: "".into(),
+                suffix: "".into(),
+                color: "emerald".into(),
+                note: None,
+                created_at_unix: 110,
+            },
+        ];
+        let merged_hl_bytes = merge_docrun_metadata_json(
+            ".docrun/reader/art-1.highlights.json",
+            &serde_json::to_vec(&hl_a).unwrap(),
+            &serde_json::to_vec(&hl_b).unwrap(),
+        )
+        .unwrap();
+        let merged_hl: Vec<HighlightAnnotation> = serde_json::from_slice(&merged_hl_bytes).unwrap();
+        assert_eq!(merged_hl.len(), 2);
+        assert_eq!(merged_hl[0].note.as_deref(), Some("thoughtful note"));
+
+        // 4. Malformed JSON & unknown paths safely return None
+        assert!(merge_docrun_metadata_json(".docrun/reader/rss_feeds.json", b"{bad", b"{}").is_none());
+        assert!(merge_docrun_metadata_json(".docrun/books/b1/progress.json", b"[]", b"{}").is_none());
+        assert!(merge_docrun_metadata_json("notes/ordinary.md", b"a", b"b").is_none());
+
+        // 4b. SRS flashcards merge (commutativity, newer updatedAt wins, dailyReviews max)
+        let srs_a = serde_json::json!({
+            "version": 1,
+            "cards": [
+                { "id": "c1", "front": "Q1", "back": "A1", "reps": 1, "updatedAt": 100 },
+                { "id": "c2", "front": "Q2", "back": "A2", "reps": 0, "updatedAt": 120 }
+            ],
+            "dailyReviews": { "2026-12-25": 10 }
+        });
+        let srs_b = serde_json::json!({
+            "version": 1,
+            "cards": [
+                { "id": "c1", "front": "Q1", "back": "A1", "reps": 2, "updatedAt": 200 },
+                { "id": "c3", "front": "Q3", "back": "A3", "reps": 1, "updatedAt": 150 }
+            ],
+            "dailyReviews": { "2026-12-25": 14, "2026-12-24": 8 }
+        });
+        let sa = serde_json::to_vec(&srs_a).unwrap();
+        let sb = serde_json::to_vec(&srs_b).unwrap();
+        let s_ab = merge_docrun_metadata_json(".docrun/srs_cards.json", &sa, &sb).unwrap();
+        let s_ba = merge_docrun_metadata_json(".docrun/srs_cards.json", &sb, &sa).unwrap();
+        assert_eq!(s_ab, s_ba, "SRS flashcards merge must be commutative");
+        let parsed_srs: serde_json::Value = serde_json::from_slice(&s_ab).unwrap();
+        assert_eq!(parsed_srs["cards"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed_srs["dailyReviews"]["2026-12-25"], 14);
+        assert_eq!(parsed_srs["dailyReviews"]["2026-12-24"], 8);
+
+        // 5. RSS 120-item cap always keeps starred items even when older than top 120
+        let mut many_items = Vec::new();
+        for idx in 0..135i64 {
+            many_items.push(RssItem {
+                id: format!("item-{idx}"),
+                feed_id: "feed-1".into(),
+                feed_title: "Feed".into(),
+                title: format!("Title {idx:03}"),
+                link: format!("https://example.com/{idx}"),
+                author: None,
+                published: None,
+                published_unix: 1000 + idx,
+                summary: "sum".into(),
+                content_html: None,
+                is_read: false,
+                is_starred: idx == 0 || idx == 1, // oldest 2 items are starred
+            });
+        }
+        let rss_large = RssState {
+            feeds: vec![RssFeed {
+                id: "feed-1".into(),
+                url: "https://example.com/rss".into(),
+                title: "Feed".into(),
+                site_url: None,
+                description: None,
+                category: None,
+                last_fetched_unix: 2000,
+                last_error: None,
+                unread_count: 135,
+            }],
+            items: many_items,
+        };
+        let rss_empty = RssState {
+            feeds: vec![],
+            items: vec![],
+        };
+        let merged_rss_bytes = merge_docrun_metadata_json(
+            ".docrun/reader/rss_feeds.json",
+            &serde_json::to_vec(&rss_large).unwrap(),
+            &serde_json::to_vec(&rss_empty).unwrap(),
+        )
+        .unwrap();
+        let merged_rss: RssState = serde_json::from_slice(&merged_rss_bytes).unwrap();
+        assert_eq!(merged_rss.items.len(), 122); // 120 recent + 2 old starred
+        assert!(merged_rss.items.iter().any(|i| i.link == "https://example.com/0"));
+        assert!(merged_rss.items.iter().any(|i| i.link == "https://example.com/1"));
+    }
+
+    #[test]
+    fn test_e2ee_tamper_empty_large_and_cross_api_compat() {
+        // Whitespace passphrase behaves as disabled
+        assert!(SyncCipher::new(None).is_none());
+        assert!(SyncCipher::new(Some("   ")).is_none());
+        assert_eq!(encrypt_for_sync(Some("  "), b"plain").unwrap(), b"plain");
+
+        // Empty payload roundtrip + cross-compatibility between SyncCipher and stateless helpers
+        let mut session = SyncCipher::new(Some("  secret-pass  ")).unwrap();
+        let ct_empty = session.encrypt(b"").unwrap();
+        assert!(is_e2ee_payload(&ct_empty));
+        assert_eq!(decrypt_from_sync(Some("secret-pass"), &ct_empty).unwrap(), b"");
+
+        // Stateless encrypt -> SyncCipher decrypt with large 256 KB binary payload
+        let large_plain: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let ct1 = encrypt_for_sync(Some("secret-pass"), &large_plain).unwrap();
+        let ct2 = encrypt_for_sync(Some("secret-pass"), &large_plain).unwrap();
+        assert_ne!(ct1, ct2, "fresh random nonce per encryption must produce distinct ciphertexts");
+        assert_eq!(session.decrypt(&ct1).unwrap(), large_plain);
+        assert_eq!(decrypt_from_sync(Some("secret-pass"), &ct2).unwrap(), large_plain);
+
+        // 1-bit flip in salt, nonce, ciphertext, or GCM auth tag MUST fail decryption
+        for flip_pos in [16usize, 32, 44, ct1.len() / 2, ct1.len() - 1] {
+            let mut tampered = ct1.clone();
+            tampered[flip_pos] ^= 0x01;
+            assert!(
+                decrypt_from_sync(Some("secret-pass"), &tampered).is_err(),
+                "bit flip at byte {flip_pos} must be rejected"
+            );
+            assert!(
+                session.decrypt(&tampered).is_err(),
+                "SyncCipher must reject bit flip at byte {flip_pos}"
+            );
+        }
+
+        // Truncated header / payload below minimum E2EE frame length never panics
+        let truncated = &ct1[..44 + 15];
+        assert!(!is_e2ee_payload(truncated));
+        assert_eq!(decrypt_from_sync(Some("secret-pass"), truncated).unwrap(), truncated);
+    }
+
+    #[test]
+    fn test_safe_delete_preserves_protected_roots_and_handles_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "docrun-sync-protected-del-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join(".docrun/books/book-x")).unwrap();
+        fs::write(dir.join("assets/only.png"), b"png").unwrap();
+        fs::write(dir.join(".docrun/books/book-x/progress.json"), b"{}").unwrap();
+
+        // Missing path returns Ok(false)
+        assert!(!safe_delete_local_synced_file(&dir, "does/not/exist.md").unwrap());
+
+        // Asset deletion removes file directly and keeps protected `assets/` root
+        assert!(safe_delete_local_synced_file(&dir, "assets/only.png").unwrap());
+        assert!(!dir.join("assets/only.png").exists());
+        assert!(dir.join("assets").is_dir());
+
+        // Book file deletion prunes empty `book-x/` but keeps protected `.docrun/books/`
+        assert!(
+            safe_delete_local_synced_file(&dir, ".docrun/books/book-x/progress.json").unwrap()
+        );
+        assert!(!dir.join(".docrun/books/book-x").exists());
+        assert!(dir.join(".docrun/books").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_device_three_way_sync_convergence_simulation() {
+        #[derive(Clone)]
+        struct RemoteEntry {
+            bytes: Vec<u8>, // encrypted when E2EE enabled
+            mtime: u64,
+        }
+        #[derive(Clone, Default)]
+        struct DeviceState {
+            prev: HashMap<String, (Vec<u8>, u64)>, // rel -> (plaintext_hash_or_bytes, mtime)
+        }
+
+        fn scan_local(root: &Path) -> BTreeMap<String, (Vec<u8>, u64)> {
+            let mut out = BTreeMap::new();
+            fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, (Vec<u8>, u64)>) {
+                let Ok(rd) = fs::read_dir(cur) else { return };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if path.is_dir() {
+                        walk(base, &path, out);
+                    } else if path.is_file() && should_sync_rel_path(&rel, false) {
+                        let bytes = fs::read(&path).unwrap();
+                        let mtime = fs::metadata(&path)
+                            .unwrap()
+                            .modified()
+                            .unwrap()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        out.insert(rel, (bytes, mtime));
+                    }
+                }
+            }
+            walk(root, root, &mut out);
+            out
+        }
+
+        fn sync_device(
+            vault: &Path,
+            state: &mut DeviceState,
+            cloud: &mut BTreeMap<String, RemoteEntry>,
+            passphrase: Option<&str>,
+            now_unix: u64,
+        ) {
+            let local_map = scan_local(vault);
+            let local_matching_prev = state
+                .prev
+                .keys()
+                .filter(|k| local_map.contains_key(*k))
+                .count();
+            let guard_wipe = should_guard_remote_wipe(
+                cloud.len(),
+                state.prev.len(),
+                local_matching_prev,
+            );
+
+            let mut all_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            all_paths.extend(local_map.keys().cloned());
+            all_paths.extend(cloud.keys().cloned());
+            all_paths.extend(state.prev.keys().cloned());
+
+            let mut next_prev = HashMap::new();
+
+            for rel in all_paths {
+                let loc = local_map.get(&rel);
+                let rem = cloud.get(&rel);
+                let prev = state.prev.get(&rel);
+
+                let local_changed = match (loc, prev) {
+                    (Some((lb, _)), Some((pb, _))) => lb != pb,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                let rem_plain = rem.map(|r| decrypt_from_sync(passphrase, &r.bytes).unwrap());
+                let remote_changed = match (&rem_plain, prev) {
+                    (Some(rb), Some((pb, _))) => rb != pb,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+
+                match decide_three_way_action(
+                    loc.is_some(),
+                    rem.is_some(),
+                    prev.is_some(),
+                    local_changed,
+                    remote_changed,
+                    guard_wipe,
+                ) {
+                    ThreeWayAction::Skip => {
+                        if let Some((lb, lm)) = loc {
+                            next_prev.insert(rel, (lb.clone(), *lm));
+                        }
+                    }
+                    ThreeWayAction::UploadLocal => {
+                        let (lb, lm) = loc.unwrap();
+                        let ct = encrypt_for_sync(passphrase, lb).unwrap();
+                        cloud.insert(rel.clone(), RemoteEntry { bytes: ct, mtime: *lm });
+                        next_prev.insert(rel, (lb.clone(), *lm));
+                    }
+                    ThreeWayAction::DownloadRemote => {
+                        let rb = rem_plain.unwrap();
+                        let rm = rem.unwrap().mtime;
+                        let target = vault.join(&rel);
+                        if let Some(p) = target.parent() {
+                            fs::create_dir_all(p).unwrap();
+                        }
+                        fs::write(&target, &rb).unwrap();
+                        let actual_m = set_file_mtime_unix(&target, rm);
+                        next_prev.insert(rel, (rb, actual_m));
+                    }
+                    ThreeWayAction::DeleteLocal => {
+                        safe_delete_local_synced_file(vault, &rel).unwrap();
+                    }
+                    ThreeWayAction::DeleteRemote => {
+                        cloud.remove(&rel);
+                    }
+                    ThreeWayAction::ResolveDiverged => {
+                        let (lb, lm) = loc.unwrap();
+                        let rb = rem_plain.unwrap();
+                        let rm = rem.unwrap().mtime;
+                        if let Some(merged) = merge_docrun_metadata_json(&rel, lb, &rb) {
+                            let target = vault.join(&rel);
+                            fs::write(&target, &merged).unwrap();
+                            let m = set_file_mtime_unix(&target, now_unix);
+                            let ct = encrypt_for_sync(passphrase, &merged).unwrap();
+                            cloud.insert(rel.clone(), RemoteEntry { bytes: ct, mtime: m });
+                            next_prev.insert(rel, (merged, m));
+                        } else if decide_timestamp_winner(*lm, rm) == TimestampWinner::Remote {
+                            archive_overwritten_markdown(vault, &rel, lb);
+                            let target = vault.join(&rel);
+                            fs::write(&target, &rb).unwrap();
+                            let actual_m = set_file_mtime_unix(&target, rm);
+                            next_prev.insert(rel, (rb, actual_m));
+                        } else {
+                            let ct = encrypt_for_sync(passphrase, lb).unwrap();
+                            cloud.insert(rel.clone(), RemoteEntry { bytes: ct, mtime: *lm });
+                            next_prev.insert(rel, (lb.clone(), *lm));
+                        }
+                    }
+                }
+            }
+            state.prev = next_prev;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "docrun-sync-sim-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dev_a = base.join("device-a");
+        let dev_b = base.join("device-b");
+        fs::create_dir_all(&dev_a).unwrap();
+        fs::create_dir_all(&dev_b).unwrap();
+
+        let pass = Some("vault-e2ee-key-2026");
+        let mut cloud: BTreeMap<String, RemoteEntry> = BTreeMap::new();
+        let mut state_a = DeviceState::default();
+        let mut state_b = DeviceState::default();
+
+        // Round 1: Device A creates 4 notes + ebook progress -> sync A -> sync B
+        for (name, body) in [
+            ("shared.md", "# Shared v1"),
+            ("obsolete.md", "# Will Be Deleted"),
+            ("resurrect.md", "# Initial"),
+            ("keep.md", "# Keep Forever"),
+        ] {
+            let p = dev_a.join(name);
+            fs::write(&p, body).unwrap();
+            set_file_mtime_unix(&p, 1_700_000_100);
+        }
+        fs::create_dir_all(dev_a.join(".docrun/books/b1")).unwrap();
+        fs::write(
+            dev_a.join(".docrun/books/b1/progress.json"),
+            serde_json::to_vec(&EbookProgressState {
+                book_id: "b1".into(),
+                current_chapter: 1,
+                current_progress: 0.2,
+                last_read_unix: 100,
+                reading_secs: 300,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        set_file_mtime_unix(&dev_a.join(".docrun/books/b1/progress.json"), 1_700_000_100);
+
+        sync_device(&dev_a, &mut state_a, &mut cloud, pass, 1_700_000_100);
+        // Verify cloud payloads are encrypted on the wire
+        assert!(is_e2ee_payload(&cloud.get("shared.md").unwrap().bytes));
+        sync_device(&dev_b, &mut state_b, &mut cloud, pass, 1_700_000_105);
+        assert_eq!(fs::read_to_string(dev_b.join("shared.md")).unwrap(), "# Shared v1");
+
+        // Round 2: Concurrent divergent edit on `shared.md` (B newer) & `progress.json`
+        fs::write(dev_a.join("shared.md"), "# Shared from A (older)").unwrap();
+        set_file_mtime_unix(&dev_a.join("shared.md"), 1_700_000_200);
+        fs::write(dev_b.join("shared.md"), "# Shared from B (newer)").unwrap();
+        set_file_mtime_unix(&dev_b.join("shared.md"), 1_700_000_250);
+
+        fs::write(
+            dev_a.join(".docrun/books/b1/progress.json"),
+            serde_json::to_vec(&EbookProgressState {
+                book_id: "b1".into(),
+                current_chapter: 2,
+                current_progress: 0.5,
+                last_read_unix: 200,
+                reading_secs: 900,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        set_file_mtime_unix(&dev_a.join(".docrun/books/b1/progress.json"), 1_700_000_200);
+        fs::write(
+            dev_b.join(".docrun/books/b1/progress.json"),
+            serde_json::to_vec(&EbookProgressState {
+                book_id: "b1".into(),
+                current_chapter: 3,
+                current_progress: 0.8,
+                last_read_unix: 260,
+                reading_secs: 600,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        set_file_mtime_unix(&dev_b.join(".docrun/books/b1/progress.json"), 1_700_000_260);
+
+        sync_device(&dev_b, &mut state_b, &mut cloud, pass, 1_700_000_270);
+        sync_device(&dev_a, &mut state_a, &mut cloud, pass, 1_700_000_280);
+        sync_device(&dev_b, &mut state_b, &mut cloud, pass, 1_700_000_290);
+
+        assert_eq!(
+            fs::read_to_string(dev_a.join("shared.md")).unwrap(),
+            "# Shared from B (newer)"
+        );
+        // Device A's superseded edit MUST be safely archived in local version history
+        let hist_a = list_note_history(&dev_a, "shared.md").unwrap();
+        assert!(!hist_a.is_empty());
+        assert!(hist_a[0].preview.contains("Shared from A"));
+        // Merged progress retains B's newer chapter 3 AND A's max reading_secs 900 on both devices
+        let pa: EbookProgressState =
+            serde_json::from_slice(&fs::read(dev_a.join(".docrun/books/b1/progress.json")).unwrap())
+                .unwrap();
+        let pb: EbookProgressState =
+            serde_json::from_slice(&fs::read(dev_b.join(".docrun/books/b1/progress.json")).unwrap())
+                .unwrap();
+        assert_eq!(pa.current_chapter, 3);
+        assert_eq!(pa.reading_secs, 900);
+        assert_eq!(pb.current_chapter, 3);
+        assert_eq!(pb.reading_secs, 900);
+
+        // Round 3: Delete propagation (`obsolete.md` deleted on A -> moved to trash on B)
+        fs::remove_file(dev_a.join("obsolete.md")).unwrap();
+        sync_device(&dev_a, &mut state_a, &mut cloud, pass, 1_700_000_300);
+        assert!(!cloud.contains_key("obsolete.md"));
+        sync_device(&dev_b, &mut state_b, &mut cloud, pass, 1_700_000_310);
+        assert!(!dev_b.join("obsolete.md").exists());
+        assert!(docrun_vault::list_trash_items(&dev_b)
+            .unwrap()
+            .iter()
+            .any(|t| t.original_rel_path == "obsolete.md"));
+
+        // Round 4: Delete vs Edit conflict (`resurrect.md` deleted on A, edited on B -> edit wins)
+        fs::remove_file(dev_a.join("resurrect.md")).unwrap();
+        fs::write(dev_b.join("resurrect.md"), "# Saved by B").unwrap();
+        set_file_mtime_unix(&dev_b.join("resurrect.md"), 1_700_000_400);
+        sync_device(&dev_b, &mut state_b, &mut cloud, pass, 1_700_000_410);
+        sync_device(&dev_a, &mut state_a, &mut cloud, pass, 1_700_000_420);
+        assert_eq!(
+            fs::read_to_string(dev_a.join("resurrect.md")).unwrap(),
+            "# Saved by B"
+        );
+
+        // Round 5: Sudden remote wipe (cloud becomes empty) -> wipe guard protects Device A & re-uploads
+        cloud.clear();
+        sync_device(&dev_a, &mut state_a, &mut cloud, pass, 1_700_000_500);
+        assert!(dev_a.join("keep.md").is_file());
+        assert!(dev_a.join("shared.md").is_file());
+        assert!(cloud.contains_key("keep.md"));
+        assert!(cloud.contains_key("shared.md"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
