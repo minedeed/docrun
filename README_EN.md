@@ -2,16 +2,21 @@
 
 [中文说明](README.md) · [Architecture](ARCHITECTURE.md) · [Security Model](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Custom Runners](docs/RUNNERS.md)
 
-**Local-first cross-platform programming notebook, immersive reader, and isolated multi-language sandbox — with E-Ink (`DocRun Ink`), FSRS flashcards, and a built-in local MCP Server.**
+**Local-first cross-platform programming notebook, Codex-style AI coding workbench, immersive reader, and isolated multi-language sandbox — with E-Ink (`DocRun Ink`), FSRS flashcards, and a built-in local MCP Server.**
 
-> **Core Loop**: Read web tutorials, RSS feeds, or native EPUB/AZW3/PDF books → edit and safely run tutorial code snippets inline inside an offline sandbox → highlight, annotate, and clip into standard `.md` notes → retain knowledge via FSRS spaced repetition, backlink graph, full-text search, and local AI/MCP workflows.
+> **Core Loop**: Read web tutorials, RSS feeds, or native EPUB/AZW3/PDF books → edit and safely run tutorial code snippets inline inside an offline sandbox → highlight, annotate, and export portable `.md` notes (with automatic Base64 image inlining) → switch into **AI Workbench Mode** (`Ctrl+Shift+A`) to run concurrent Antigravity CLI agents across local projects with context-forking split panes, independent desktop floating chat windows, and live Git Diff review.
 
 ---
 
 ## Key Features
 
+- **Codex-Style Local AI Workbench (Antigravity CLI / Extensible ACP)**:
+  - **One-Click Mode Switch & Persistent Memory**: Toggle between Notes and AI Workbench via the top-left DocRun icon or `Ctrl+Shift+A`; manage unlimited nested project folders, per-project persistent memory, and restart-safe session continuity.
+  - **Context-Forking Split Panes & Recursive Branch Tree**: Splitting right or down forks a brand-new independent conversation branch inheriting full prior history and memory on its own concurrent CLI process, organized as a recursive branch tree in the sidebar.
+  - **Detached Native Floating Windows, Classic QQ Multi-Tab Merge & System Tray**: Pop out any chat into a true OS-level independent desktop window (with Always-on-Top pin & drag-back docking); drag one floating window onto another to merge into a classic QQ left-vertical session bar and tear tabs back out anytime; closing the main window hides to the system tray while keeping desktop floating windows alive.
+  - **Git Worktree Isolation, Full-Auto Approval & Editorial Stream UX**: Built-in unified Git Diff review & single-file revert, Worktree creation and one-click merge back to main, live Full-Auto / Manual approval toggle, `@file` & `@笔记` (Vault note) context mentions, `/` slash commands, editorial typography, single-row collapsed tool activity pills, and 60fps smooth streaming animations (auto-disabled on E-Ink).
 - **100% Standard Local Markdown & 3-Way Encrypted Cloud Sync**:
-  - Clean CommonMark + GFM `.md` files stored directly on disk with zero vendor lock-in; automatic vault-wide `[[wikilink]]` rewriting on rename/move, drag-and-drop folder tree, version history, recycle bin, and orphan image/asset cleanup.
+  - Clean CommonMark + GFM `.md` files stored directly on disk with zero vendor lock-in (exporting `.md` / `.html` automatically inlines local Vault images as self-contained **Base64 Data URIs**); automatic vault-wide `[[wikilink]]` rewriting on rename/move, drag-and-drop folder tree, version history, recycle bin, and orphan image/asset cleanup.
   - 3-way bidirectional sync & multi-destination backup for **WebDAV**, **S3 / Cloudflare R2 / OSS / MinIO**, **Baidu Netdisk OpenAPI**, and **Git**, featuring remote wipe protection, smart JSON merge for reading progress/highlights/RSS/FSRS decks, visual diff merge, local AES-256-GCM secret storage, and optional **End-to-End Encryption (E2EE, `DOCRUN_E2EE_V1`)**.
 - **Dual-Mode Editor, Rich Sandbox Outputs & BYOK AI**:
   - Lossless switching (`Ctrl+/`) between WYSIWYG (TipTap) and raw source (CodeMirror 6), with `/` slash blocks, `[[` wikilink autocomplete, KaTeX math, lazy Mermaid diagrams, YAML Frontmatter, Callouts, and footnotes.

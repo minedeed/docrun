@@ -1,0 +1,498 @@
+import { invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { isMobilePlatform, isTauriRuntime } from "./transport";
+import type {
+  AcpConfigOption,
+  AcpEvent,
+  AcpModeInfo,
+  AcpModelInfo,
+  AcpPromptResult,
+} from "./acp";
+
+export const AI_WORKBENCH_EVENT_NAME = "ai-workbench://event";
+
+export type AgentProviderKind =
+  | "antigravity"
+  | "custom_acp"
+  | "codex"
+  | "claude";
+
+export interface AgentProviderInfo {
+  id: AgentProviderKind;
+  name: string;
+  protocol: string;
+  available: boolean;
+  supported_now: boolean;
+  binary_path: string | null;
+  description: string;
+}
+
+export interface WorkbenchThreadStatus {
+  thread_id: string;
+  provider: AgentProviderKind;
+  connected: boolean;
+  session_id: string | null;
+  binary_path: string | null;
+  agent_name: string | null;
+  agent_version: string | null;
+  tier_name: string | null;
+  cwd: string | null;
+  sandbox: boolean;
+  auto_approve: boolean;
+  config_options: AcpConfigOption[];
+  modes: AcpModeInfo[];
+  current_mode_id: string | null;
+  models: AcpModelInfo[];
+  current_model_id: string | null;
+}
+
+export interface AiWorkbenchEvent {
+  thread_id: string;
+  event: AcpEvent;
+}
+
+export interface WorkspaceInfo {
+  path: string;
+  name: string;
+  exists: boolean;
+  is_git_repo: boolean;
+  git_root: string | null;
+  branch: string | null;
+  dirty_count: number;
+}
+
+export interface WorktreeCreateResult {
+  worktree_path: string;
+  branch_name: string;
+  base_branch: string | null;
+}
+
+export interface WorktreeMergeResult {
+  merged_branch: string;
+  target_branch: string;
+  auto_committed: boolean;
+  cleaned_up: boolean;
+  summary: string;
+}
+
+export interface GitChangeEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+  untracked: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitChangesSnapshot {
+  is_git_repo: boolean;
+  branch: string | null;
+  files: GitChangeEntry[];
+  total_additions: number;
+  total_deletions: number;
+}
+
+export interface ProjectFileEntry {
+  rel_path: string;
+  name: string;
+  ext: string;
+}
+
+export function isAiWorkbenchDesktopSupported(): boolean {
+  return isTauriRuntime() && !isMobilePlatform();
+}
+
+export async function aiWbListProviders(
+  customBinary?: string
+): Promise<AgentProviderInfo[]> {
+  if (!isAiWorkbenchDesktopSupported()) return [];
+  return invoke<AgentProviderInfo[]>("ai_wb_list_providers", {
+    customBinary: customBinary?.trim() ? customBinary.trim() : null,
+  });
+}
+
+export async function aiWbInspectWorkspace(path: string): Promise<WorkspaceInfo> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    return {
+      path,
+      name: path.split(/[\\/]/).filter(Boolean).pop() || path,
+      exists: false,
+      is_git_repo: false,
+      git_root: null,
+      branch: null,
+      dirty_count: 0,
+    };
+  }
+  return invoke<WorkspaceInfo>("ai_wb_inspect_workspace", { path });
+}
+
+export async function aiWbThreadStatus(
+  threadId: string,
+  provider?: AgentProviderKind
+): Promise<WorkbenchThreadStatus> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    return {
+      thread_id: threadId,
+      provider: provider ?? "antigravity",
+      connected: false,
+      session_id: null,
+      binary_path: null,
+      agent_name: null,
+      agent_version: null,
+      tier_name: null,
+      cwd: null,
+      sandbox: false,
+      auto_approve: true,
+      config_options: [],
+      modes: [],
+      current_mode_id: null,
+      models: [],
+      current_model_id: null,
+    };
+  }
+  return invoke<WorkbenchThreadStatus>("ai_wb_thread_status", {
+    threadId,
+    provider: provider ?? "antigravity",
+  });
+}
+
+export async function aiWbConnectThread(opts: {
+  threadId: string;
+  provider: AgentProviderKind;
+  cwd: string;
+  customBinary?: string;
+  sandbox?: boolean;
+  autoApprove?: boolean;
+}): Promise<WorkbenchThreadStatus> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    throw new Error("AI 工作台模式需要桌面端本机 CLI 环境");
+  }
+  return invoke<WorkbenchThreadStatus>("ai_wb_connect_thread", {
+    threadId: opts.threadId,
+    provider: opts.provider,
+    cwd: opts.cwd,
+    customBinary: opts.customBinary?.trim() ? opts.customBinary.trim() : null,
+    sandbox: opts.sandbox ?? false,
+    autoApprove: opts.autoApprove ?? true,
+  });
+}
+
+export async function aiWbDisconnectThread(threadId: string): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_disconnect_thread", { threadId });
+}
+
+export async function aiWbSendPrompt(
+  threadId: string,
+  prompt: string
+): Promise<AcpPromptResult> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    throw new Error("AI 工作台模式仅支持桌面端");
+  }
+  return invoke<AcpPromptResult>("ai_wb_send_prompt", { threadId, prompt });
+}
+
+export async function aiWbCancelThread(threadId: string): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_cancel_thread", { threadId });
+}
+
+export async function aiWbSetConfigOption(
+  threadId: string,
+  configId: string,
+  value: string
+): Promise<AcpConfigOption[]> {
+  if (!isAiWorkbenchDesktopSupported()) return [];
+  return invoke<AcpConfigOption[]>("ai_wb_set_config_option", {
+    threadId,
+    configId,
+    value,
+  });
+}
+
+export async function aiWbSetMode(
+  threadId: string,
+  modeId: string
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_set_mode", { threadId, modeId });
+}
+
+export async function aiWbRespondPermission(
+  threadId: string,
+  requestId: string,
+  optionId?: string | null
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_respond_permission", {
+    threadId,
+    requestId,
+    optionId: optionId ?? null,
+  });
+}
+
+/** Toggle live auto-approve on an active thread. Returns true if the process was disconnected to re-enable prompts. */
+export async function aiWbSetAutoApprove(
+  threadId: string,
+  enabled: boolean
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_set_auto_approve", {
+    threadId,
+    enabled,
+  });
+}
+
+export async function aiWbCreateWorktree(opts: {
+  repoPath: string;
+  threadId: string;
+  branchHint?: string;
+}): Promise<WorktreeCreateResult> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    throw new Error("Git Worktree 隔离仅支持桌面端");
+  }
+  return invoke<WorktreeCreateResult>("ai_wb_create_worktree", {
+    repoPath: opts.repoPath,
+    threadId: opts.threadId,
+    branchHint: opts.branchHint?.trim() ? opts.branchHint.trim() : null,
+  });
+}
+
+export async function aiWbRemoveWorktree(opts: {
+  repoPath: string;
+  worktreePath: string;
+  deleteBranch?: boolean;
+  branchName?: string | null;
+}): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_remove_worktree", {
+    repoPath: opts.repoPath,
+    worktreePath: opts.worktreePath,
+    deleteBranch: opts.deleteBranch ?? false,
+    branchName: opts.branchName ?? null,
+  });
+}
+
+export async function aiWbMergeWorktree(opts: {
+  repoPath: string;
+  worktreePath: string;
+  branchName: string;
+  commitMessage?: string;
+  cleanupWorktree?: boolean;
+}): Promise<WorktreeMergeResult> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    throw new Error("Git Worktree 合并仅支持桌面端");
+  }
+  return invoke<WorktreeMergeResult>("ai_wb_merge_worktree", {
+    repoPath: opts.repoPath,
+    worktreePath: opts.worktreePath,
+    branchName: opts.branchName,
+    commitMessage: opts.commitMessage?.trim() ? opts.commitMessage.trim() : null,
+    cleanupWorktree: opts.cleanupWorktree ?? true,
+  });
+}
+
+export async function aiWbGitChanges(cwd: string): Promise<GitChangesSnapshot> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    return {
+      is_git_repo: false,
+      branch: null,
+      files: [],
+      total_additions: 0,
+      total_deletions: 0,
+    };
+  }
+  return invoke<GitChangesSnapshot>("ai_wb_git_changes", { cwd });
+}
+
+export async function aiWbGitFileDiff(
+  cwd: string,
+  relPath: string,
+  untracked = false
+): Promise<string> {
+  if (!isAiWorkbenchDesktopSupported()) return "";
+  return invoke<string>("ai_wb_git_file_diff", { cwd, relPath, untracked });
+}
+
+export async function aiWbGitRevertFile(
+  cwd: string,
+  relPath: string,
+  untracked = false
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_git_revert_file", {
+    cwd,
+    relPath,
+    untracked,
+  });
+}
+
+export async function aiWbListProjectFiles(
+  cwd: string,
+  query = "",
+  limit = 40
+): Promise<ProjectFileEntry[]> {
+  if (!isAiWorkbenchDesktopSupported()) return [];
+  return invoke<ProjectFileEntry[]>("ai_wb_list_project_files", {
+    cwd,
+    query,
+    limit,
+  });
+}
+
+export async function aiWbReadContextFile(
+  cwd: string,
+  relPath: string,
+  maxBytes = 48 * 1024
+): Promise<string> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    throw new Error("读取项目上下文文件仅支持桌面端");
+  }
+  return invoke<string>("ai_wb_read_context_file", {
+    cwd,
+    relPath,
+    maxBytes,
+  });
+}
+
+export async function aiWbLoadState(): Promise<string | null> {
+  if (!isAiWorkbenchDesktopSupported()) return null;
+  return invoke<string | null>("ai_wb_load_state");
+}
+
+export async function aiWbSaveState(jsonPayload: string): Promise<void> {
+  if (!isAiWorkbenchDesktopSupported()) return;
+  await invoke<void>("ai_wb_save_state", { jsonPayload });
+}
+
+export interface AiWorkbenchStatePatch {
+  upsertThread?: unknown;
+  floatingChats?: unknown;
+  activeThreadId?: string;
+  projectIdForMemories?: string;
+  memories?: unknown;
+}
+
+export async function aiWbPatchState(
+  patch: AiWorkbenchStatePatch
+): Promise<void> {
+  if (!isAiWorkbenchDesktopSupported()) return;
+  await invoke<void>("ai_wb_patch_state", { patch });
+}
+
+export async function aiWbOpenFloatingWindow(opts: {
+  winId: string;
+  title: string;
+  width?: number;
+  height?: number;
+  alwaysOnTop?: boolean;
+}): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_open_floating_window", {
+    winId: opts.winId,
+    title: opts.title,
+    width: opts.width ?? 540,
+    height: opts.height ?? 580,
+    alwaysOnTop: opts.alwaysOnTop ?? false,
+  });
+}
+
+export async function aiWbCloseFloatingWindow(winId: string): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_close_floating_window", { winId });
+}
+
+export async function aiWbFocusFloatingWindow(winId: string): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_focus_floating_window", { winId });
+}
+
+export async function aiWbShowMainWindow(
+  openAiMode?: boolean
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_show_main_window", {
+    openAiMode: openAiMode ?? false,
+  });
+}
+
+export async function aiWbDockThreadToMain(
+  threadId: string,
+  sourceWinId: string
+): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_dock_thread_to_main", {
+    threadId,
+    sourceWinId,
+  });
+}
+
+export async function onAiWorkbenchEvent(
+  handler: (ev: AiWorkbenchEvent) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    return () => {};
+  }
+  return listen<AiWorkbenchEvent>(AI_WORKBENCH_EVENT_NAME, (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onAiWorkbenchStateChanged(
+  handler: (payload: { sourceLabel: string }) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen<{ sourceLabel: string }>(
+    "ai-workbench://state-changed",
+    (event) => handler(event.payload)
+  );
+}
+
+export async function onAiWorkbenchDockThread(
+  handler: (payload: { threadId: string; sourceWinId: string }) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen<{ threadId: string; sourceWinId: string }>(
+    "ai-workbench://dock-thread",
+    (event) => handler(event.payload)
+  );
+}
+
+export async function onAiWorkbenchFloatingClosed(
+  handler: (payload: { winId: string }) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen<{ winId: string }>(
+    "ai-workbench://floating-window-closed",
+    (event) => handler(event.payload)
+  );
+}
+
+export async function onTrayOpenAi(handler: () => void): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen("docrun://tray-open-ai", () => handler());
+}
+
+export interface FloatingDragPayload {
+  active: boolean;
+  sourceWinId?: string;
+  threadId?: string;
+  mode?: "window" | "tab";
+  title?: string;
+}
+
+export async function emitFloatingDragState(
+  payload: FloatingDragPayload
+): Promise<void> {
+  if (!isAiWorkbenchDesktopSupported()) return;
+  await emit("ai-workbench://drag-state", payload).catch(() => {});
+}
+
+export async function onFloatingDragState(
+  handler: (payload: FloatingDragPayload) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen<FloatingDragPayload>("ai-workbench://drag-state", (event) => {
+    handler(event.payload);
+  });
+}

@@ -9,7 +9,6 @@ import {
   CheckCheck,
   ChevronLeft,
   ChevronRight,
-  Code2,
   Columns2,
   Copy,
   Ellipsis,
@@ -67,6 +66,9 @@ import {
 } from "./lib/secureStore";
 
 const AiAssistantModal = lazy(() => import("./components/AiAssistantModal"));
+const AiWorkbenchView = lazy(
+  () => import("./components/ai-workbench/AiWorkbenchView")
+);
 const CalendarStatsModal = lazy(() => import("./components/CalendarStatsModal"));
 const FlashcardsModal = lazy(() => import("./components/FlashcardsModal"));
 const CompanionModal = lazy(() => import("./components/CompanionModal"));
@@ -104,11 +106,19 @@ import {
   type ContextPointEvent,
 } from "./lib/touch";
 import {
+  parsePersistedWorkbenchState,
+  removeThreadFromFloatingWindow,
+} from "./lib/aiWorkbenchHelpers";
+import {
   exportNoteAsHtml,
   exportNoteAsMarkdown,
   exportNoteAsPdf,
 } from "./lib/exporter";
 import {
+  aiWbCloseFloatingWindow,
+  aiWbDockThreadToMain,
+  aiWbLoadState,
+  aiWbPatchState,
   appCheckUpdate,
   consumeAndroidPendingIntent,
   createVaultNote,
@@ -117,6 +127,7 @@ import {
   ebookImportBytes,
   ebookImportFile,
   ebookListBooks,
+  emitFloatingDragState,
   fetchAppStatus,
   fetchRunners,
   flushVaultSaves,
@@ -126,7 +137,10 @@ import {
   listenOpenFiles,
   listenVaultChanged,
   onAndroidIntent,
+  onFloatingDragState,
+  onTrayOpenAi,
   openDefaultVault,
+  type FloatingDragPayload,
   openExternalUrl,
   pickAndImportBookToShelf,
   pickAndOpenVault,
@@ -280,18 +294,15 @@ export default function App() {
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>(() => {
     if (typeof localStorage === "undefined") return "editor";
     const saved = localStorage.getItem("docrun_workspace_view_v1");
-    return saved === "editor" || saved === "split" || saved === "reader"
-      ? saved
-      : "editor";
+    return saved === "reader" ? "reader" : "editor";
   });
-  const showReader = workspaceView !== "editor";
+  const showReader = workspaceView === "reader";
   const setShowReader = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
       setWorkspaceView((cur) => {
-        const curVisible = cur !== "editor";
+        const curVisible = cur === "reader";
         const target = typeof next === "function" ? next(curVisible) : next;
-        if (!target) return "editor";
-        return cur === "reader" ? "reader" : "split";
+        return target ? "reader" : "editor";
       });
     },
     []
@@ -303,12 +314,12 @@ export default function App() {
     const n = Number(localStorage.getItem("docrun_sidebar_width_v1"));
     return Number.isFinite(n) && n >= 180 && n <= 440 ? n : 256;
   });
-  const [readerWidthPct, setReaderWidthPct] = useState<number>(() => {
-    if (typeof localStorage === "undefined") return 48;
-    const n = Number(localStorage.getItem("docrun_reader_pct_v1"));
-    return Number.isFinite(n) && n >= 22 && n <= 78 ? n : 48;
+  const [aiPanelWidth, setAiPanelWidth] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return 400;
+    const n = Number(localStorage.getItem("docrun_ai_panel_w_v1"));
+    return Number.isFinite(n) && n >= 300 && n <= 720 ? n : 400;
   });
-  const [draggingPane, setDraggingPane] = useState<null | "sidebar" | "reader">(
+  const [draggingPane, setDraggingPane] = useState<null | "sidebar" | "ai">(
     null
   );
   const mainAreaRef = useRef<HTMLDivElement | null>(null);
@@ -328,15 +339,14 @@ export default function App() {
         if (typeof localStorage !== "undefined") {
           localStorage.setItem("docrun_sidebar_width_v1", String(clamped));
         }
-      } else if (draggingPane === "reader" && mainAreaRef.current) {
-        const rect = mainAreaRef.current.getBoundingClientRect();
-        if (rect.width > 0) {
-          const rawPct = ((rect.right - e.clientX) / rect.width) * 100;
-          const clamped = Math.max(22, Math.min(78, Math.round(rawPct * 10) / 10));
-          setReaderWidthPct(clamped);
-          if (typeof localStorage !== "undefined") {
-            localStorage.setItem("docrun_reader_pct_v1", String(clamped));
-          }
+      } else if (draggingPane === "ai") {
+        const clamped = Math.max(
+          300,
+          Math.min(720, Math.round(window.innerWidth - e.clientX))
+        );
+        setAiPanelWidth(clamped);
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("docrun_ai_panel_w_v1", String(clamped));
         }
       }
     };
@@ -393,7 +403,16 @@ export default function App() {
   }, []);
 
   // Left sidebar view switcher ("files" | "books" | "rss") & synced bookshelf / RSS
-  const [sidebarTab, setSidebarTab] = useState<"files" | "books" | "rss">("files");
+  const [sidebarTab, setSidebarTab] = useState<"files" | "books" | "rss">(() => {
+    if (typeof localStorage === "undefined") return "files";
+    const saved = localStorage.getItem("docrun_sidebar_tab_v1");
+    return saved === "books" || saved === "rss" ? saved : "files";
+  });
+  useEffect(() => {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("docrun_sidebar_tab_v1", sidebarTab);
+    }
+  }, [sidebarTab]);
   const [sidebarBooks, setSidebarBooks] = useState<EbookBookMeta[]>([]);
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
   const [sidebarBooksBusy, setSidebarBooksBusy] = useState(false);
@@ -487,13 +506,13 @@ export default function App() {
   const handleOpenRssItemFromSidebar = useCallback((item: RssItem) => {
     setActiveRssItemId(item.id);
     setReaderJumpTarget({ rssItem: item, nonce: Date.now() });
-    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setWorkspaceView("reader");
     setMobileTab("rss");
   }, []);
 
   const handleOpenRssPresetsFromSidebar = useCallback(() => {
     setReaderJumpTarget({ openRssPanel: { showPresets: true }, nonce: Date.now() });
-    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setWorkspaceView("reader");
     setMobileTab("rss");
   }, []);
 
@@ -557,7 +576,7 @@ export default function App() {
   const handleOpenBookFromSidebar = useCallback((book: EbookBookMeta) => {
     setActiveBookId(book.id);
     setReaderJumpTarget({ importedBook: book, nonce: Date.now() });
-    setWorkspaceView((cur) => (cur === "editor" ? "split" : cur));
+    setWorkspaceView("reader");
     setMobileTab("books");
   }, []);
 
@@ -657,7 +676,53 @@ export default function App() {
   const [syncConflicts, setSyncConflicts] = useState<SyncConflictPair[]>([]);
   const [highlightsHubOpen, setHighlightsHubOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
-  const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
+  const [aiAssistantOpen, setAiAssistantOpen] = useState<boolean>(() => {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem("docrun_ai_drawer_open_v1") === "1";
+  });
+  useEffect(() => {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("docrun_ai_drawer_open_v1", aiAssistantOpen ? "1" : "0");
+    }
+  }, [aiAssistantOpen]);
+
+  const [aiWorkbenchMode, setAiWorkbenchMode] = useState<boolean>(() => {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem("docrun_ai_workbench_mode_v1") === "1";
+  });
+  const [incomingFloatDrag, setIncomingFloatDrag] =
+    useState<FloatingDragPayload | null>(null);
+  const [floatDockHover, setFloatDockHover] = useState(false);
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const incomingFloatDragRef = useRef<FloatingDragPayload | null>(null);
+  incomingFloatDragRef.current = incomingFloatDrag;
+  const floatDockDragDepthRef = useRef(0);
+  const [aiWorkbenchMounted, setAiWorkbenchMounted] = useState<boolean>(() => {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem("docrun_ai_workbench_mode_v1") === "1";
+  });
+
+  useEffect(() => {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("docrun_ai_workbench_mode_v1", aiWorkbenchMode ? "1" : "0");
+    }
+  }, [aiWorkbenchMode]);
+
+  const toggleAiWorkbenchMode = useCallback(() => {
+    setAiWorkbenchMounted(true);
+    setAiWorkbenchMode((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        toggleAiWorkbenchMode();
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [toggleAiWorkbenchMode]);
   const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
   const [calendarStatsOpen, setCalendarStatsOpen] = useState(false);
   const [lookupQuery, setLookupQuery] = useState<string | null>(null);
@@ -1592,28 +1657,75 @@ export default function App() {
     });
   }, [vault, handleAndroidIncomingIntent]);
 
-  // Flush pending edits automatically right before the desktop window closes
+  // On desktop close button, flush unsaved note edits and hide main window to system tray
+  // so independent floating AI chat windows stay open on the desktop.
   useEffect(() => {
     if (!isTauriRuntime() || isMobilePlatform()) return;
-    let unlisten: (() => void) | undefined;
+    let unlistenClose: (() => void) | undefined;
+    let unlistenTrayAi: (() => void) | undefined;
     void getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (saveStateRef.current !== "saved" && activeNoteRef.current) {
-          event.preventDefault();
-          try {
+        event.preventDefault();
+        try {
+          if (saveStateRef.current !== "saved" && activeNoteRef.current) {
             await flushSave();
             await flushVaultSaves();
-          } finally {
-            await getCurrentWindow().destroy();
           }
+        } finally {
+          await getCurrentWindow().hide();
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenClose = fn;
       })
       .catch(() => {});
+
+    void onTrayOpenAi(() => {
+      setAiWorkbenchMounted(true);
+      setAiWorkbenchMode(true);
+    })
+      .then((fn) => {
+        unlistenTrayAi = fn;
+      })
+      .catch(() => {});
+
+    let unlistenFloatDrag: (() => void) | undefined;
+    void onFloatingDragState((payload) => {
+      if (payload.active) {
+        setIncomingFloatDrag(payload);
+      } else {
+        setIncomingFloatDrag(null);
+        setFloatDockHover(false);
+        floatDockDragDepthRef.current = 0;
+      }
+    })
+      .then((fn) => {
+        unlistenFloatDrag = fn;
+      })
+      .catch(() => {});
+
+    let unlistenResized: (() => void) | undefined;
+    void getCurrentWindow()
+      .isMaximized()
+      .then((m) => setWindowMaximized(m))
+      .catch(() => {});
+    void getCurrentWindow()
+      .onResized(() => {
+        void getCurrentWindow()
+          .isMaximized()
+          .then((m) => setWindowMaximized(m))
+          .catch(() => {});
+      })
+      .then((fn) => {
+        unlistenResized = fn;
+      })
+      .catch(() => {});
+
     return () => {
-      unlisten?.();
+      unlistenClose?.();
+      unlistenTrayAi?.();
+      unlistenFloatDrag?.();
+      unlistenResized?.();
     };
   }, [flushSave]);
 
@@ -2219,6 +2331,7 @@ export default function App() {
     try {
       const saved = await exportNoteAsHtml({
         noteTitle: activeNoteTitle,
+        noteRelPath: activeNotePath,
         markdown: latestMarkdownRef.current,
         codeOutputs,
         includeOutputs: true,
@@ -2237,11 +2350,13 @@ export default function App() {
     try {
       const saved = await exportNoteAsMarkdown({
         noteTitle: activeNoteTitle,
+        noteRelPath: activeNotePath,
         markdown: latestMarkdownRef.current,
         codeOutputs,
         includeOutputs: true,
+        inlineImagesAsBase64: true,
       });
-      if (saved) showToast(`已导出 Markdown：${saved}`);
+      if (saved) showToast(`已导出 Markdown（图片已内嵌 Base64）：${saved}`);
     } catch (err) {
       setErrorBanner(`导出 Markdown 失败: ${String(err)}`);
     }
@@ -2371,7 +2486,7 @@ export default function App() {
       },
       {
         id: "toggle-reader",
-        label: showReader ? "隐藏右侧阅读器" : "显示右侧阅读器",
+        label: showReader ? "切换到 MD 笔记" : "切换到阅读 / RSS",
         hint: "Ctrl+\\",
         icon: "reader",
         run: () => setShowReader((v) => !v),
@@ -2383,7 +2498,6 @@ export default function App() {
         run: () => {
           if (focusMode) {
             setShowSidebar(true);
-            setShowReader(true);
           } else {
             setShowSidebar(false);
             setShowReader(false);
@@ -2588,11 +2702,30 @@ export default function App() {
         },
       },
       {
+        id: "open-web-reader",
+        label: "网页链接净化阅读（打开网址输入栏）",
+        hint: "网页",
+        icon: "reader",
+        run: () => {
+          setWorkspaceView("reader");
+          setReaderJumpTarget({ openUrlBar: true, nonce: Date.now() });
+        },
+      },
+      {
         id: "highlights-hub",
         label: "打开全局高亮与批注汇总中心（一键生成读书笔记）",
         hint: "批注",
         icon: "focus",
         run: () => setHighlightsHubOpen(true),
+      },
+      {
+        id: "ai-workbench-mode",
+        label: aiWorkbenchMode
+          ? "切回笔记与阅读工作区（保持 AI 后台会话）"
+          : "一键切换 AI 工作台模式（Codex 风格 / Antigravity CLI）",
+        hint: "Ctrl+Shift+A",
+        icon: "focus",
+        run: () => toggleAiWorkbenchMode(),
       },
       {
         id: "ai-assistant",
@@ -3764,8 +3897,119 @@ export default function App() {
     };
   }, []);
 
+  const dockDraggedFloatingTabBack = useCallback(
+    async (payload: { sourceWinId: string; threadId: string; title?: string }) => {
+      try {
+        const raw = await aiWbLoadState();
+        const parsed = parsePersistedWorkbenchState(raw);
+        const nextFloats = removeThreadFromFloatingWindow(
+          parsed.floatingChats ?? [],
+          payload.sourceWinId,
+          payload.threadId
+        );
+        await aiWbPatchState({ floatingChats: nextFloats }).catch(() => {});
+        if (!nextFloats.some((w) => w.id === payload.sourceWinId)) {
+          await aiWbCloseFloatingWindow(payload.sourceWinId).catch(() => {});
+        }
+        setAiWorkbenchMounted(true);
+        setAiWorkbenchMode(true);
+        await aiWbDockThreadToMain(payload.threadId, payload.sourceWinId).catch(
+          () => {}
+        );
+        showToast(
+          payload.title
+            ? `已将「${payload.title}」停靠回主窗口`
+            : "已将悬浮会话停靠回主窗口"
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [showToast]
+  );
+
   return (
-    <div className="docrun-app-shell fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80">
+    <div
+      onDragEnter={(e) => {
+        const hasFloat =
+          Boolean(incomingFloatDragRef.current?.active) ||
+          e.dataTransfer.types.includes("application/x-docrun-ai-float");
+        if (!hasFloat) return;
+        e.preventDefault();
+        floatDockDragDepthRef.current += 1;
+        setFloatDockHover(true);
+      }}
+      onDragOver={(e) => {
+        const hasFloat =
+          Boolean(incomingFloatDragRef.current?.active) ||
+          e.dataTransfer.types.includes("application/x-docrun-ai-float");
+        if (!hasFloat) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        if (!floatDockHover) setFloatDockHover(true);
+      }}
+      onDragLeave={() => {
+        if (!floatDockHover) return;
+        floatDockDragDepthRef.current = Math.max(
+          0,
+          floatDockDragDepthRef.current - 1
+        );
+        if (floatDockDragDepthRef.current === 0) {
+          setFloatDockHover(false);
+        }
+      }}
+      onDrop={(e) => {
+        const rawCustom = e.dataTransfer.getData("application/x-docrun-ai-float");
+        const rawText = e.dataTransfer.getData("text/plain");
+        const fallback = incomingFloatDragRef.current;
+        let payload: { sourceWinId?: string; threadId?: string; title?: string } | null =
+          null;
+        if (rawCustom) {
+          try {
+            payload = JSON.parse(rawCustom);
+          } catch {
+            payload = null;
+          }
+        } else if (rawText?.startsWith("docrun-ai-float:")) {
+          try {
+            payload = JSON.parse(rawText.slice("docrun-ai-float:".length));
+          } catch {
+            payload = null;
+          }
+        } else if (fallback?.active) {
+          payload = fallback;
+        }
+        if (!payload?.sourceWinId || !payload?.threadId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        floatDockDragDepthRef.current = 0;
+        setFloatDockHover(false);
+        setIncomingFloatDrag(null);
+        void emitFloatingDragState({ active: false });
+        void dockDraggedFloatingTabBack({
+          sourceWinId: payload.sourceWinId,
+          threadId: payload.threadId,
+          title: payload.title,
+        });
+      }}
+      className={`docrun-app-shell fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-slate-950 text-slate-100 ring-1 ring-inset ring-slate-800/80 ${
+        isTauriRuntime() && !isMobilePlatform() && !windowMaximized
+          ? "rounded-2xl"
+          : "rounded-none"
+      }`}
+    >
+      {/* Drop overlay when dragging a floating chat tab back into the main DocRun window */}
+      {floatDockHover && (
+        <div className="pointer-events-none fixed inset-0 z-[9998] flex items-center justify-center border-2 border-sky-400 bg-sky-500/12 backdrop-blur-[1px]">
+          <div className="rounded-2xl border border-sky-400/70 bg-slate-950/92 px-5 py-3 text-sm font-medium text-sky-200 shadow-2xl">
+            松开将
+            {incomingFloatDrag?.title
+              ? `「${incomingFloatDrag.title}」`
+              : "悬浮会话"}
+            停靠回 DocRun 主界面
+          </div>
+        </div>
+      )}
       {/* Custom Frameless TitleBar with Top-Left Menu */}
       <TitleBar
         status={status}
@@ -3776,7 +4020,6 @@ export default function App() {
         editorMode={editorMode}
         showSidebar={showSidebar}
         showReader={showReader}
-        workspaceView={workspaceView}
         splitMode={splitMode}
         focusMode={focusMode}
         appTheme={appTheme}
@@ -3820,12 +4063,10 @@ export default function App() {
         onSave={() => void flushSave()}
         onToggleSidebar={() => setShowSidebar((prev) => !prev)}
         onToggleReader={() => setShowReader((prev) => !prev)}
-        onChangeWorkspaceView={setWorkspaceView}
         onToggleSplit={handleToggleSplit}
         onToggleFocusMode={() => {
           if (focusMode) {
             setShowSidebar(true);
-            setShowReader(true);
           } else {
             setShowSidebar(false);
             setShowReader(false);
@@ -3862,11 +4103,17 @@ export default function App() {
         onOpenGraph={() => setGraphOpen(true)}
         onOpenCompanion={() => setCompanionOpen(true)}
         onOpenHighlightsHub={() => setHighlightsHubOpen(true)}
+        onOpenWebReader={() => {
+          setWorkspaceView("reader");
+          setReaderJumpTarget({ openUrlBar: true, nonce: Date.now() });
+        }}
         onOpenFlashcards={() => setFlashcardsOpen(true)}
         onOpenAiAssistant={() => {
           setAiInitialPrompt(null);
           setAiAssistantOpen(true);
         }}
+        aiWorkbenchMode={aiWorkbenchMode}
+        onToggleAiWorkbenchMode={toggleAiWorkbenchMode}
         onOpenCalendarStats={() => setCalendarStatsOpen(true)}
         onExportHtml={() => void handleExportHtml()}
         onExportMarkdown={() => void handleExportMarkdown()}
@@ -3931,8 +4178,40 @@ export default function App() {
         </div>
       )}
 
+      {/* Codex-Style Full-Window AI Workbench Mode (kept mounted once opened so background agents keep running) */}
+      {aiWorkbenchMounted && (
+        <Suspense
+          fallback={
+            aiWorkbenchMode ? (
+              <div className="flex flex-1 items-center justify-center bg-slate-950 text-xs text-slate-400">
+                正在载入 AI 工作台…
+              </div>
+            ) : null
+          }
+        >
+          <AiWorkbenchView
+            visible={aiWorkbenchMode}
+            vaultNotes={allNotes}
+            activeNotePath={activeNotePath}
+            activeNoteMarkdown={editorFlushRef.current?.() ?? markdown}
+            onInsertToNote={(md) => {
+              handleAppendToNote(md);
+              showToast("已插入到当前笔记");
+            }}
+            onCreateNote={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
       {/* Main Responsive Workspace */}
-      <main className="relative flex min-h-0 flex-1 overflow-hidden">
+      <main
+        className={`relative min-h-0 flex-1 overflow-hidden ${
+          aiWorkbenchMode ? "hidden" : "flex"
+        }`}
+      >
         {/* Transparent pointer shield while dragging split dividers (prevents iframe/editor stealing mousemove) */}
         {draggingPane && (
           <div className="fixed inset-0 z-50 cursor-col-resize select-none" />
@@ -4145,7 +4424,10 @@ export default function App() {
           <div className="hidden items-center gap-1 border-b border-slate-800/80 px-2 py-1.5 lg:flex">
             <button
               type="button"
-              onClick={() => setSidebarTab("files")}
+              onClick={() => {
+                setSidebarTab("files");
+                setWorkspaceView("editor");
+              }}
               className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
                 sidebarTab === "files"
                   ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30"
@@ -4159,6 +4441,8 @@ export default function App() {
               type="button"
               onClick={() => {
                 setSidebarTab("books");
+                setWorkspaceView("reader");
+                setReaderJumpTarget({ openBooksPanel: true, nonce: Date.now() });
                 void refreshSidebarBooks();
               }}
               className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
@@ -4179,6 +4463,8 @@ export default function App() {
               type="button"
               onClick={() => {
                 setSidebarTab("rss");
+                setWorkspaceView("reader");
+                setReaderJumpTarget({ openRssPanel: {}, nonce: Date.now() });
                 void refreshSidebarRss();
               }}
               className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium transition ${
@@ -4738,41 +5024,6 @@ export default function App() {
               )}
             </>
           )}
-
-          {/* Installed Runners Status (Desktop only — hidden on mobile) */}
-          <div className="hidden border-t border-slate-800/80 px-3 py-2 lg:block">
-            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              <span className="flex items-center gap-1.5">
-                <Code2 className="h-3.5 w-3.5" />
-                <span>本地沙箱语言</span>
-              </span>
-              <span className="text-[10px] font-normal normal-case text-slate-500">
-                点击看安装指引
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {runners.map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => setToolchainModalLang(r.id)}
-                  className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-300 transition hover:border-sky-500/40 hover:text-slate-100"
-                  title={
-                    r.resolved_program
-                      ? `已就绪: ${r.resolved_program}`
-                      : "未在 PATH 检测到，点击查看安装指引"
-                  }
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      r.installed ? "bg-emerald-400" : "bg-amber-500/80"
-                    }`}
-                  />
-                  {r.id}
-                </button>
-              ))}
-            </div>
-          </div>
         </aside>
 
         {/* Resizable Drag Divider: Sidebar <-> Main Workspace (Desktop) */}
@@ -5041,48 +5292,8 @@ export default function App() {
           )}
         </section>
 
-        {/* Resizable Drag Divider: Markdown Editor <-> Reader (Desktop Split Mode) */}
-        {!mobileFullscreen && workspaceView === "split" && (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            title="拖动自由调节笔记与阅读器宽度（双击恢复 50/50）"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              setDraggingPane("reader");
-            }}
-            onDoubleClick={() => {
-              setReaderWidthPct(50);
-              if (typeof localStorage !== "undefined") {
-                localStorage.setItem("docrun_reader_pct_v1", "50");
-              }
-            }}
-            className="docrun-no-print group relative z-20 -mx-[4px] hidden w-[8px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
-          >
-            <div
-              className={`h-full w-[2px] transition-colors ${
-                draggingPane === "reader"
-                  ? "bg-sky-400"
-                  : "bg-slate-800/80 group-hover:bg-sky-400/80"
-              }`}
-            />
-            <div
-              className={`pointer-events-none absolute h-10 w-1 rounded-full transition-all ${
-                draggingPane === "reader"
-                  ? "scale-y-125 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]"
-                  : "bg-slate-600/80 group-hover:bg-sky-400"
-              }`}
-            />
-          </div>
-        )}
-
-        {/* Right Pane: Clean Reader (Desktop: Split/Full; Mobile: Bookshelf or RSS) */}
+        {/* Single-Pane Clean Reader / RSS View (mutually exclusive with Markdown Editor) */}
         <aside
-          style={
-            !mobileFullscreen && workspaceView === "split"
-              ? ({ "--dr-reader-w": `${readerWidthPct}%` } as React.CSSProperties)
-              : undefined
-          }
           className={`docrun-no-print ${
             fullscreenPane === "editor"
               ? "hidden"
@@ -5095,23 +5306,14 @@ export default function App() {
                   : showReader
                     ? "hidden lg:flex"
                     : "hidden"
-          } min-h-0 w-full shrink-0 flex-col overflow-hidden ${
-            fullscreenPane === "reader"
-              ? "flex-1"
-              : workspaceView === "reader"
-                ? "lg:flex-1"
-                : "border-l border-slate-800/80 lg:w-[var(--dr-reader-w)]"
-          }`}
+          } min-h-0 w-full flex-1 flex-col overflow-hidden`}
         >
           <ReaderPane
             vaultRoot={vault?.root ?? null}
             onAppendToNote={handleAppendToNote}
             onClipArticleToVault={handleClipArticleToVault}
             jumpTarget={readerJumpTarget}
-            isFullWidth={workspaceView === "reader"}
-            onToggleFullWidth={() =>
-              setWorkspaceView((v) => (v === "reader" ? "split" : "reader"))
-            }
+            isFullWidth
             mobileSection={
               mobileTab === "books"
                 ? "books"
@@ -5141,10 +5343,70 @@ export default function App() {
           />
         </aside>
         </div>
+
+        {/* Docked Right AI Sidebar Resize Handle (Desktop) */}
+        {aiAssistantOpen && !mobileFullscreen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动调整右侧 AI 侧边栏宽度（双击恢复默认）"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setDraggingPane("ai");
+            }}
+            onDoubleClick={() => {
+              setAiPanelWidth(400);
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem("docrun_ai_panel_w_v1", "400");
+              }
+            }}
+            className="docrun-no-print group relative z-20 -mx-[4px] hidden w-[8px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
+          >
+            <div
+              className={`h-full w-[2px] transition-colors ${
+                draggingPane === "ai"
+                  ? "bg-sky-400"
+                  : "bg-slate-800/80 group-hover:bg-sky-400/80"
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Docked Right AI Assistant Sidebar (Desktop: docked side panel; Mobile: slide-over drawer) */}
+        {aiAssistantOpen && (
+          <div
+            style={
+              { "--dr-ai-w": `${aiPanelWidth}px` } as React.CSSProperties
+            }
+            className="docrun-no-print fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-800/80 bg-slate-900 shadow-2xl lg:static lg:z-auto lg:h-full lg:w-[var(--dr-ai-w)] lg:max-w-none lg:shrink-0 lg:shadow-none"
+          >
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                  正在载入 AI 侧边栏…
+                </div>
+              }
+            >
+              <AiAssistantModal
+                open={aiAssistantOpen}
+                docked
+                initialPrompt={aiInitialPrompt}
+                activeNotePath={activeNotePath}
+                activeNoteMarkdown={editorFlushRef.current?.() ?? markdown}
+                onClose={() => setAiAssistantOpen(false)}
+                onInsertToNote={handleAppendToNote}
+                onCreateNote={(title, content) =>
+                  void handleCreateNoteFromText(title, content)
+                }
+                onShowToast={showToast}
+              />
+            </Suspense>
+          </div>
+        )}
       </main>
 
       {/* Desktop Bottom Status Bar */}
-      {!mobileFullscreen && settings.showStatusBar && (
+      {!mobileFullscreen && !aiWorkbenchMode && settings.showStatusBar && (
         <StatusBar
           docStats={docStats}
           backlinksCount={backlinks.length}
@@ -5188,6 +5450,7 @@ export default function App() {
               }
             }}
             onTriggerCloudSync={handleQuickCloudSync}
+            onInspectToolchain={(langId) => setToolchainModalLang(langId)}
             onVaultRestored={reloadVaultAfterSync}
             onOpenCompanion={() => setCompanionOpen(true)}
             onShowToast={showToast}
@@ -5417,8 +5680,7 @@ export default function App() {
             open={highlightsHubOpen}
             onClose={() => setHighlightsHubOpen(false)}
             onJumpToSource={(item: UnifiedHighlightItem) => {
-              setShowReader(true);
-              if (workspaceView === "editor") setWorkspaceView("split");
+              setWorkspaceView("reader");
               if (item.source_kind === "ebook") {
                 setMobileTab("books");
                 setReaderJumpTarget({
@@ -5456,24 +5718,6 @@ export default function App() {
                 `${created ? "已生成" : "已增量更新"}读书笔记 ${relPath}（共 ${count} 条批注）`
               );
             }}
-            onShowToast={showToast}
-          />
-        </Suspense>
-      )}
-
-      {/* BYOK Local & Cloud AI Assistant Drawer */}
-      {aiAssistantOpen && (
-        <Suspense fallback={null}>
-          <AiAssistantModal
-            open={aiAssistantOpen}
-            initialPrompt={aiInitialPrompt}
-            activeNotePath={activeNotePath}
-            activeNoteMarkdown={editorFlushRef.current?.() ?? markdown}
-            onClose={() => setAiAssistantOpen(false)}
-            onInsertToNote={handleAppendToNote}
-            onCreateNote={(title, content) =>
-              void handleCreateNoteFromText(title, content)
-            }
             onShowToast={showToast}
           />
         </Suspense>

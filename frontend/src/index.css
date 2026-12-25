@@ -58,6 +58,12 @@ body,
   color: var(--color-slate-100);
 }
 
+html[data-desktop-frameless="true"],
+html[data-desktop-frameless="true"] body,
+html[data-desktop-frameless="true"] #root {
+  background-color: transparent !important;
+}
+
 /* Mobile / tablet / web global CSS zoom: scale arbitrary pixel text utilities cleanly with root rem */
 html[data-css-zoom="true"] .text-\[9px\] {
   font-size: 0.5625rem;
@@ -1166,6 +1172,334 @@ html[data-theme="espresso"] {
   --color-sky-300: #ebb067;
   --color-sky-400: #e08e45;
   --color-sky-500: #cc762e;
+}
+
+/* ============================================================================
+ * AI Workbench Chat Markdown Typography (`.docrun-ai-prose`)
+ * Theme-adaptive across Midnight Dark, Light, Warm Sepia, Forest, and E-Ink.
+ * ============================================================================ */
+.docrun-ai-prose {
+  font-size: 0.915rem;
+  line-height: 1.78;
+  letter-spacing: 0.005em;
+  color: var(--color-slate-100);
+  word-break: break-word;
+}
+
+.docrun-ai-prose > :first-child {
+  margin-top: 0;
+}
+
+.docrun-ai-prose > :last-child {
+  margin-bottom: 0;
+}
+
+.docrun-ai-prose h1 {
+  font-size: 1.26rem;
+  font-weight: 700;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
+  margin: 1.3em 0 0.55em;
+  padding-bottom: 0.32em;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-slate-700) 50%, transparent);
+  color: var(--color-slate-100);
+}
+
+.docrun-ai-prose h2 {
+  font-size: 1.1rem;
+  font-weight: 680;
+  line-height: 1.42;
+  letter-spacing: -0.01em;
+  margin: 1.2em 0 0.5em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-slate-800) 70%, transparent);
+  color: var(--color-slate-100);
+}
+
+.docrun-ai-prose h3 {
+  font-size: 0.99rem;
+  font-weight: 650;
+  line-height: 1.45;
+  letter-spacing: -0.008em;
+  margin: 1.05em 0 0.42em;
+  color: var(--color-slate-100);
+}
+
+.docrun-ai-prose h4 {
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 0.85em 0 0.35em;
+  color: var(--color-slate-200);
+}
+
+.docrun-ai-prose p {
+  margin: 0.66em 0;
+  color: var(--color-slate-200);
+}
+
+.docrun-ai-prose strong {
+  font-weight: 650;
+  color: var(--color-slate-100);
+}
+
+.docrun-ai-prose a {
+  color: var(--color-sky-400);
+  text-decoration: none;
+}
+
+.docrun-ai-prose a:hover {
+  text-decoration: underline;
+}
+
+.docrun-ai-prose ul {
+  list-style-type: disc;
+  padding-left: 1.4em;
+  margin: 0.58em 0;
+}
+
+.docrun-ai-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.55em;
+  margin: 0.58em 0;
+}
+
+.docrun-ai-prose li {
+  margin: 0.34em 0;
+  line-height: 1.74;
+  color: var(--color-slate-200);
+}
+
+.docrun-ai-prose li::marker {
+  color: var(--color-sky-400);
+}
+
+.docrun-ai-prose li > ul,
+.docrun-ai-prose li > ol {
+  margin: 0.24em 0;
+}
+
+.docrun-ai-prose li > p {
+  margin: 0.25em 0;
+}
+
+.docrun-ai-prose :not(pre) > code {
+  font-family: var(--docrun-code-font);
+  font-size: 0.83em;
+  padding: 0.12em 0.42em;
+  margin: 0 0.08em;
+  border-radius: 0.35rem;
+  background-color: var(--docrun-inline-code-bg);
+  color: var(--docrun-inline-code-fg);
+  border: 1px solid color-mix(in oklab, var(--color-slate-700) 40%, transparent);
+  word-break: break-word;
+}
+
+.docrun-ai-prose hr {
+  border: none;
+  border-top: 1px solid color-mix(in oklab, var(--color-slate-700) 55%, transparent);
+  margin: 1.15em 0;
+}
+
+.docrun-ai-prose blockquote {
+  margin: 0.8em 0;
+  padding: 0.48em 0.9em;
+  border-left: 3px solid var(--color-sky-500);
+  background: color-mix(in oklab, var(--color-sky-500) 8%, transparent);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--color-slate-300);
+}
+
+.docrun-ai-prose .docrun-ai-table-wrap {
+  margin: 0.85em 0;
+  overflow-x: auto;
+  border-radius: 0.65rem;
+  border: 1px solid color-mix(in oklab, var(--color-slate-700) 60%, transparent);
+  background: color-mix(in oklab, var(--color-slate-900) 35%, transparent);
+}
+
+.docrun-ai-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.83rem;
+  line-height: 1.62;
+}
+
+.docrun-ai-prose thead {
+  background: color-mix(in oklab, var(--color-slate-800) 65%, transparent);
+}
+
+.docrun-ai-prose th {
+  text-align: left;
+  font-weight: 600;
+  padding: 0.55rem 0.85rem;
+  color: var(--color-slate-100);
+  border-bottom: 1px solid color-mix(in oklab, var(--color-slate-700) 65%, transparent);
+  white-space: nowrap;
+}
+
+.docrun-ai-prose td {
+  padding: 0.55rem 0.85rem;
+  vertical-align: top;
+  color: var(--color-slate-200);
+  border-bottom: 1px solid color-mix(in oklab, var(--color-slate-800) 65%, transparent);
+}
+
+.docrun-ai-prose td:first-child {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.docrun-ai-prose tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.docrun-ai-prose tbody tr:nth-child(even) {
+  background: color-mix(in oklab, var(--color-slate-900) 30%, transparent);
+}
+
+/* AI Workbench Chat & Streaming Animations (automatically disabled on E-Ink) */
+@keyframes docrun-ai-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes docrun-ai-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes docrun-stream-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes docrun-caret-blink {
+  0%, 48% {
+    opacity: 1;
+  }
+  52%, 100% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes docrun-dot-bounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+@keyframes docrun-turn-highlight {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--color-sky-400) 80%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.docrun-ai-msg-in {
+  animation: docrun-ai-fade-up 220ms var(--dr-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.docrun-ai-expand {
+  animation: docrun-ai-expand-in 180ms var(--dr-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.docrun-stream-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.docrun-stream-bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 2px;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--color-sky-400),
+    color-mix(in oklab, var(--color-sky-300) 85%, white),
+    transparent
+  );
+  animation: docrun-stream-shimmer 1.45s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.docrun-stream-caret {
+  display: inline-block;
+  width: 0.46em;
+  height: 1.05em;
+  margin-left: 0.2em;
+  vertical-align: -0.16em;
+  border-radius: 2px;
+  background: var(--color-sky-400);
+  animation: docrun-caret-blink 0.85s ease-in-out infinite;
+}
+
+.docrun-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.docrun-typing-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-sky-400);
+  animation: docrun-dot-bounce 1.15s ease-in-out infinite;
+}
+
+.docrun-typing-dots > span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.docrun-typing-dots > span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.docrun-ai-msg-highlight {
+  animation: docrun-turn-highlight 1.3s ease-out;
+}
+
+:root[data-theme="eink"] .docrun-ai-msg-in,
+:root[data-theme="eink"] .docrun-ai-expand,
+:root[data-theme="eink"] .docrun-stream-bar::before,
+:root[data-theme="eink"] .docrun-stream-caret,
+:root[data-theme="eink"] .docrun-typing-dots > span,
+:root[data-theme="eink"] .docrun-ai-msg-highlight,
+:root[data-eink="true"] .docrun-ai-msg-in,
+:root[data-eink="true"] .docrun-ai-expand,
+:root[data-eink="true"] .docrun-stream-bar::before,
+:root[data-eink="true"] .docrun-stream-caret,
+:root[data-eink="true"] .docrun-typing-dots > span,
+:root[data-eink="true"] .docrun-ai-msg-highlight {
+  animation: none !important;
 }
 
 /* Clean Print / PDF Export Styling */

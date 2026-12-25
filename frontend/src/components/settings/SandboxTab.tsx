@@ -68,10 +68,15 @@ allow_network = false
 
 interface SandboxTabProps {
   isEn: boolean;
+  onInspectToolchain?: (langId: string) => void;
   onShowToast: (msg: string) => void;
 }
 
-export default function SandboxTab({ isEn, onShowToast }: SandboxTabProps) {
+export default function SandboxTab({
+  isEn,
+  onInspectToolchain,
+  onShowToast,
+}: SandboxTabProps) {
   const {
     settings,
     updateSettings,
@@ -230,14 +235,26 @@ export default function SandboxTab({ isEn, onShowToast }: SandboxTabProps) {
                 </SettingRow>
 
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3.5">
-                  <div className="mb-2 font-semibold text-slate-200">
-                    {isEn ? "Detected Local Toolchains" : "已探测本机语言工具链"}
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">
+                      {isEn ? "Local Sandbox Languages" : "本地沙箱语言"}
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      {isEn ? "Click for install guide" : "点击查看安装指引"}
+                    </span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {runners.map((r) => (
-                      <span
+                      <button
                         key={r.id}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-300"
+                        type="button"
+                        onClick={() => onInspectToolchain?.(r.id)}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/45 hover:text-slate-100"
+                        title={
+                          r.resolved_program
+                            ? `已就绪: ${r.resolved_program}`
+                            : "未在 PATH 检测到，点击查看安装指引"
+                        }
                       >
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${
@@ -245,7 +262,7 @@ export default function SandboxTab({ isEn, onShowToast }: SandboxTabProps) {
                           }`}
                         />
                         <span>{r.display_name}</span>
-                      </span>
+                      </button>
                     ))}
                   </div>
                 </div>

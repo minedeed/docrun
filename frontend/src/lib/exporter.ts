@@ -1,7 +1,166 @@
 import katex from "katex";
-import { exportSaveFile, isMobilePlatform, readVaultNote, type NoteEntry } from "./ipc";
+import {
+  exportSaveFile,
+  isMobilePlatform,
+  loadVaultAssetDataUrl,
+  readVaultNote,
+  type NoteEntry,
+} from "./ipc";
 import { markdownToHtml } from "./markdown";
 import { codeOutputKey, type CodeRunSnapshot } from "../store/docrunStore";
+
+function safeDecodeImagePath(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function buildAssetCandidatePaths(
+  noteRelPath: string | null | undefined,
+  rawSrc: string
+): string[] {
+  const decoded = safeDecodeImagePath(rawSrc.trim()).replace(/^\.\//, "");
+  const out: string[] = [];
+
+  if (noteRelPath && noteRelPath.includes("/")) {
+    const noteDirParts = noteRelPath
+      .slice(0, noteRelPath.lastIndexOf("/"))
+      .split("/")
+      .filter(Boolean);
+    const stack = [...noteDirParts];
+    let escaped = false;
+    for (const seg of decoded.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (stack.length === 0) {
+          escaped = true;
+          break;
+        }
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    if (!escaped && stack.length > 0) {
+      out.push(stack.join("/"));
+    }
+  }
+
+  if (!decoded.startsWith("..") && !out.includes(decoded)) {
+    out.push(decoded);
+  }
+  return out;
+}
+
+function isExternalOrInlineUrl(src: string): boolean {
+  const s = src.trim().toLowerCase();
+  return (
+    !s ||
+    s.startsWith("data:") ||
+    s.startsWith("blob:") ||
+    s.startsWith("http://") ||
+    s.startsWith("https://") ||
+    s.startsWith("//")
+  );
+}
+
+/**
+ * Inline local Vault image references (`![alt](assets/...)` and `<img src="...">`)
+ * as self-contained `data:image/...;base64,...` URIs while leaving fenced code blocks untouched.
+ */
+export async function inlineMarkdownImagesAsBase64(
+  markdown: string,
+  noteRelPath?: string | null,
+  resolveDataUrl: (relPath: string) => Promise<string | null> = loadVaultAssetDataUrl
+): Promise<string> {
+  if (!markdown.includes("![") && !/<img\b/i.test(markdown)) {
+    return markdown;
+  }
+
+  const cache = new Map<string, string | null>();
+  const resolveSrc = async (rawSrc: string): Promise<string | null> => {
+    const clean = rawSrc.trim().replace(/^<|>$/g, "");
+    if (isExternalOrInlineUrl(clean)) return null;
+    if (cache.has(clean)) return cache.get(clean) ?? null;
+
+    const candidates = buildAssetCandidatePaths(noteRelPath, clean);
+    for (const cand of candidates) {
+      try {
+        const dataUrl = await resolveDataUrl(cand);
+        if (dataUrl) {
+          cache.set(clean, dataUrl);
+          return dataUrl;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    cache.set(clean, null);
+    return null;
+  };
+
+  // Split out fenced code blocks so example Markdown inside ```...``` is never mutated
+  const fenceRegex = /(^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\2[ \t]*$)/gm;
+  const parts = markdown.split(fenceRegex);
+  // Note: String.split with 2 capturing groups yields [plain, fullFence, fenceChars, plain, ...]
+  const rebuilt: string[] = [];
+
+  for (let i = 0; i < parts.length; i += 3) {
+    let segment = parts[i] ?? "";
+
+    // 1) Standard Markdown images: ![alt](url "optional title") or ![alt](<url with spaces>)
+    const mdImgRegex =
+      /!\[([^\]]*)\]\((\s*(?:<[^>]+>|[^\s)]+))(\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
+    const mdMatches = Array.from(segment.matchAll(mdImgRegex));
+    if (mdMatches.length > 0) {
+      let cursor = 0;
+      let nextSeg = "";
+      for (const m of mdMatches) {
+        const idx = m.index ?? 0;
+        const full = m[0];
+        const alt = m[1] ?? "";
+        const rawTarget = (m[2] ?? "").trim();
+        const titlePart = m[3] ?? "";
+        nextSeg += segment.slice(cursor, idx);
+        const dataUrl = await resolveSrc(rawTarget);
+        nextSeg += dataUrl ? `![${alt}](${dataUrl}${titlePart})` : full;
+        cursor = idx + full.length;
+      }
+      nextSeg += segment.slice(cursor);
+      segment = nextSeg;
+    }
+
+    // 2) HTML <img ... src="..."> tags
+    const htmlImgRegex = /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi;
+    const htmlMatches = Array.from(segment.matchAll(htmlImgRegex));
+    if (htmlMatches.length > 0) {
+      let cursor = 0;
+      let nextSeg = "";
+      for (const m of htmlMatches) {
+        const idx = m.index ?? 0;
+        const full = m[0];
+        const prefix = m[1];
+        const quote = m[2];
+        const rawSrc = m[3];
+        nextSeg += segment.slice(cursor, idx);
+        const dataUrl = await resolveSrc(rawSrc);
+        nextSeg += dataUrl ? `${prefix}${quote}${dataUrl}${quote}` : full;
+        cursor = idx + full.length;
+      }
+      nextSeg += segment.slice(cursor);
+      segment = nextSeg;
+    }
+
+    rebuilt.push(segment);
+    if (i + 1 < parts.length && parts[i + 1] !== undefined) {
+      rebuilt.push(parts[i + 1]);
+    }
+  }
+
+  return rebuilt.join("");
+}
 
 function escapeHtml(s: string): string {
   return s
@@ -169,13 +328,18 @@ ${bodyHtml}
 
 export async function exportNoteAsHtml(params: {
   noteTitle: string;
+  noteRelPath?: string | null;
   markdown: string;
   codeOutputs: Record<string, CodeRunSnapshot>;
   includeOutputs?: boolean;
 }): Promise<string | null> {
+  const inlinedMd = await inlineMarkdownImagesAsBase64(
+    params.markdown,
+    params.noteRelPath
+  );
   const html = buildStandaloneHtml({
     title: params.noteTitle,
-    markdown: params.markdown,
+    markdown: inlinedMd,
     codeOutputs: params.codeOutputs,
     includeOutputs: params.includeOutputs,
   });
@@ -190,15 +354,21 @@ export async function exportNoteAsHtml(params: {
 
 export async function exportNoteAsMarkdown(params: {
   noteTitle: string;
+  noteRelPath?: string | null;
   markdown: string;
   codeOutputs: Record<string, CodeRunSnapshot>;
   includeOutputs: boolean;
+  inlineImagesAsBase64?: boolean;
 }): Promise<string | null> {
-  const md = buildMarkdownWithOutputs(
+  const mdWithOutputs = buildMarkdownWithOutputs(
     params.markdown,
     params.codeOutputs,
     params.includeOutputs
   );
+  const md =
+    params.inlineImagesAsBase64 === false
+      ? mdWithOutputs
+      : await inlineMarkdownImagesAsBase64(mdWithOutputs, params.noteRelPath);
   return exportSaveFile({
     defaultFilename: `${params.noteTitle}${params.includeOutputs ? "-with-output" : ""}.md`,
     filterName: "Markdown",

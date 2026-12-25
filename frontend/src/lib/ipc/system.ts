@@ -193,6 +193,11 @@ export async function appInstallDownloadedUpdate(
   });
 }
 
+export async function appQuit(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("app_quit");
+}
+
 export async function appRelaunch(): Promise<void> {
   if (!isTauriRuntime()) {
     window.location.reload();

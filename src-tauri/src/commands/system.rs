@@ -380,12 +380,13 @@ pub fn toggle_window_maximize(
 
 #[tauri::command]
 pub fn set_window_background_color(window: WebviewWindow, hex: String) -> Result<(), String> {
-    let Some(color) = parse_hex_window_color(&hex) else {
+    let Some(_color) = parse_hex_window_color(&hex) else {
         return Ok(());
     };
     #[cfg(desktop)]
     {
-        let _ = window.set_background_color(Some(color));
+        // Keep frameless desktop windows transparent so CSS `rounded-2xl` outer corners clip cleanly
+        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     }
     #[cfg(mobile)]
     {
@@ -456,6 +457,32 @@ pub fn secure_store_get_all(app: AppHandle) -> Result<HashMap<String, String>, S
     secure_store::load_all_secrets(&dir)
 }
 
+
+#[cfg(desktop)]
+pub(crate) fn quit_docrun_cleanly(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.acp.force_kill_on_exit();
+        state.ai_workbench.force_kill_all_on_exit();
+    }
+    for (_, w) in app.webview_windows() {
+        let _ = w.destroy();
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+pub fn app_quit(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        quit_docrun_cleanly(&app);
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
 
 #[tauri::command]
 pub fn app_relaunch(app: AppHandle) -> Result<(), String> {

@@ -19,10 +19,10 @@ export const HOME_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DocRun — 本地优先的编程笔记、沉浸阅读与多语言沙箱软件</title>
-  <meta name="description" content="DocRun (docrun.ink)：100% 本地标准 Markdown 双模笔记 × 网页/RSS/EPUB/AZW3/PDF 原生阅读空间 × 不限语言的本地隔离沙箱 × 墨水屏（DocRun Ink）与全平台同步。" />
-  <meta property="og:title" content="DocRun — 写笔记、读好书、原地跑代码" />
-  <meta property="og:description" content="本地优先的跨端编程学习、技术写作与沉浸阅读软件，支持 Linux / Windows / macOS / Android / 墨水屏。" />
+  <title>DocRun — 本地优先的编程笔记、AI 工作台、沉浸阅读与多语言沙箱</title>
+  <meta name="description" content="DocRun (docrun.ink)：100% 本地标准 Markdown 双模笔记 × Codex 风格本地 AI 工作台（多分支拆分 / 独立多标签悬浮窗 / Git Diff）× 网页/RSS/EPUB/AZW3/PDF 原生阅读空间 × 不限语言的本地隔离沙箱 × 墨水屏（DocRun Ink）与全平台加密同步。" />
+  <meta property="og:title" content="DocRun — 写笔记、读好书、跑代码、控 AI" />
+  <meta property="og:description" content="本地优先的跨端编程学习、技术写作、沉浸阅读与本地 AI 编码工作台，支持 Linux / Windows / macOS / Android / 墨水屏。" />
   <meta property="og:url" content="https://docrun.ink/" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -377,11 +377,12 @@ export const HOME_HTML = `<!doctype html>
         <div class="badge-row">
           <span class="badge badge-accent"><span class="dot"></span><span id="versionBadge">最新发布加载中...</span></span>
           <span class="badge" data-i18n="heroBadge2">100% 本地标准 .md · 零数据锁死</span>
+          <span class="badge" data-i18n="heroBadgeAI">内置 Codex 风格本地 AI 工作台</span>
           <span class="badge" data-i18n="heroBadge3">支持墨水屏 DocRun Ink</span>
         </div>
-        <h1 data-i18n="heroTitle">写笔记、读好书、原地跑代码</h1>
+        <h1 data-i18n="heroTitle">写笔记、读好书、跑代码、控 AI</h1>
         <p class="hero-sub" data-i18n="heroSub">
-          本地优先的跨端编程学习、技术写作与沉浸阅读软件：标准 Markdown 双模编辑器 × 网页/RSS/原生电子书阅读空间 × 不限语言的本地隔离沙箱，现已支持百度网盘、WebDAV 与 Git 双向同步。
+          本地优先的跨端编程学习、技术写作、沉浸阅读与 AI 编码工作台：标准 Markdown 双模编辑器 × Codex 风格本地 AI 工作台（多分支拆分 / 独立多标签悬浮窗 / Git Worktree &amp; Diff）× 网页/RSS/原生电子书阅读空间 × 不限语言的本地隔离沙箱 × 端到端加密云同步。
         </p>
         <div class="cta-row">
           <a id="primaryDownloadBtn" href="#download" class="btn-primary">
@@ -398,21 +399,21 @@ export const HOME_HTML = `<!doctype html>
         <div class="preview-shell">
           <div class="preview-bar">
             <div class="traffic"><span></span><span></span><span></span></div>
-            <div style="font-family: ui-monospace, monospace;">Vault / Rust-入门练习.md  ⇄  沉浸阅读空间</div>
-            <div>bwrap 断网沙箱 · 水墨/9套皮肤</div>
+            <div style="font-family: ui-monospace, monospace;">DocRun · 笔记空间 ⇄ AI 工作台（Antigravity CLI / ACP）</div>
+            <div>独立多标签悬浮窗 · bwrap 沙箱 · 9套皮肤</div>
           </div>
           <div class="preview-grid">
             <div class="pane">
               <div class="pane-tag">Markdown 双模笔记 + 本地多语言沙箱</div>
               <h3>Rust 所有权与零拷贝练习</h3>
-              <p>任意代码块按 <code>Ctrl+Enter</code> 即刻在本地隔离沙箱运行，支持交互式 Stdin 与报错行号红框提示。</p>
+              <p>任意代码块按 <code>Ctrl+Enter</code> 即刻在本地隔离沙箱运行，支持实时 Stdin、富媒体图表、报错 AI Diff 一键修复与 Markdown 图片 Base64 导出。</p>
               <div class="code-card">
                 <div class="code-head">
                   <span>rust · sandbox (no-network, 15s)</span>
                   <button type="button" class="run-btn" id="demoRunBtn">▶ 运行代码</button>
                 </div>
 <pre>fn main() {
-    let items = ["Markdown", "Reader", "Sandbox", "E-Ink"];
+    let items = ["Markdown", "AI Workbench", "Reader", "Sandbox"];
     for (i, name) in items.iter().enumerate() {
         println!("[{}] DocRun :: {}", i + 1, name);
     }
@@ -421,13 +422,13 @@ export const HOME_HTML = `<!doctype html>
               </div>
             </div>
             <div class="pane">
-              <div class="pane-tag">三合一沉浸阅读空间</div>
-              <h3>网页净化 · 原生电子书 · RSS 订阅</h3>
-              <p>内置抓取与防盗链图片离线缓存，直接打开 <strong>EPUB / AZW3 / MOBI / TXT / CBZ / PDF</strong> 原版排版，阅读到关键段落随时划词高亮与摘录回链：</p>
-              <p>「<span class="hl">好工具应该把数据留在用户自己手里，同时把阅读、实验与沉淀压缩成一条无缝闭环。</span>」</p>
+              <div class="pane-tag">Codex 风格 AI 工作台 × 三合一沉浸阅读</div>
+              <h3>多分支并行 Agent · 独立悬浮窗 · 网页与电子书直读</h3>
+              <p>点击左上角图标一键切入 <strong>AI 工作台</strong>：基于当前上下文分叉多条独立分支、弹出脱离本体的经典 QQ 多标签悬浮窗、内置 <strong>Git Worktree &amp; Diff</strong> 审阅；或切回专注单窗阅读 <strong>EPUB / AZW3 / PDF / RSS</strong>：</p>
+              <p>「<span class="hl">好工具应该把数据留在用户自己手里，把阅读、写代码、AI 协作与知识沉淀压缩成一条无缝闭环。</span>」</p>
               <div class="clip-note">
-                <strong>📎 批注已同步至笔记库 · [[Rust-入门练习]]</strong>
-                <span style="color:var(--text-muted)">支持百度网盘（docrun.ink 免配置一键登录）、WebDAV（坚果云 / Alist）与 Git 双向增量同步。</span>
+                <strong>✦ AI 工作台已接入 @笔记 引用与项目持久记忆 · 本地 MCP Server 就绪</strong>
+                <span style="color:var(--text-muted)">支持百度网盘、WebDAV、S3/R2 与 Git 三向双向加密同步（可选 E2EE 端到端加密）。</span>
               </div>
             </div>
           </div>
@@ -443,34 +444,34 @@ export const HOME_HTML = `<!doctype html>
         </div>
         <div class="grid-3">
           <div class="card">
+            <div class="card-icon">✦</div>
+            <h3 data-i18n="fAI_Title">Codex 风格本地 AI 工作台</h3>
+            <p data-i18n="fAI_Desc">接入 Antigravity CLI 与可扩展 ACP 协议，支持无限嵌套项目树、基于当前上下文分叉拆分分支路线、独立桌面悬浮窗与经典 QQ 左侧多标签合并、系统托盘驻留、Git Worktree 隔离合并、全自动审批、@笔记 引用与项目持久记忆。</p>
+          </div>
+          <div class="card">
             <div class="card-icon">M↓</div>
             <h3 data-i18n="f1Title">100% 本地标准 Markdown</h3>
-            <p data-i18n="f1Desc">磁盘永远保存干净的 GFM .md 文件。所见即所得与 CodeMirror 6 纯源码无损切换，支持 / 块菜单、[[ 双链自动重写、KaTeX 公式、Mermaid 图表与 SQLite FTS5 中文全文检索。</p>
+            <p data-i18n="f1Desc">磁盘永远保存干净的 GFM .md 文件，导出支持本地图片自动转为 Base64 单文件内嵌。所见即所得与 CodeMirror 6 无损切换，支持 / 块菜单、[[ 双链重写、KaTeX、Mermaid、FSRS 间隔重复闪卡与 SQLite FTS5 中文全文检索。</p>
           </div>
           <div class="card">
             <div class="card-icon">&gt;_</div>
             <h3 data-i18n="f2Title">不限语言的本地隔离沙箱</h3>
-            <p data-i18n="f2Desc">Linux 优先 Bubblewrap + Landlock 兜底，macOS 使用 Seatbelt，Windows 使用 Win32 Job Objects。内置 12 种语言模板并支持 TOML 声明式扩展，支持实时 Stdin 交互。</p>
+            <p data-i18n="f2Desc">Linux 优先 Bubblewrap + Landlock 兜底，macOS 使用 Seatbelt，Windows 使用 Win32 Job Objects。内置 12 种语言模板并支持 TOML 自定义扩展、实时 Stdin、matplotlib 富媒体图表输出与 AI 报错 Diff 一键修复。</p>
           </div>
           <div class="card">
             <div class="card-icon">📖</div>
             <h3 data-i18n="f3Title">网页 · 电子书 · RSS 三合一阅读</h3>
-            <p data-i18n="f3Desc">类简悦网页正文净化与多色批注、原生书架直读 EPUB/AZW3/MOBI/TXT/CBZ/PDF、RSS 启动与定时自动刷新，教程里的代码还能原地一键试跑。</p>
+            <p data-i18n="f3Desc">极简专注单窗阅读：网页正文净化单行顶栏与多色批注、原生书架直读 EPUB/AZW3/MOBI/TXT/CBZ/PDF.js、RSS 自动刷新与批注汇总同步读书笔记，教程代码原地试跑并附带浏览器剪藏插件。</p>
           </div>
           <div class="card">
             <div class="card-icon">◐</div>
             <h3 data-i18n="f4Title">墨水屏专版（DocRun Ink）</h3>
-            <p data-i18n="f4Desc">专为电纸书和平板打磨独立共存的 DocRun Ink APK：纯黑白高对比、全链路零动画无残影、音量键翻页与内容感知自适应分页，同时支持系统「打开方式」与「分享到 DocRun」。</p>
+            <p data-i18n="f4Desc">专为电纸书和平板打磨独立共存的 DocRun Ink APK：纯黑白高对比、全链路零动画无残影、音量键翻页与闪卡复习、内容感知自适应分页，同时支持系统「打开方式」与「分享到 DocRun」。</p>
           </div>
           <div class="card">
             <div class="card-icon">☁</div>
-            <h3 data-i18n="f5Title">多端云同步与局域网伴侣</h3>
-            <p data-i18n="f5Desc">支持单同步商清晰切换：百度网盘官方 OAuth 免配置一键双向同步、WebDAV（坚果云/Nextcloud/Alist）或 Git 仓库；手机同 Wi-Fi 扫码即可连接桌面伴侣远程执行代码。</p>
-          </div>
-          <div class="card">
-            <div class="card-icon">⚙</div>
-            <h3 data-i18n="f6Title">EmEditor 风格专业效率工具</h3>
-            <p data-i18n="f6Desc">内置文本批量清洗、CSV/TSV 表格编辑器、超大文件流式查看与拆分合并、文档差异对比、Base64/十六进制检视与 JavaScript 自动化宏脚本。</p>
+            <h3 data-i18n="f5Title">三向加密云同步与本地 MCP Server</h3>
+            <p data-i18n="f5Desc">支持百度网盘、WebDAV、S3/R2/OSS 与 Git 三向同步及可选 E2EE 端到端加密、AES-256-GCM 本地凭据库；内置标准 JSON-RPC 2.0 MCP Server 与局域网跨端伴侣，以及 EmEditor 风格文本效率工具箱。</p>
           </div>
         </div>
       </div>
@@ -597,25 +598,26 @@ export const HOME_HTML = `<!doctype html>
           navDownload: "Downloads",
           navPrivacy: "Privacy",
           heroBadge2: "100% Local Standard .md · Zero Lock-in",
+          heroBadgeAI: "Built-In Codex-Style AI Workbench",
           heroBadge3: "Dedicated E-Ink Edition (DocRun Ink)",
-          heroTitle: "Take Notes, Read Deeply, Run Code Inline",
-          heroSub: "A local-first cross-platform workspace combining dual-mode Markdown, Web/RSS/EPUB/AZW3/PDF Reader, multi-language isolated sandbox, and Baidu Netdisk / WebDAV / Git bidirectional sync.",
+          heroTitle: "Write Notes, Read Deeply, Run Code & Drive AI",
+          heroSub: "A local-first cross-platform workspace uniting dual-mode Markdown, Codex-style local AI Workbench (context-forking branches, detached multi-tab floating windows, Git Worktree & Diff), Web/RSS/EPUB/PDF Reader, multi-language sandbox, and E2EE cloud sync.",
           allPlatforms: "All Platforms & E-Ink",
           platformNote: "Available for Linux (.deb / .AppImage) · Windows · macOS (Apple Silicon / Intel) · Android & DocRun Ink E-Ink",
-          featTitle: "One Focused Workspace for Technical Learning",
+          featTitle: "One Focused Workspace for Technical Learning & AI Coding",
           featSub: "No proprietary cloud silos. Native speed powered by Rust & Tauri v2.",
+          fAI_Title: "Codex-Style Local AI Workbench",
+          fAI_Desc: "Powered by Antigravity CLI & extensible ACP: nested project trees, context-forking split branches, detached OS floating windows with classic QQ multi-tab merge, system tray, Git Worktree & Diff review, full-auto mode, @note mentions, and project memory.",
           f1Title: "100% Local Standard Markdown",
-          f1Desc: "Clean CommonMark + GFM .md files on disk. Lossless WYSIWYG / CodeMirror 6 toggle, slash commands, wikilinks with auto-rename, KaTeX, Mermaid, and SQLite FTS5 search.",
+          f1Desc: "Clean CommonMark + GFM .md files on disk with Base64 image inlining on export. Lossless WYSIWYG / CodeMirror 6 toggle, slash commands, wikilinks, KaTeX, Mermaid, FSRS flashcards, and SQLite FTS5 search.",
           f2Title: "Language-Agnostic Local Sandbox",
-          f2Desc: "Bubblewrap + Landlock on Linux, Seatbelt on macOS, Job Objects on Windows. 12 built-in languages + custom TOML runners with live stdin and inline error diagnostics.",
+          f2Desc: "Bubblewrap + Landlock on Linux, Seatbelt on macOS, Job Objects on Windows. 12 built-in languages + custom TOML runners, live stdin, rich matplotlib charts, and 1-click AI diff fixes.",
           f3Title: "Web, E-Book & RSS Reader",
-          f3Desc: "Readability web clipping with offline image cache, native EPUB/AZW3/MOBI/TXT/CBZ/PDF bookshelf, scheduled RSS auto-refresh, and runnable tutorial code blocks.",
+          f3Desc: "Focused single-pane reading: compact web reader bar with multi-color highlights, native EPUB/AZW3/MOBI/TXT/CBZ/PDF.js shelf, scheduled RSS refresh, runnable tutorial snippets, and browser web clipper.",
           f4Title: "DocRun Ink for E-Ink Readers",
-          f4Desc: "Co-installable monochrome APK engineered for E-Ink tablets: zero animations, zero ghosting, volume-key paging, adaptive pagination, and Android share/open-with intents.",
-          f5Title: "Cloud Sync & LAN Companion",
-          f5Desc: "Clean single-provider sync: 1-click Baidu Netdisk OAuth, WebDAV (Jianguoyun/Nextcloud/Alist), or Git. Pair phones over LAN QR to run desktop sandboxes remotely.",
-          f6Title: "Pro Text & Data Workbench",
-          f6Desc: "EmEditor-inspired text cleanup, CSV/TSV grid editor, huge-file streaming viewer & splitter, document diff merge, Base64/hex inspector, and JS macros.",
+          f4Desc: "Co-installable monochrome APK engineered for E-Ink tablets: zero animations, zero ghosting, volume-key paging & flashcard review, adaptive pagination, and Android share/open-with intents.",
+          f5Title: "E2EE Cloud Sync & Built-In MCP Server",
+          f5Desc: "3-way sync via Baidu Netdisk, WebDAV, S3/R2/OSS, or Git with optional E2EE encryption and AES-256-GCM secret store; built-in JSON-RPC 2.0 MCP Server, LAN Companion, and EmEditor-style text workbench.",
           dlTitle: "Download DocRun",
           dlSub: "Live builds synced directly from GitHub Releases with optional China download mirror.",
           mirrorLabel: "Use China Download Mirror (ghfast.top)",
@@ -646,7 +648,7 @@ export const HOME_HTML = `<!doctype html>
         demoBtn.addEventListener("click", function () {
           demoOut.textContent = "⏳ 正在 bwrap 无网络隔离沙箱中编译运行...";
           setTimeout(function () {
-            demoOut.innerHTML = "[1] DocRun :: Markdown<br>[2] DocRun :: Reader<br>[3] DocRun :: Sandbox<br>[4] DocRun :: E-Ink<br><span style='opacity:0.75'>✓ exit_code=0 · 42ms · network=blocked · host_fs=read-only</span>";
+            demoOut.innerHTML = "[1] DocRun :: Markdown<br>[2] DocRun :: AI Workbench<br>[3] DocRun :: Reader<br>[4] DocRun :: Sandbox<br><span style='opacity:0.75'>✓ exit_code=0 · 42ms · network=blocked · host_fs=read-only</span>";
           }, 260);
         });
       }

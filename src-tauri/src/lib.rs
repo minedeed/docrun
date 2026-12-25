@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod ai;
+pub mod ai_workbench;
 pub mod baidu_pan;
 pub mod commands;
 pub mod companion;
@@ -18,6 +19,7 @@ pub use state::AppStatus;
 
 use commands::acp::*;
 use commands::ai::*;
+use commands::ai_workbench::*;
 use commands::reader::*;
 use commands::runner::*;
 use commands::sync::*;
@@ -30,7 +32,11 @@ use state::enqueue_open_files;
 #[cfg(any(desktop, target_os = "ios", test))]
 use state::extract_openable_paths;
 #[cfg(desktop)]
-use tauri::Manager;
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager,
+};
 #[cfg(test)]
 use tauri::Url;
 
@@ -58,21 +64,93 @@ pub fn run() {
                 app.restart();
             }
         }))
-        .on_window_event(|window, event| {
-            // Once the main window is destroyed (after frontend `onCloseRequested` flushes saves),
-            // tear down any hidden/auxiliary windows (`docrun-reader-webview`, `docrun-baidu-oauth`)
-            // and exit cleanly so no headless background process stays alive holding the single-instance lock.
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                let app = window.app_handle();
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.acp.force_kill_on_exit();
-                }
-                for (label, w) in app.webview_windows() {
-                    if label != "main" {
-                        let _ = w.destroy();
+        .setup(|app| {
+            let show_main = MenuItem::with_id(app, "tray_show_main", "显示 DocRun 主窗口", true, None::<&str>)?;
+            let show_ai = MenuItem::with_id(app, "tray_show_ai", "打开 AI 工作台", true, None::<&str>)?;
+            let show_floats = MenuItem::with_id(app, "tray_show_floats", "显示全部悬浮对话窗", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "彻底退出 DocRun", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_main, &show_ai, &show_floats, &sep, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("docrun-tray")
+                .tooltip("DocRun — 笔记与 AI 工作台")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "tray_show_main" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
                     }
+                    "tray_show_ai" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_handle.emit("docrun://tray-open-ai", serde_json::json!({}));
+                    }
+                    "tray_show_floats" => {
+                        for (label, w) in app_handle.webview_windows() {
+                            if label.starts_with("ai-float-") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                    "tray_quit" => {
+                        quit_docrun_cleanly(app_handle);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            let label = window.label().to_string();
+            if let Some(win_id) = label.strip_prefix("ai-float-") {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    let _ = window.app_handle().emit(
+                        "ai-workbench://floating-window-closed",
+                        serde_json::json!({ "winId": win_id }),
+                    );
                 }
-                app.exit(0);
+                return;
+            }
+            // Note: clicking the main window close button hides main to the system tray (handled in frontend
+            // `onCloseRequested`), keeping independent `ai-float-*` desktop chat windows alive.
+            // If `main` is ever force-destroyed while no floating chat windows exist, exit cleanly.
+            if label == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                let has_floating = app
+                    .webview_windows()
+                    .keys()
+                    .any(|k| k.starts_with("ai-float-"));
+                if !has_floating {
+                    quit_docrun_cleanly(app);
+                }
             }
         });
 
@@ -207,6 +285,7 @@ pub fn run() {
             app_check_update,
             app_download_update,
             app_open_downloaded_update,
+            app_quit,
             app_relaunch,
             reader_list_all_highlights,
             reader_sync_reading_note,
@@ -230,7 +309,34 @@ pub fn run() {
             acp_set_config_option,
             acp_set_mode,
             acp_respond_permission,
-            acp_register_docrun_mcp
+            acp_register_docrun_mcp,
+            ai_wb_list_providers,
+            ai_wb_inspect_workspace,
+            ai_wb_thread_status,
+            ai_wb_connect_thread,
+            ai_wb_disconnect_thread,
+            ai_wb_send_prompt,
+            ai_wb_cancel_thread,
+            ai_wb_set_config_option,
+            ai_wb_set_mode,
+            ai_wb_respond_permission,
+            ai_wb_set_auto_approve,
+            ai_wb_create_worktree,
+            ai_wb_remove_worktree,
+            ai_wb_merge_worktree,
+            ai_wb_git_changes,
+            ai_wb_git_file_diff,
+            ai_wb_git_revert_file,
+            ai_wb_list_project_files,
+            ai_wb_read_context_file,
+            ai_wb_load_state,
+            ai_wb_save_state,
+            ai_wb_patch_state,
+            ai_wb_open_floating_window,
+            ai_wb_close_floating_window,
+            ai_wb_focus_floating_window,
+            ai_wb_show_main_window,
+            ai_wb_dock_thread_to_main
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

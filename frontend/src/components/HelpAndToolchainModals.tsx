@@ -35,7 +35,7 @@ export default function HelpAndToolchainModals({
       {/* Toolchain Install Guide Modal */}
       {activeToolchainGuide && (
         <div
-          className="docrun-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          className="docrun-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4 backdrop-blur-sm"
           onClick={onCloseToolchain}
         >
           <div

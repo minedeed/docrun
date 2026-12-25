@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod ai;
+pub mod ai_workbench;
 pub mod reader;
 pub mod runner;
 pub mod sync;

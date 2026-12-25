@@ -44,7 +44,7 @@ jobs:
           body: |
             ## DocRun ${{ steps.meta.outputs.tag_name }}
 
-            本地优先跨端 Markdown 笔记 × 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3 & MOBI & TXT & CBZ & PDF）× 多语言本地沙箱 × 百度网盘 / WebDAV / S3 (R2) / Git 云同步与多端备份。
+            本地优先跨端 Markdown 笔记 × Codex 风格本地 AI 工作台（Antigravity CLI / 上下文分支拆分 / 独立多标签悬浮窗 / 系统托盘 / Git Worktree & Diff）× 沉浸阅读空间（网页净化 / RSS 订阅 / 原生 EPUB & AZW3 & MOBI & TXT & CBZ & PDF）× 多语言本地沙箱 × 百度网盘 / WebDAV / S3 (R2) / Git 加密云同步与多端备份。
 
             ### 包含安装包
             - **Android 标准版**：`DocRun-android-arm64.apk`

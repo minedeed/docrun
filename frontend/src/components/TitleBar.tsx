@@ -7,12 +7,15 @@ import {
   Check,
   ChevronRight,
   Cloud,
+  Code,
   Columns2,
   Copy,
   Download,
+  Eye,
   FilePlus2,
   FileUp,
   FolderInput,
+  Globe,
   Highlighter,
   Info,
   Loader2,
@@ -28,6 +31,7 @@ import {
   Settings,
   Sparkles,
   Square,
+  Terminal,
   Wifi,
   X,
   ZoomIn,
@@ -35,6 +39,7 @@ import {
 import type { EditorMode } from "./MarkdownEditor";
 import { useT } from "../lib/i18n";
 import {
+  appQuit,
   isMobilePlatform,
   isTauriRuntime,
   toggleWindowMaximize,
@@ -74,7 +79,7 @@ interface MenuItem {
   onClick?: () => void;
 }
 
-export type WorkspaceViewMode = "editor" | "split" | "reader";
+export type WorkspaceViewMode = "editor" | "reader";
 
 interface TitleBarProps {
   status: AppStatus | null;
@@ -83,7 +88,6 @@ interface TitleBarProps {
   editorMode: EditorMode;
   showSidebar: boolean;
   showReader: boolean;
-  workspaceView: WorkspaceViewMode;
   splitMode: boolean;
   focusMode: boolean;
   appTheme: AppTheme;
@@ -103,7 +107,6 @@ interface TitleBarProps {
   onSave: () => void;
   onToggleSidebar: () => void;
   onToggleReader: () => void;
-  onChangeWorkspaceView: (view: WorkspaceViewMode) => void;
   onToggleSplit: () => void;
   onToggleFocusMode: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
@@ -125,8 +128,11 @@ interface TitleBarProps {
   onOpenGraph: () => void;
   onOpenCompanion: () => void;
   onOpenHighlightsHub?: () => void;
+  onOpenWebReader?: () => void;
   onOpenFlashcards?: () => void;
   onOpenAiAssistant?: () => void;
+  aiWorkbenchMode?: boolean;
+  onToggleAiWorkbenchMode?: () => void;
   onOpenCalendarStats?: () => void;
   onExportHtml: () => void;
   onExportMarkdown: () => void;
@@ -142,7 +148,6 @@ export default function TitleBar({
   editorMode,
   showSidebar,
   showReader,
-  workspaceView,
   splitMode,
   focusMode,
   appTheme,
@@ -160,7 +165,6 @@ export default function TitleBar({
   onSave,
   onToggleSidebar,
   onToggleReader,
-  onChangeWorkspaceView,
   onToggleSplit,
   onToggleFocusMode,
   onChangeEditorMode,
@@ -182,8 +186,11 @@ export default function TitleBar({
   onOpenGraph,
   onOpenCompanion,
   onOpenHighlightsHub,
+  onOpenWebReader,
   onOpenFlashcards,
   onOpenAiAssistant,
+  aiWorkbenchMode = false,
+  onToggleAiWorkbenchMode,
   onOpenCalendarStats,
   onExportHtml,
   onExportMarkdown,
@@ -453,9 +460,9 @@ export default function TitleBar({
         ...(isDesktopTauri
           ? [
               {
-                label: "退出 DocRun",
+                label: "彻底退出 DocRun",
                 danger: true,
-                onClick: () => void getCurrentWindow().close(),
+                onClick: () => void appQuit(),
               },
             ]
           : []),
@@ -542,6 +549,14 @@ export default function TitleBar({
               {
                 label: "日记月历与写作统计热力图",
                 onClick: onOpenCalendarStats,
+              },
+            ]
+          : []),
+        ...(onOpenWebReader
+          ? [
+              {
+                label: "网页链接净化阅读…",
+                onClick: onOpenWebReader,
               },
             ]
           : []),
@@ -636,47 +651,19 @@ export default function TitleBar({
       id: "tools",
       label: t("menu.tools"),
       items: [
-        {
-          label: t("menu.textWorkbench"),
-          shortcut: "Ctrl+Shift+E",
-          onClick: onOpenTextWorkbench,
-        },
-        {
-          label: t("menu.encodeDecode"),
-          shortcut: "Ctrl+Shift+B",
-          onClick: onOpenEncodeDecode,
-        },
-        {
-          label: t("menu.csvEditor"),
-          shortcut: "Ctrl+Shift+G",
-          onClick: onOpenCsvEditor,
-        },
-        {
-          label: t("menu.largeFile"),
-          shortcut: "Ctrl+Shift+L",
-          onClick: onOpenLargeFile,
-          dividerAfter: true,
-        },
-        {
-          label: t("menu.diffCompare"),
-          shortcut: "Ctrl+Shift+D",
-          onClick: onOpenDiffCompare,
-        },
-        {
-          label: t("menu.macros"),
-          shortcut: "Ctrl+Shift+M",
-          onClick: onOpenMacros,
-          dividerAfter: true,
-        },
-        {
-          label: t("menu.companion"),
-          onClick: onOpenCompanion,
-        },
         ...(onOpenAiAssistant
           ? [
               {
-                label: "AI 助手（Antigravity ACP / BYOK）",
+                label: "AI 侧边栏助手（Antigravity / BYOK）",
                 onClick: onOpenAiAssistant,
+              },
+            ]
+          : []),
+        ...(onOpenWebReader
+          ? [
+              {
+                label: "网页链接净化阅读…",
+                onClick: onOpenWebReader,
               },
             ]
           : []),
@@ -685,9 +672,60 @@ export default function TitleBar({
               {
                 label: "全局高亮批注汇总与读书笔记同步",
                 onClick: onOpenHighlightsHub,
+                dividerAfter: true,
               },
             ]
           : []),
+        {
+          label: t("menu.companion"),
+          onClick: onOpenCompanion,
+          dividerAfter: true,
+        },
+        {
+          label: isEn ? "Text & File Toolbox" : "扩展文本工具箱",
+          submenuGroups: [
+            {
+              title: isEn ? "Text & Data" : "文本与数据处理",
+              items: [
+                {
+                  label: t("menu.textWorkbench"),
+                  shortcut: "Ctrl+Shift+E",
+                  onClick: onOpenTextWorkbench,
+                },
+                {
+                  label: t("menu.encodeDecode"),
+                  shortcut: "Ctrl+Shift+B",
+                  onClick: onOpenEncodeDecode,
+                },
+                {
+                  label: t("menu.csvEditor"),
+                  shortcut: "Ctrl+Shift+G",
+                  onClick: onOpenCsvEditor,
+                },
+                {
+                  label: t("menu.largeFile"),
+                  shortcut: "Ctrl+Shift+L",
+                  onClick: onOpenLargeFile,
+                },
+              ],
+            },
+            {
+              title: isEn ? "Diff & Automation" : "对比与自动化",
+              items: [
+                {
+                  label: t("menu.diffCompare"),
+                  shortcut: "Ctrl+Shift+D",
+                  onClick: onOpenDiffCompare,
+                },
+                {
+                  label: t("menu.macros"),
+                  shortcut: "Ctrl+Shift+M",
+                  onClick: onOpenMacros,
+                },
+              ],
+            },
+          ],
+        },
       ],
     },
     {
@@ -722,13 +760,37 @@ export default function TitleBar({
     >
       {/* Left: App Icon + Top-Left Menu Bar + Active File + Flexible Drag Region */}
       <div className="flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-visible">
-        {!compactBar && (
-          <div
-            className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400"
-            title="DocRun (docrun.ink)"
+        {isDesktopTauri && onToggleAiWorkbenchMode ? (
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            onClick={onToggleAiWorkbenchMode}
+            className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+              aiWorkbenchMode
+                ? "bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/55 hover:bg-sky-500/35"
+                : "bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 hover:text-sky-300"
+            }`}
+            title={
+              aiWorkbenchMode
+                ? "当前：AI 工作台模式 · 点击一键切回笔记模式 (Ctrl+Shift+A)"
+                : "DocRun · 点击一键切换到 AI 工作台模式 (Ctrl+Shift+A)"
+            }
           >
-            <Sparkles className="h-3.5 w-3.5" />
-          </div>
+            {aiWorkbenchMode ? (
+              <Terminal className="h-3.5 w-3.5" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+          </button>
+        ) : (
+          !compactBar && (
+            <div
+              className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-400"
+              title="DocRun (docrun.ink)"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+            </div>
+          )
         )}
 
         {/* Desktop Menu Bar (文件 / 编辑 / 视图 / 工具 / 帮助) */}
@@ -1107,6 +1169,15 @@ export default function TitleBar({
                       icon: <BookPlus className="h-4 w-4 text-emerald-400" />,
                       action: onImportEbook,
                     },
+                    ...(onOpenWebReader
+                      ? [
+                          {
+                            label: "网页链接净化阅读…",
+                            icon: <Globe className="h-4 w-4 text-sky-400" />,
+                            action: onOpenWebReader,
+                          },
+                        ]
+                      : []),
                     ...(onOpenHighlightsHub
                       ? [
                           {
@@ -1138,7 +1209,7 @@ export default function TitleBar({
                       ? [
                           {
                             label: "AI 助手（Antigravity ACP / BYOK）",
-                            icon: <Sparkles className="h-4 w-4 text-violet-400" />,
+                            icon: <Sparkles className="h-4 w-4 text-sky-400" />,
                             action: onOpenAiAssistant,
                           },
                         ]
@@ -1256,7 +1327,7 @@ export default function TitleBar({
           <span className="mx-1.5 inline-block h-4 w-px shrink-0 bg-slate-800" />
         )}
 
-        {!compactBar && (
+        {!compactBar && !aiWorkbenchMode && (
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -1271,7 +1342,7 @@ export default function TitleBar({
         </button>
         )}
 
-        {activeNotePath && !ultraCompactBar && (
+        {!aiWorkbenchMode && activeNotePath && !ultraCompactBar && (
           <>
             <span
               className="min-w-0 max-w-[240px] flex-initial truncate pl-1.5 font-mono text-xs text-slate-300"
@@ -1307,7 +1378,7 @@ export default function TitleBar({
 
       {/* Right: Search + Sandbox Badge + Mode Toggle + Reader Toggle + Window Controls */}
       <div className="flex h-full shrink-0 items-center gap-1 whitespace-nowrap sm:gap-1.5">
-        {!compactBar && (
+        {!compactBar && !aiWorkbenchMode && (
         <button
           type="button"
           onClick={onOpenCommandPalette}
@@ -1322,7 +1393,7 @@ export default function TitleBar({
         </button>
         )}
 
-        {!compactBar && effectiveBarWidth >= 1280 && (
+        {!compactBar && !aiWorkbenchMode && effectiveBarWidth >= 1280 && (
         <button
           type="button"
           onClick={onOpenCalendarStats ?? onOpenDailyNote}
@@ -1334,19 +1405,7 @@ export default function TitleBar({
         </button>
         )}
 
-        {!compactBar && onOpenAiAssistant && effectiveBarWidth >= 760 && (
-        <button
-          type="button"
-          onClick={onOpenAiAssistant}
-          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-violet-500/35 bg-violet-500/10 px-2 text-[11px] text-violet-300 transition hover:border-violet-400/60 hover:bg-violet-500/20"
-          title="打开 AI 助手（Antigravity ACP / 本地 Ollama / OpenAI 兼容接口）"
-        >
-          <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
-          <span>AI</span>
-        </button>
-        )}
-
-        {!compactBar && effectiveBarWidth >= 1060 && (
+        {!compactBar && !aiWorkbenchMode && effectiveBarWidth >= 1060 && (
         <button
           type="button"
           onClick={onOpenGraph}
@@ -1355,22 +1414,6 @@ export default function TitleBar({
         >
           <Network className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.graph")}</span>
-        </button>
-        )}
-
-        {!compactBar && workspaceView !== "reader" && effectiveBarWidth >= 1120 && (
-        <button
-          type="button"
-          onClick={onToggleSplit}
-          className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition ${
-            splitMode
-              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-              : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-sky-500/40 hover:text-slate-100"
-          }`}
-          title={`${t("menu.toggleSplit")} (${keybindings.toggleSplit})`}
-        >
-          <Columns2 className="h-3 w-3 shrink-0" />
-          <span>{t("bar.split")}</span>
         </button>
         )}
 
@@ -1416,62 +1459,59 @@ export default function TitleBar({
           </button>
         )}
 
-        <div
+        {/* Single Unified Editor Mode Cycle Button: 渲染 -> 源码 -> 分屏 (Desktop) / 渲染 <-> 源码 (Mobile) */}
+        {!aiWorkbenchMode && (
+        <button
+          type="button"
           data-tauri-drag-region="false"
-          className={`${editorModeToggleClassName} h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]`}
+          onClick={() => {
+            if (!compactBar && splitMode) {
+              onToggleSplit();
+              if (editorMode !== "wysiwyg") {
+                onChangeEditorMode("wysiwyg");
+              }
+            } else if (editorMode === "wysiwyg") {
+              onChangeEditorMode("source");
+            } else if (!compactBar) {
+              onToggleSplit();
+            } else {
+              onChangeEditorMode("wysiwyg");
+            }
+          }}
+          className={`${editorModeToggleClassName} h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition ${
+            (!compactBar && splitMode) || editorMode === "source"
+              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+              : "border-slate-800/90 bg-slate-950/70 text-slate-300 hover:border-sky-500/40 hover:text-slate-100"
+          }`}
+          title={
+            compactBar
+              ? editorMode === "wysiwyg"
+                ? `当前：${t("bar.wysiwyg")} · 点击切换到${t("bar.source")}`
+                : `当前：${t("bar.source")} · 点击切换到${t("bar.wysiwyg")}`
+              : splitMode
+                ? `当前：${t("bar.split")} · 点击切换回${t("bar.wysiwyg")} (${keybindings.toggleSplit})`
+                : editorMode === "wysiwyg"
+                  ? `当前：${t("bar.wysiwyg")} · 点击切换：${t("bar.wysiwyg")} → ${t("bar.source")} → ${t("bar.split")}`
+                  : `当前：${t("bar.source")} · 点击切换到${t("bar.split")} (${keybindings.toggleSplit})`
+          }
         >
-          <button
-            type="button"
-            onClick={() => onChangeEditorMode("wysiwyg")}
-            className={`whitespace-nowrap rounded px-2 py-0.5 leading-none transition ${
-              editorMode === "wysiwyg"
-                ? "bg-sky-500/20 text-sky-300"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            {t("bar.wysiwyg")}
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeEditorMode("source")}
-            className={`whitespace-nowrap rounded px-2 py-0.5 leading-none transition ${
-              editorMode === "source"
-                ? "bg-sky-500/20 text-sky-300"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            {t("bar.source")}
-          </button>
-        </div>
-
-        {/* 3-way Desktop Workspace View Switcher: Editor Only | Split (Resizable) | Reader Only */}
-        {!compactBar && effectiveBarWidth >= 1024 && (
-        <div
-          data-tauri-drag-region="false"
-          className="flex h-6 shrink-0 items-center rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]"
-          title={`切换工作区视图（分屏模式可拖动中间分割线调节宽度，快捷键 ${keybindings.toggleReader}）`}
-        >
-          {(
-            [
-              ["editor", "仅笔记"],
-              ["split", "分屏"],
-              ["reader", "仅阅读"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => onChangeWorkspaceView(id)}
-              className={`whitespace-nowrap rounded px-2 py-0.5 leading-none transition ${
-                workspaceView === id
-                  ? "bg-sky-500/20 text-sky-300"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+          {!compactBar && splitMode ? (
+            <>
+              <Columns2 className="h-3 w-3 shrink-0" />
+              <span>{t("bar.split")}</span>
+            </>
+          ) : editorMode === "source" ? (
+            <>
+              <Code className="h-3 w-3 shrink-0" />
+              <span>{t("bar.source")}</span>
+            </>
+          ) : (
+            <>
+              <Eye className="h-3 w-3 shrink-0 text-sky-400" />
+              <span>{t("bar.wysiwyg")}</span>
+            </>
+          )}
+        </button>
         )}
 
         {/* Custom Desktop Window Controls */}

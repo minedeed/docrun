@@ -601,6 +601,57 @@ export async function loadVaultAssetBlobUrl(
   }
 }
 
+export async function loadVaultAssetDataUrl(
+  relPath: string
+): Promise<string | null> {
+  const ext = relPath.split(".").pop()?.toLowerCase() ?? "png";
+  const mime =
+    ext === "jpg" || ext === "jpeg"
+      ? "image/jpeg"
+      : ext === "gif"
+        ? "image/gif"
+        : ext === "webp"
+          ? "image/webp"
+          : ext === "avif"
+            ? "image/avif"
+            : ext === "svg"
+              ? "image/svg+xml"
+              : ext === "bmp"
+                ? "image/bmp"
+                : ext === "ico"
+                  ? "image/x-icon"
+                  : "image/png";
+
+  if (!isTauriRuntime()) {
+    const companion = getCompanionClientConfig();
+    if (!companion) return null;
+    try {
+      const resp = await fetch(
+        `${companion.url.replace(/\/+$/, "")}/api/vault/read-asset`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-DocRun-Token": companion.token,
+          },
+          body: JSON.stringify({ rel_path: relPath }),
+        }
+      );
+      if (!resp.ok) return null;
+      const raw = await resp.arrayBuffer();
+      return `data:${mime};base64,${uint8ToBase64(new Uint8Array(raw))}`;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const raw = await invoke<ArrayBuffer>("vault_read_asset_bytes", { relPath });
+    return `data:${mime};base64,${uint8ToBase64(new Uint8Array(raw))}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function vaultFindOrphanAssets(): Promise<OrphanAssetInfo[]> {
   if (!isTauriRuntime()) {
     if (getCompanionClientConfig()) {

@@ -45,6 +45,7 @@ interface ChatTurn {
 
 interface AiAssistantModalProps {
   open: boolean;
+  docked?: boolean;
   initialPrompt?: string | null;
   activeNotePath: string | null;
   activeNoteMarkdown: string;
@@ -58,6 +59,7 @@ const AI_DRAWER_ENGINE_KEY = "docrun_ai_drawer_engine_v1";
 
 export default function AiAssistantModal({
   open,
+  docked = false,
   initialPrompt,
   activeNotePath,
   activeNoteMarkdown,
@@ -142,13 +144,13 @@ export default function AiAssistantModal({
   }, [open, initialPrompt]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || docked) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, docked, onClose]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -278,19 +280,19 @@ export default function AiAssistantModal({
 
   if (!open) return null;
 
-  return (
-    <div
-      className="docrun-modal-backdrop fixed inset-0 z-50 flex justify-end backdrop-blur-xs"
-      onClick={onClose}
-    >
+  const panelBody = (
       <aside
-        className="docrun-popover flex h-full w-full max-w-xl flex-col border-l border-slate-700/80 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+        className={
+          docked
+            ? "flex h-full min-h-0 w-full flex-col bg-slate-900/85"
+            : "docrun-popover flex h-full w-full max-w-xl flex-col border-l border-slate-700/80 shadow-2xl"
+        }
+        onClick={docked ? undefined : (e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <Sparkles className="h-4 w-4 shrink-0 text-violet-400" />
+            <Sparkles className="h-4 w-4 shrink-0 text-sky-400" />
             <div className="min-w-0">
               <div className="truncate text-sm font-semibold text-slate-100">
                 {engine === "acp"
@@ -312,7 +314,7 @@ export default function AiAssistantModal({
                   onClick={() => setShowConfig((v) => !v)}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition ${
                     showConfig
-                      ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
+                      ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
                       : "border-slate-700 text-slate-300 hover:bg-slate-800"
                   }`}
                   title="模型与 API 配置"
@@ -351,7 +353,7 @@ export default function AiAssistantModal({
                 onClick={() => selectEngine("acp")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   engine === "acp"
-                    ? "bg-violet-500/25 text-violet-200"
+                    ? "bg-sky-500/25 text-sky-200"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
@@ -559,9 +561,9 @@ export default function AiAssistantModal({
                       if (label === "基于笔记库问答") setContextMode("vault_rag");
                       void handleSend(prompt);
                     }}
-                    className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5 text-left text-slate-300 transition hover:border-violet-500/40 hover:text-slate-100"
+                    className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5 text-left text-slate-300 transition hover:border-sky-500/40 hover:text-slate-100"
                   >
-                    <div className="font-medium text-violet-300">{label}</div>
+                    <div className="font-medium text-sky-300">{label}</div>
                     <div className="mt-0.5 line-clamp-2 text-[10px] text-slate-500">
                       {prompt}
                     </div>
@@ -660,7 +662,7 @@ export default function AiAssistantModal({
                 }
               }}
               placeholder="输入问题或写作指令（Enter 发送，Shift+Enter 换行）..."
-              className="min-w-0 flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-500"
+              className="min-w-0 flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-500"
             />
             {streaming ? (
               <button
@@ -676,7 +678,7 @@ export default function AiAssistantModal({
                 type="button"
                 disabled={!input.trim()}
                 onClick={() => void handleSend()}
-                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-violet-500 px-3.5 text-xs font-medium text-white hover:bg-violet-400 disabled:opacity-40"
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>发送</span>
@@ -687,6 +689,18 @@ export default function AiAssistantModal({
           </>
         )}
       </aside>
+  );
+
+  if (docked) {
+    return panelBody;
+  }
+
+  return (
+    <div
+      className="docrun-modal-backdrop fixed inset-0 z-50 flex justify-end backdrop-blur-xs"
+      onClick={onClose}
+    >
+      {panelBody}
     </div>
   );
 }

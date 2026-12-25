@@ -32,6 +32,7 @@ interface SettingsModalProps {
   onTriggerCloudSync?: () => Promise<void>;
   onVaultRestored: () => Promise<void>;
   onOpenCompanion: () => void;
+  onInspectToolchain?: (langId: string) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -44,6 +45,7 @@ export default function SettingsModal({
   onTriggerCloudSync,
   onVaultRestored,
   onOpenCompanion,
+  onInspectToolchain,
   onShowToast,
 }: SettingsModalProps) {
   const { settings, resetSettings } = useDocRunStore();
@@ -216,7 +218,11 @@ export default function SettingsModal({
               />
             )}
             {tab === "sandbox" && (
-              <SandboxTab isEn={isEn} onShowToast={onShowToast} />
+              <SandboxTab
+                isEn={isEn}
+                onInspectToolchain={onInspectToolchain}
+                onShowToast={onShowToast}
+              />
             )}
           </div>
         </div>

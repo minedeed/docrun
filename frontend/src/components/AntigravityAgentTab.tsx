@@ -189,6 +189,7 @@ export default function AntigravityAgentTab({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [expandedToolGroups, setExpandedToolGroups] = useState<Record<string, boolean>>({});
 
   const activeTurnIdRef = useRef<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -523,7 +524,7 @@ export default function AntigravityAgentTab({
                       : "未检测到本机 agy CLI"}
                 </span>
                 {status?.tier_name && (
-                  <span className="shrink-0 rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-200">
+                  <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
                     {status.tier_name}
                   </span>
                 )}
@@ -580,7 +581,7 @@ export default function AntigravityAgentTab({
               onClick={() => setShowAdvanced((v) => !v)}
               className={`rounded-md border p-1 transition ${
                 showAdvanced
-                  ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
+                  ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
                   : "border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
               title="ACP 高级选项（自定义路径 / 终端沙箱）"
@@ -610,7 +611,7 @@ export default function AntigravityAgentTab({
                   void handleConfigChange(modelOption, e.target.value)
                 }
                 disabled={streaming}
-                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-violet-500 disabled:opacity-50"
+                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500 disabled:opacity-50"
                 title="ACP 模型选择"
               >
                 {modelOption.options.map((opt) => (
@@ -627,7 +628,7 @@ export default function AntigravityAgentTab({
                   void handleConfigChange(thoughtOption, e.target.value)
                 }
                 disabled={streaming}
-                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-violet-500 disabled:opacity-50"
+                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500 disabled:opacity-50"
                 title="思考深度（Thinking Level）"
               >
                 {thoughtOption.options.map((opt) => (
@@ -644,7 +645,7 @@ export default function AntigravityAgentTab({
                   void handleConfigChange(modeOption, e.target.value)
                 }
                 disabled={streaming}
-                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-violet-500 disabled:opacity-50"
+                className="rounded-md border border-slate-700/90 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500 disabled:opacity-50"
                 title="Agent 权限与执行模式"
               >
                 {modeOption.options.map((opt) => (
@@ -725,7 +726,7 @@ export default function AntigravityAgentTab({
         {turns.length === 0 && (
           <div className="space-y-3 py-3">
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-slate-300">
-              <div className="flex items-center gap-1.5 font-medium text-violet-300">
+              <div className="flex items-center gap-1.5 font-medium text-sky-300">
                 <ShieldCheck className="h-4 w-4" />
                 <span>Google Antigravity CLI · 官方 ACP 协议直连</span>
               </div>
@@ -765,9 +766,9 @@ export default function AntigravityAgentTab({
                   key={label}
                   type="button"
                   onClick={() => void handleSend(prompt)}
-                  className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5 text-left text-slate-300 transition hover:border-violet-500/40 hover:text-slate-100"
+                  className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5 text-left text-slate-300 transition hover:border-sky-500/40 hover:text-slate-100"
                 >
-                  <div className="font-medium text-violet-300">{label}</div>
+                  <div className="font-medium text-sky-300">{label}</div>
                   <div className="mt-0.5 line-clamp-2 text-[10px] text-slate-500">
                     {prompt}
                   </div>
@@ -807,45 +808,108 @@ export default function AntigravityAgentTab({
                 )}
               </div>
 
-              {/* Collapsible Thinking Chain */}
-              {turn.role === "assistant" && hasThought && (
-                <div className="mb-2 rounded-lg border border-violet-500/20 bg-violet-950/20 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedThoughts((prev) => ({
-                        ...prev,
-                        [turn.id]: !prev[turn.id],
-                      }))
-                    }
-                    className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-violet-300 hover:bg-violet-500/10"
-                  >
-                    {isThoughtOpen ? (
-                      <ChevronDown className="h-3 w-3 shrink-0" />
-                    ) : (
-                      <ChevronRight className="h-3 w-3 shrink-0" />
-                    )}
-                    <Brain className="h-3 w-3 shrink-0" />
-                    <span className="font-medium">
-                      思考过程（{turn.thought?.length ?? 0} 字）
-                    </span>
-                  </button>
-                  {isThoughtOpen && (
-                    <div className="max-h-52 overflow-y-auto border-t border-violet-500/15 px-2.5 py-2 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-300">
-                      {turn.thought}
-                    </div>
-                  )}
-                </div>
-              )}
+              {/* Compact Single-Row Thought + Collapsed Tool Steps */}
+              {turn.role === "assistant" && (hasThought || hasTools) && (() => {
+                const tools = turn.toolCalls ?? [];
+                const toolsOpen = Boolean(expandedToolGroups[turn.id]);
+                const runningTool = tools.find(
+                  (tc) =>
+                    tc.status !== "completed" &&
+                    tc.status !== "done" &&
+                    tc.status !== "failed" &&
+                    tc.status !== "error"
+                );
+                const failedCount = tools.filter(
+                  (tc) => tc.status === "failed" || tc.status === "error"
+                ).length;
 
-              {/* Tool Calls & Diffs */}
-              {turn.role === "assistant" && hasTools && (
-                <div className="mb-2 space-y-1.5">
-                  {turn.toolCalls!.map((tc) => (
-                    <ToolCallCard key={tc.toolCallId} tool={tc} />
-                  ))}
-                </div>
-              )}
+                return (
+                  <div className="mb-2 space-y-1.5">
+                    <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden">
+                      {hasThought && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedThoughts((prev) => ({
+                              ...prev,
+                              [turn.id]: !prev[turn.id],
+                            }))
+                          }
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                            isThoughtOpen
+                              ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                              : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          }`}
+                        >
+                          {isThoughtOpen ? (
+                            <ChevronDown className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 shrink-0" />
+                          )}
+                          <Brain className="h-3 w-3 shrink-0 text-sky-400" />
+                          <span>思考</span>
+                          <span className="text-[10px] opacity-65">
+                            {turn.thought?.length ?? 0}字
+                          </span>
+                        </button>
+                      )}
+
+                      {hasTools && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedToolGroups((prev) => ({
+                              ...prev,
+                              [turn.id]: !prev[turn.id],
+                            }))
+                          }
+                          className={`inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition ${
+                            runningTool
+                              ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                              : toolsOpen
+                                ? "border-slate-700 bg-slate-900 text-slate-200"
+                                : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          }`}
+                        >
+                          {toolsOpen ? (
+                            <ChevronDown className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 shrink-0" />
+                          )}
+                          {runningTool ? (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                          ) : failedCount > 0 ? (
+                            <XCircle className="h-3 w-3 shrink-0 text-rose-400" />
+                          ) : (
+                            <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                          )}
+                          <span className="min-w-0 truncate">
+                            {runningTool
+                              ? `执行中：${runningTool.title || runningTool.name} (${tools.length}步)`
+                              : `已执行 ${tools.length} 步${
+                                  failedCount > 0 ? ` · ${failedCount} 失败` : ""
+                                }`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {hasThought && isThoughtOpen && (
+                      <div className="docrun-ai-expand max-h-52 overflow-y-auto rounded-lg border border-sky-500/20 bg-sky-950/20 px-2.5 py-2 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-300">
+                        {turn.thought}
+                      </div>
+                    )}
+
+                    {hasTools && toolsOpen && (
+                      <div className="docrun-ai-expand max-h-56 space-y-1 overflow-y-auto">
+                        {tools.map((tc) => (
+                          <ToolCallCard key={tc.toolCallId} tool={tc} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Assistant / User Text */}
               <div className="whitespace-pre-wrap break-words leading-relaxed">
@@ -988,7 +1052,7 @@ export default function AntigravityAgentTab({
                 ? "向 Antigravity Agent 下达指令（Enter 发送，Shift+Enter 换行）..."
                 : "输入指令后将自动连接本机 agy acp 并发送..."
             }
-            className="min-w-0 flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-violet-500"
+            className="min-w-0 flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-500"
           />
           {streaming ? (
             <button
@@ -1004,7 +1068,7 @@ export default function AntigravityAgentTab({
               type="button"
               disabled={!input.trim() || connecting}
               onClick={() => void handleSend()}
-              className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-violet-500 px-3.5 text-xs font-medium text-white hover:bg-violet-400 disabled:opacity-40"
+              className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" />
               <span>发送</span>

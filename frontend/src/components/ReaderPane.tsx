@@ -17,7 +17,6 @@ import {
   ArrowUp,
   Bookmark,
   BookOpen,
-  BookPlus,
   Check,
   CheckCheck,
   ChevronLeft,
@@ -117,7 +116,6 @@ import {
 } from "../lib/reader";
 import { useDocRunStore } from "../store/docrunStore";
 import {
-  APP_THEMES,
   isEinkEdition,
   THEME_BY_ID,
   type AppTheme,
@@ -152,6 +150,8 @@ export interface ReaderJumpTarget {
   importedArticle?: LoadedArticle;
   importedBook?: EbookBookMeta;
   openBookById?: { bookId: string; chapterIndex?: number | null };
+  openBooksPanel?: boolean;
+  openUrlBar?: boolean;
   rssItem?: RssItem;
   openRssPanel?: { showPresets?: boolean };
   nonce: number;
@@ -299,6 +299,8 @@ const ReaderPane = memo(function ReaderPane({
   const [rssPresetQuery, setRssPresetQuery] = useState("");
   const [rssPresetLimit, setRssPresetLimit] = useState(40);
   const [mobileUrlOpen, setMobileUrlOpen] = useState(false);
+  const [desktopUrlOpen, setDesktopUrlOpen] = useState(false);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   // Phone RSS header: secondary actions live in a ⋯ menu; subscribe input on demand.
   const [rssMoreOpen, setRssMoreOpen] = useState(false);
   const [rssAddOpen, setRssAddOpen] = useState(false);
@@ -309,35 +311,10 @@ const ReaderPane = memo(function ReaderPane({
     forceIframe?: boolean;
   } | null>(null);
 
-  // SimpRead-style reading typography & scroll progress (follows global theme by default, still overridable)
+  // Reading typography & scroll progress (always follows DocRun global theme cleanly)
   const appTheme = useDocRunStore((s) => s.appTheme);
   const lineHeight = useDocRunStore((s) => s.settings.lineHeight);
-  const [theme, setTheme] = useState<ReaderTheme>(appTheme);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-  const themeMenuRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    setTheme(appTheme);
-  }, [appTheme]);
-  useEffect(() => {
-    if (!themeMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (
-        themeMenuRef.current &&
-        !themeMenuRef.current.contains(e.target as Node)
-      ) {
-        setThemeMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setThemeMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [themeMenuOpen]);
+  const theme: ReaderTheme = appTheme;
   const [fontSize, setFontSize] = useState(15);
   const uiZoom = useDocRunStore((s) => s.settings.uiZoom);
   const rssAutoRefreshOnOpen = useDocRunStore(
@@ -872,6 +849,21 @@ const ReaderPane = memo(function ReaderPane({
             setEbookJumpChapter(jumpTarget.openBookById.chapterIndex ?? null);
             setPanelView("books");
           }
+          return;
+        }
+        if (jumpTarget.openUrlBar) {
+          setDesktopUrlOpen(true);
+          setMobileUrlOpen(true);
+          setPanelView((v) => (v === "books" || v === "rss" ? "article" : v));
+          window.requestAnimationFrame(() => {
+            urlInputRef.current?.focus();
+            urlInputRef.current?.select();
+          });
+          return;
+        }
+        if (jumpTarget.openBooksPanel) {
+          setPanelView("books");
+          void refreshBooksList();
           return;
         }
         if (jumpTarget.importedBook) {
@@ -2041,423 +2033,328 @@ const ReaderPane = memo(function ReaderPane({
   };
 
   const t = THEME_BY_ID[theme].reader;
-  const activeReaderTheme = THEME_BY_ID[theme];
+
+  const showUrlBarRow = !mobileFullscreen && (desktopUrlOpen || mobileUrlOpen);
+  const showDesktopArticleControls =
+    !mobileFullscreen && panelView !== "books" && panelView !== "rss";
 
   return (
     <div className="relative flex h-full flex-col bg-slate-950">
-      {/* URL Fetch Bar + In-Reader Back/Forward (Desktop always visible; Mobile hidden unless opened) */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          setMobileUrlOpen(false);
-          void handleFetchUrl();
-        }}
-        className={`${
-          mobileFullscreen
-            ? "hidden"
-            : mobileUrlOpen
-              ? "flex"
-              : "hidden lg:flex"
-        } items-center gap-1 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-2`}
-      >
-        <button
-          type="button"
-          onClick={handleNavBack}
-          disabled={navIndex <= 0 || loading}
-          className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
-          title="阅读器后退"
+      {/* Unified Single-Row Top Bar: merges URL Fetch Bar + Article Actions into ONE sleek row */}
+      {(showUrlBarRow || showDesktopArticleControls) && (
+        <div
+          className={`${
+            showUrlBarRow ? "flex" : "hidden lg:flex"
+          } flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/75 px-2.5 py-1.5 text-[11px] text-slate-400`}
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={handleNavForward}
-          disabled={navIndex < 0 || navIndex >= navHistory.length - 1 || loading}
-          className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
-          title="阅读器前进"
-        >
-          <ArrowRight className="h-3.5 w-3.5" />
-        </button>
-        <BookOpen className="ml-0.5 h-4 w-4 shrink-0 text-sky-400" />
-        <input
-          type="text"
-          value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
-          placeholder="输入网页链接回车阅读，支持博客、技术文档与公众号..."
-          className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={loading}
-          className="flex shrink-0 items-center gap-1 rounded-md bg-sky-500/20 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 disabled:opacity-50"
-        >
-          {loading ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <span>阅读</span>
-          )}
-        </button>
-      </form>
-
-      {/* Desktop Controls Bar (hidden on mobile < lg to eliminate multi-row toolbar clutter) */}
-      <div
-        className={`${
-          mobileFullscreen ? "hidden" : "hidden lg:flex"
-        } flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-[11px] text-slate-400`}
-      >
-        <div className="flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            onClick={() =>
-              setPanelView((v) => {
-                if (v === "books") {
-                  if (activeBook) {
-                    setActiveBook(null);
-                    return "books";
-                  }
-                  return "article";
-                }
-                return "books";
-              })
-            }
-            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-              panelView === "books"
-                ? "bg-emerald-500/20 text-emerald-300"
-                : "hover:bg-slate-800 hover:text-slate-200"
-            }`}
-            title="原生电子书架（EPUB / AZW3 / MOBI / PDF / TXT / CBZ 原版直读）"
-          >
-            <BookOpen className="h-3 w-3 text-emerald-400" />
-            <span>书架 ({books.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setPanelView((v) => (v === "rss" ? "article" : "rss"))
-            }
-            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-              panelView === "rss"
-                ? "bg-sky-500/20 text-sky-300"
-                : "hover:bg-slate-800 hover:text-slate-200"
-            }`}
-            title="RSS / Atom 订阅阅读"
-          >
-            <Rss className="h-3 w-3 text-amber-400" />
-            <span>订阅</span>
-            {totalRssUnread > 0 && (
-              <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] font-medium text-amber-300">
-                {totalRssUnread > 99 ? "99+" : totalRssUnread}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setPanelView((v) => (v === "library" ? "article" : "library"))
-            }
-            className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-              panelView === "library"
-                ? "bg-sky-500/20 text-sky-300"
-                : "hover:bg-slate-800 hover:text-slate-200"
-            }`}
-            title="稍后读收藏夹（仅保存主动收藏或已批注的网页文章）"
-          >
-            <Bookmark className="h-3 w-3" />
-            <span>稍后读 ({savedList.length})</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void handleImportEbook()}
-            className="flex items-center gap-1 rounded px-2 py-0.5 text-emerald-400 transition hover:bg-emerald-500/15 disabled:opacity-50"
-            title="导入本地 EPUB / AZW3 / MOBI / PDF 电子书"
-          >
-            <BookPlus className="h-3 w-3" />
-            <span>导入图书</span>
-          </button>
-
-          {onOpenHighlightsHub && (
-            <button
-              type="button"
-              onClick={onOpenHighlightsHub}
-              className="flex items-center gap-1 rounded px-2 py-0.5 text-amber-300 transition hover:bg-amber-500/15"
-              title="打开全局高亮与批注汇总中心（一键生成读书笔记）"
-            >
-              <Highlighter className="h-3 w-3" />
-              <span>批注汇总</span>
-            </button>
-          )}
-
-          {onSpeakText && article && panelView === "article" && (
-            <button
-              type="button"
-              onClick={() => {
-                const div = document.createElement("div");
-                div.innerHTML = article.html;
-                const plain = (div.textContent ?? "").replace(/\s+/g, " ").trim();
-                if (plain) onSpeakText(plain, article.meta.title);
+          {/* Compact URL Fetch Form (shown only when opened via menu/link) */}
+          {showUrlBarRow && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setMobileUrlOpen(false);
+                void handleFetchUrl();
               }}
-              className="flex items-center gap-1 rounded px-2 py-0.5 text-sky-300 transition hover:bg-sky-500/15"
-              title="语音朗读当前文章 (TTS)"
-            >
-              <Volume2 className="h-3 w-3" />
-              <span>朗读</span>
-            </button>
-          )}
-
-          {(article || webpageState) && (
-            <button
-              type="button"
-              onClick={() => {
-                if (panelView === "webpage") {
-                  if (article) {
-                    setPanelView("article");
-                  } else if (webpageState) {
-                    void handleFetchUrl(webpageState.url, false);
-                  }
-                } else {
-                  const targetUrl =
-                    webpageState?.url || article?.meta.source_url;
-                  if (targetUrl) {
-                    const blocked = isLikelyFrameBlockedHost(targetUrl);
-                    setWebpageState((prev) =>
-                      prev && prev.url === targetUrl
-                        ? prev
-                        : {
-                            url: targetUrl,
-                            reason: null,
-                            frameBlocked: blocked,
-                            forceIframe: false,
-                          }
-                    );
-                    setPanelView("webpage");
-                    if (blocked && isTauriRuntime()) {
-                      void readerOpenWebview(targetUrl).catch(() => {});
-                    }
-                  }
-                }
-              }}
-              className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-                panelView === "webpage"
-                  ? "bg-sky-500/20 text-sky-300"
-                  : "hover:bg-slate-800 hover:text-slate-200"
+              className={`flex min-w-0 items-center gap-1 ${
+                showDesktopArticleControls
+                  ? "w-full lg:w-auto lg:min-w-[240px] lg:max-w-[420px] lg:flex-1"
+                  : "flex-1"
               }`}
-              title={
-                panelView === "webpage"
-                  ? "返回简洁阅读模式"
-                  : "切换到正常原网页展示"
-              }
             >
-              <Globe className="h-3 w-3" />
-              <span>原网页</span>
-            </button>
+              <button
+                type="button"
+                onClick={handleNavBack}
+                disabled={navIndex <= 0 || loading}
+                className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                title="阅读器后退"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleNavForward}
+                disabled={
+                  navIndex < 0 || navIndex >= navHistory.length - 1 || loading
+                }
+                className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                title="阅读器前进"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+              <BookOpen className="ml-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <input
+                ref={urlInputRef}
+                type="text"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="输入网页链接回车阅读..."
+                className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="flex shrink-0 items-center gap-1 rounded-md bg-sky-500/20 px-2 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 transition hover:bg-sky-500/30 disabled:opacity-50"
+              >
+                {loading ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <span>阅读</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDesktopUrlOpen(false);
+                  setMobileUrlOpen(false);
+                }}
+                className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                title="收起网页链接栏"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
           )}
 
-          {article && (
-            <>
-              <button
-                type="button"
-                onClick={() => void handleToggleSaveArticle()}
-                className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-                  !isTransientArticleId(article.meta.id)
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "hover:bg-slate-800 hover:text-slate-200"
-                }`}
-                title={
-                  !isTransientArticleId(article.meta.id)
-                    ? "已保存在稍后读（点击移出）"
-                    : "收藏到稍后读离线阅读"
-                }
-              >
-                <Bookmark
-                  className={`h-3 w-3 ${
-                    !isTransientArticleId(article.meta.id) ? "fill-current" : ""
-                  }`}
-                />
-                <span>
-                  {!isTransientArticleId(article.meta.id) ? "已收藏" : "稍后读"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setPanelView((v) =>
-                    v === "highlights" ? "article" : "highlights"
-                  )
-                }
-                className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-                  panelView === "highlights"
-                    ? "bg-amber-500/20 text-amber-300"
-                    : "hover:bg-slate-800 hover:text-slate-200"
-                }`}
-                title="当前文章高亮与想法批注"
-              >
-                <Highlighter className="h-3 w-3" />
-                <span>批注 ({article.highlights.length})</span>
-              </button>
-
-              {headings.length > 0 && (
+          {/* Contextual Article Actions + Progress & Font Size (same single row on desktop!) */}
+          {showDesktopArticleControls && (
+            <div className="hidden min-w-0 flex-1 items-center justify-between gap-1.5 lg:flex">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   onClick={() =>
-                    setPanelView((v) => (v === "toc" ? "article" : "toc"))
+                    setPanelView((v) =>
+                      v === "library" ? "article" : "library"
+                    )
                   }
                   className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
-                    panelView === "toc"
+                    panelView === "library"
                       ? "bg-sky-500/20 text-sky-300"
                       : "hover:bg-slate-800 hover:text-slate-200"
                   }`}
-                  title="阅读器文章大纲"
+                  title="稍后读收藏夹（仅保存主动收藏或已批注的网页文章）"
                 >
-                  <ListTree className="h-3 w-3" />
-                  <span>目录</span>
+                  <Bookmark className="h-3 w-3" />
+                  <span>稍后读 ({savedList.length})</span>
                 </button>
-              )}
 
-              {onClipArticleToVault && (
-                <button
-                  type="button"
-                  disabled={clipping}
-                  onClick={() => void handleClipToVault()}
-                  className="flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-60"
-                  title="一键整理到本地 Vault（自动将文章图片下载缓存到 clippings/assets/，随笔记目录一起同步）"
-                >
-                  {clipping ? (
+                {onOpenHighlightsHub && (
+                  <button
+                    type="button"
+                    onClick={onOpenHighlightsHub}
+                    className="flex items-center gap-1 rounded px-2 py-0.5 text-amber-300 transition hover:bg-amber-500/15"
+                    title="打开全局高亮与批注汇总中心（一键生成读书笔记）"
+                  >
+                    <Highlighter className="h-3 w-3" />
+                    <span>批注汇总</span>
+                  </button>
+                )}
+
+                {onSpeakText && article && panelView === "article" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const div = document.createElement("div");
+                      div.innerHTML = article.html;
+                      const plain = (div.textContent ?? "")
+                        .replace(/\s+/g, " ")
+                        .trim();
+                      if (plain) onSpeakText(plain, article.meta.title);
+                    }}
+                    className="flex items-center gap-1 rounded px-2 py-0.5 text-sky-300 transition hover:bg-sky-500/15"
+                    title="语音朗读当前文章 (TTS)"
+                  >
+                    <Volume2 className="h-3 w-3" />
+                    <span>朗读</span>
+                  </button>
+                )}
+
+                {(panelView === "article" ||
+                  panelView === "webpage" ||
+                  panelView === "highlights" ||
+                  panelView === "toc") &&
+                  (article || webpageState) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (panelView === "webpage") {
+                          if (article) {
+                            setPanelView("article");
+                          } else if (webpageState) {
+                            void handleFetchUrl(webpageState.url, false);
+                          }
+                        } else {
+                          const targetUrl =
+                            webpageState?.url || article?.meta.source_url;
+                          if (targetUrl) {
+                            const blocked =
+                              isLikelyFrameBlockedHost(targetUrl);
+                            setWebpageState((prev) =>
+                              prev && prev.url === targetUrl
+                                ? prev
+                                : {
+                                    url: targetUrl,
+                                    reason: null,
+                                    frameBlocked: blocked,
+                                    forceIframe: false,
+                                  }
+                            );
+                            setPanelView("webpage");
+                            if (blocked && isTauriRuntime()) {
+                              void readerOpenWebview(targetUrl).catch(() => {});
+                            }
+                          }
+                        }
+                      }}
+                      className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                        panelView === "webpage"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "hover:bg-slate-800 hover:text-slate-200"
+                      }`}
+                      title={
+                        panelView === "webpage"
+                          ? "返回简洁阅读模式"
+                          : "切换到正常原网页展示"
+                      }
+                    >
+                      <Globe className="h-3 w-3" />
+                      <span>原网页</span>
+                    </button>
+                  )}
+
+                {(panelView === "article" ||
+                  panelView === "webpage" ||
+                  panelView === "highlights" ||
+                  panelView === "toc") &&
+                  article && (
                     <>
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>缓存图片中...</span>
-                    </>
-                  ) : clippedNotice ? (
-                    <>
-                      <Check className="h-3 w-3" />
-                      <span>已整理到本地</span>
-                    </>
-                  ) : (
-                    <>
-                      <FileDown className="h-3 w-3" />
-                      <span>整理到本地</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleSaveArticle()}
+                        className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                          !isTransientArticleId(article.meta.id)
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "hover:bg-slate-800 hover:text-slate-200"
+                        }`}
+                        title={
+                          !isTransientArticleId(article.meta.id)
+                            ? "已保存在稍后读（点击移出）"
+                            : "收藏到稍后读离线阅读"
+                        }
+                      >
+                        <Bookmark
+                          className={`h-3 w-3 ${
+                            !isTransientArticleId(article.meta.id)
+                              ? "fill-current"
+                              : ""
+                          }`}
+                        />
+                        <span>
+                          {!isTransientArticleId(article.meta.id)
+                            ? "已收藏"
+                            : "收藏"}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPanelView((v) =>
+                            v === "highlights" ? "article" : "highlights"
+                          )
+                        }
+                        className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                          panelView === "highlights"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "hover:bg-slate-800 hover:text-slate-200"
+                        }`}
+                        title="当前文章高亮与想法批注"
+                      >
+                        <Highlighter className="h-3 w-3" />
+                        <span>批注 ({article.highlights.length})</span>
+                      </button>
+
+                      {headings.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPanelView((v) =>
+                              v === "toc" ? "article" : "toc"
+                            )
+                          }
+                          className={`flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                            panelView === "toc"
+                              ? "bg-sky-500/20 text-sky-300"
+                              : "hover:bg-slate-800 hover:text-slate-200"
+                          }`}
+                          title="阅读器文章大纲"
+                        >
+                          <ListTree className="h-3 w-3" />
+                          <span>目录</span>
+                        </button>
+                      )}
+
+                      {onClipArticleToVault && (
+                        <button
+                          type="button"
+                          disabled={clipping}
+                          onClick={() => void handleClipToVault()}
+                          className="flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-60"
+                          title="一键整理到本地 Vault（自动将文章图片下载缓存到 clippings/assets/，随笔记目录一起同步）"
+                        >
+                          {clipping ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>缓存图片中...</span>
+                            </>
+                          ) : clippedNotice ? (
+                            <>
+                              <Check className="h-3 w-3" />
+                              <span>已整理到本地</span>
+                            </>
+                          ) : (
+                            <>
+                              <FileDown className="h-3 w-3" />
+                              <span>整理到本地</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </>
                   )}
-                </button>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* Reading Theme, Progress & Font Size */}
-        <div className="flex items-center gap-1">
-          {isEinkTheme && <EinkNavModeToggle compact />}
-          {article && panelView === "article" && (
-            <span
-              ref={progressLabelRef}
-              className="mr-1 font-mono text-[10px] text-slate-500"
-            >
-              0%
-            </span>
-          )}
-          <div ref={themeMenuRef} className="relative">
-            <button
-              type="button"
-              onClick={() => setThemeMenuOpen((v) => !v)}
-              title={`切换阅读器纸面主题（当前：${activeReaderTheme.name}）`}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] transition ${
-                themeMenuOpen
-                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-              }`}
-            >
-              <span
-                className="relative inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
-                style={{ backgroundColor: activeReaderTheme.swatchBg }}
-              >
-                <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{ backgroundColor: activeReaderTheme.swatchAccent }}
-                />
-              </span>
-              <span>{activeReaderTheme.shortName}</span>
-            </button>
-
-            {themeMenuOpen && (
-              <div className="docrun-popover absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-slate-700/80 p-2 backdrop-blur">
-                <div className="mb-1.5 px-1 text-[10px] font-medium text-slate-500">
-                  阅读器纸面主题
-                </div>
-                <div className="grid grid-cols-2 gap-1">
-                  {APP_THEMES.map((item) => {
-                    const active = theme === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setTheme(item.id);
-                          setThemeMenuOpen(false);
-                        }}
-                        className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[11px] transition ${
-                          active
-                            ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                            : "border-transparent text-slate-300 hover:bg-slate-800/70 hover:text-slate-100"
-                        }`}
-                        title={item.description}
-                      >
-                        <span
-                          className="relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
-                          style={{ backgroundColor: item.swatchBg }}
-                        >
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: item.swatchAccent }}
-                          />
-                        </span>
-                        <span className="truncate">{item.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
-            )}
-          </div>
 
-          <span className="mx-1 h-3.5 w-px bg-slate-800" />
-
-          <button
-            type="button"
-            onClick={() => setFontSize((s) => Math.max(13, s - 1))}
-            className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
-            title="缩小字号"
-          >
-            A-
-          </button>
-          <button
-            type="button"
-            onClick={() => setFontSize((s) => Math.min(20, s + 1))}
-            className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
-            title="放大字号"
-          >
-            A+
-          </button>
-
-          {onToggleFullWidth && !isFullWidth && (
-            <>
-              <span className="mx-1 hidden h-3.5 w-px bg-slate-800 lg:inline-block" />
-              <button
-                type="button"
-                onClick={onToggleFullWidth}
-                className="hidden items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 lg:inline-flex"
-                title="全宽专注阅读"
-              >
-                <Maximize2 className="h-3 w-3" />
-                <span>全宽</span>
-              </button>
-            </>
+              {/* Reading Progress & Font Size */}
+              <div className="flex shrink-0 items-center gap-1">
+                {isEinkTheme && <EinkNavModeToggle compact />}
+                {article && panelView === "article" && (
+                  <span
+                    ref={progressLabelRef}
+                    className="mr-1 font-mono text-[10px] text-slate-500"
+                  >
+                    0%
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFontSize((s) => Math.max(13, s - 1))}
+                  className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
+                  title="缩小字号"
+                >
+                  A-
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFontSize((s) => Math.min(20, s + 1))}
+                  className="rounded px-1.5 py-0.5 hover:bg-slate-800 hover:text-slate-200"
+                  title="放大字号"
+                >
+                  A+
+                </button>
+              </div>
+            </div>
           )}
         </div>
-      </div>
+      )}
 
       {/* Clean Single-Row Mobile Article Bar (< lg only, when reading an RSS/web article) */}
       {!mobileFullscreen &&
@@ -2488,7 +2385,11 @@ const ReaderPane = memo(function ReaderPane({
             >
               A+
             </button>
-            {article && (
+            {(panelView === "article" ||
+            panelView === "webpage" ||
+            panelView === "highlights" ||
+            panelView === "toc") &&
+            article && (
               <button
                 type="button"
                 onClick={() => void handleToggleSaveArticle()}
