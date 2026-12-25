@@ -35,6 +35,24 @@ jobs:
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Clean stale draft release for this tag (if re-running)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+        run: |
+          EXISTING_DRAFT_ID=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" \
+            | python3 -c "import json,sys; rs=json.load(sys.stdin); tag=sys.argv[1]; print(next((str(r['id']) for r in rs if r.get('draft') and r.get('tag_name')==tag), ''))" "${TAG}")
+          if [ -n "$EXISTING_DRAFT_ID" ]; then
+            echo "Deleting stale draft release #${EXISTING_DRAFT_ID} for ${TAG}..."
+            curl -fsSL -X DELETE \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/${EXISTING_DRAFT_ID}"
+          fi
+
       - name: Ensure draft GitHub Release exists
         id: create
         uses: softprops/action-gh-release@v2
