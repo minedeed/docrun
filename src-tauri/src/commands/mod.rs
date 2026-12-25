@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod ai;
 pub mod reader;
 pub mod runner;

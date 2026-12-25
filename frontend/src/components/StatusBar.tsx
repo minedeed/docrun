@@ -1,3 +1,4 @@
+import { Cloud, Loader2, ShieldCheck } from "lucide-react";
 import { useT } from "../lib/i18n";
 import {
   stepUiZoom,
@@ -11,10 +12,24 @@ import { useDocRunStore } from "../store/docrunStore";
 interface StatusBarProps {
   docStats: { chars: number; codeBlocks: number; readMins: number };
   backlinksCount: number;
+  cloudSyncConfigured?: boolean;
+  cloudSyncBusy?: boolean;
+  cloudSyncLabel?: string;
+  onCloudSync?: () => void;
+  onOpenAbout?: () => void;
 }
 
-export default function StatusBar({ docStats, backlinksCount }: StatusBarProps) {
-  const { t } = useT();
+export default function StatusBar({
+  docStats,
+  backlinksCount,
+  cloudSyncConfigured = false,
+  cloudSyncBusy = false,
+  cloudSyncLabel,
+  onCloudSync,
+  onOpenAbout,
+}: StatusBarProps) {
+  const { t, lang } = useT();
+  const isEn = lang === "en";
   const { settings, appTheme, setAppTheme, notebookContextMode, status } =
     useDocRunStore();
 
@@ -123,10 +138,63 @@ export default function StatusBar({ docStats, backlinksCount }: StatusBarProps) 
             {t("status.theme")}：{THEME_BY_ID[appTheme].name}
           </span>
         </button>
+        {onCloudSync && (
+          <button
+            type="button"
+            disabled={cloudSyncBusy}
+            onClick={onCloudSync}
+            className="inline-flex items-center gap-1 rounded px-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-60"
+            title={
+              cloudSyncConfigured
+                ? isEn
+                  ? `Sync now (${cloudSyncLabel ?? "Cloud"})`
+                  : `立即双向同步（${cloudSyncLabel ?? "云同步"}）`
+                : isEn
+                  ? "Configure Cloud Sync"
+                  : "配置云同步（百度网盘 / WebDAV / S3 / Git）"
+            }
+          >
+            {cloudSyncBusy ? (
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+            ) : (
+              <Cloud
+                className={`h-3 w-3 shrink-0 ${
+                  cloudSyncConfigured ? "text-sky-400" : "text-slate-400"
+                }`}
+              />
+            )}
+            <span>
+              {cloudSyncBusy
+                ? isEn
+                  ? "Syncing"
+                  : "同步中"
+                : isEn
+                  ? "Sync"
+                  : "云同步"}
+            </span>
+            {cloudSyncConfigured && !cloudSyncBusy && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+        )}
         {status && (
-          <span className="font-mono text-slate-500">
-            {status.sandbox.backend}
-          </span>
+          <button
+            type="button"
+            onClick={onOpenAbout}
+            className="inline-flex items-center gap-1 rounded px-1 font-mono text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            title={
+              status.sandbox.note
+                ? `代码沙箱：${status.sandbox.backend}（${status.sandbox.note}）— 点击查看详情`
+                : `代码沙箱：${status.sandbox.backend} — 点击查看详情`
+            }
+          >
+            <ShieldCheck
+              className={`h-3 w-3 shrink-0 ${
+                status.sandbox.available ? "text-emerald-400" : "text-amber-400"
+              }`}
+            />
+            <span>{status.sandbox.backend}</span>
+          </button>
         )}
       </div>
     </footer>

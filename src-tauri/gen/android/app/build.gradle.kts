@@ -103,6 +103,11 @@ android {
         buildConfig = true
         resValues = true
     }
+    sourceSets {
+        getByName("main") {
+            res.srcDir(if (isEinkEdition) "src/eink/res" else "src/standard/res")
+        }
+    }
 }
 
 kotlin {

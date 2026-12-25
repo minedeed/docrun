@@ -4,16 +4,19 @@ import {
   Copy,
   Laptop,
   Link2,
+  Loader2,
   Play,
   QrCode,
   RefreshCw,
   ShieldCheck,
   Smartphone,
   Square,
+  Terminal,
   Wifi,
 } from "lucide-react";
 import { generateQrMatrix } from "../lib/qrcode";
 import {
+  acpRegisterDocrunMcp,
   companionGetStatus,
   companionStart,
   companionStop,
@@ -47,6 +50,8 @@ export default function CompanionModal({
   const [hostBusy, setHostBusy] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [agyMcpBusy, setAgyMcpBusy] = useState(false);
+  const [agyMcpNotice, setAgyMcpNotice] = useState<string | null>(null);
 
   // Mobile / Remote Client state
   const [clientUrl, setClientUrl] = useState("");
@@ -363,42 +368,78 @@ export default function CompanionModal({
                           <div className="text-xs font-semibold text-violet-300">
                             内置本地 MCP Server（Claude Code / Cursor / Antigravity）
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const mcpUrl = `${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`;
-                              const snippet = JSON.stringify(
-                                {
-                                  mcpServers: {
-                                    docrun: {
-                                      type: "http",
-                                      url: mcpUrl,
-                                      headers: {
-                                        Authorization: `Bearer ${hostStatus.token ?? ""}`,
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={agyMcpBusy}
+                              onClick={async () => {
+                                const mcpUrl = `${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`;
+                                setAgyMcpBusy(true);
+                                setAgyMcpNotice(null);
+                                try {
+                                  const msg = await acpRegisterDocrunMcp(
+                                    mcpUrl,
+                                    hostStatus.token ?? ""
+                                  );
+                                  setAgyMcpNotice(msg);
+                                } catch (err) {
+                                  setAgyMcpNotice(`注册失败：${String(err)}`);
+                                } finally {
+                                  setAgyMcpBusy(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                              title="自动执行 agy mcp add 将当前 DocRun MCP 注册到本机 Antigravity CLI"
+                            >
+                              {agyMcpBusy ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Terminal className="h-3 w-3" />
+                              )}
+                              <span>一键注册到 agy CLI</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const mcpUrl = `${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`;
+                                const snippet = JSON.stringify(
+                                  {
+                                    mcpServers: {
+                                      docrun: {
+                                        type: "http",
+                                        url: mcpUrl,
+                                        headers: {
+                                          Authorization: `Bearer ${hostStatus.token ?? ""}`,
+                                        },
                                       },
                                     },
                                   },
-                                },
-                                null,
-                                2
-                              );
-                              void copyText("mcp_json", snippet);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/25"
-                          >
-                            {copiedKey === "mcp_json" ? (
-                              <>
-                                <Check className="h-3 w-3 text-emerald-400" />
-                                <span>已复制配置 JSON</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" />
-                                <span>复制 MCP 配置 JSON</span>
-                              </>
-                            )}
-                          </button>
+                                  null,
+                                  2
+                                );
+                                void copyText("mcp_json", snippet);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-2 py-1 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/25"
+                            >
+                              {copiedKey === "mcp_json" ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                  <span>已复制配置 JSON</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>复制 MCP 配置 JSON</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                         </div>
+                        {agyMcpNotice && (
+                          <div className="rounded-lg border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-[11px] text-slate-200">
+                            {agyMcpNotice}
+                          </div>
+                        )}
                         <CopyRow
                           label="MCP 端点 (POST /mcp)"
                           value={`${(hostStatus.local_url ?? `http://127.0.0.1:${hostStatus.port}`).replace(/\/+$/, "")}/mcp`}

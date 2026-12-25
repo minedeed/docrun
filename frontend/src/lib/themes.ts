@@ -466,6 +466,10 @@ export function syncSystemBarsWithTheme(themeId: AppTheme): void {
       document.head.appendChild(tag);
     }
     tag.content = meta.systemBarBg;
+    const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (favicon) {
+      favicon.href = themeId === "eink" ? "/icon-ink.svg" : "/icon.svg";
+    }
   }
   if (typeof window !== "undefined") {
     const bridge = (window as unknown as { DocRunAndroid?: DocRunAndroidBridge })

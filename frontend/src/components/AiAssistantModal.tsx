@@ -11,13 +11,16 @@ import {
   Settings2,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  acpGetStatus,
   aiChatStream,
   aiListModels,
   aiStopChat,
+  isDesktopAcpSupported,
   readVaultNote,
   vaultSearch,
   type AiChatMessage,
@@ -29,6 +32,7 @@ import {
   type AiProviderConfig,
 } from "../lib/aiConfig";
 import { getCachedSecret, saveSecret, SECRET_KEYS } from "../lib/secureStore";
+import AntigravityAgentTab from "./AntigravityAgentTab";
 
 export type { AiProviderConfig };
 
@@ -50,6 +54,8 @@ interface AiAssistantModalProps {
   onShowToast: (msg: string) => void;
 }
 
+const AI_DRAWER_ENGINE_KEY = "docrun_ai_drawer_engine_v1";
+
 export default function AiAssistantModal({
   open,
   initialPrompt,
@@ -60,6 +66,19 @@ export default function AiAssistantModal({
   onCreateNote,
   onShowToast,
 }: AiAssistantModalProps) {
+  const desktopAcp = isDesktopAcpSupported();
+  const [engine, setEngine] = useState<"acp" | "http">(() => {
+    if (!desktopAcp) return "http";
+    try {
+      const saved = localStorage.getItem(AI_DRAWER_ENGINE_KEY);
+      if (saved === "acp" || saved === "http") return saved;
+    } catch {
+      // ignore
+    }
+    return "http";
+  });
+  const [acpDetected, setAcpDetected] = useState(false);
+
   const [config, setConfig] = useState<AiProviderConfig>(loadAiConfig);
   const [apiKey, setApiKey] = useState(() => getCachedSecret(SECRET_KEYS.AI_API_KEY));
   const [showConfig, setShowConfig] = useState(false);
@@ -75,6 +94,35 @@ export default function AiAssistantModal({
 
   const activeReqIdRef = useRef<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const selectEngine = useCallback((next: "acp" | "http") => {
+    setEngine(next);
+    try {
+      localStorage.setItem(AI_DRAWER_ENGINE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || !desktopAcp) return;
+    let cancelled = false;
+    void acpGetStatus().then((st) => {
+      if (cancelled) return;
+      setAcpDetected(st.available || st.connected);
+      try {
+        const saved = localStorage.getItem(AI_DRAWER_ENGINE_KEY);
+        if (!saved && (st.available || st.connected)) {
+          setEngine("acp");
+        }
+      } catch {
+        // ignore
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, desktopAcp]);
 
   const saveConfig = useCallback((next: AiProviderConfig) => {
     setConfig(next);
@@ -245,36 +293,44 @@ export default function AiAssistantModal({
             <Sparkles className="h-4 w-4 shrink-0 text-violet-400" />
             <div className="min-w-0">
               <div className="truncate text-sm font-semibold text-slate-100">
-                BYOK AI 写作与知识助手
+                {engine === "acp"
+                  ? "Antigravity Agent (ACP)"
+                  : "BYOK AI 写作与知识助手"}
               </div>
               <div className="truncate font-mono text-[10px] text-slate-400">
-                {config.model} · {AI_PRESETS[config.preset].label}
+                {engine === "acp"
+                  ? "Google Antigravity CLI · 官方 Agent Client Protocol"
+                  : `${config.model} · ${AI_PRESETS[config.preset].label}`}
               </div>
             </div>
           </div>
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setShowConfig((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition ${
-                showConfig
-                  ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
-                  : "border-slate-700 text-slate-300 hover:bg-slate-800"
-              }`}
-              title="模型与 API 配置"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              <span>模型配置</span>
-            </button>
-            {turns.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setTurns([])}
-                className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
-                title="清空对话"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+            {engine === "http" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowConfig((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition ${
+                    showConfig
+                      ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
+                      : "border-slate-700 text-slate-300 hover:bg-slate-800"
+                  }`}
+                  title="模型与 API 配置"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span>模型配置</span>
+                </button>
+                {turns.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTurns([])}
+                    className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+                    title="清空对话"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -285,6 +341,57 @@ export default function AiAssistantModal({
             </button>
           </div>
         </div>
+
+        {/* Engine Switcher: Antigravity ACP vs BYOK HTTP API */}
+        {desktopAcp && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-950/60 px-4 py-1.5 text-[11px]">
+            <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+              <button
+                type="button"
+                onClick={() => selectEngine("acp")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  engine === "acp"
+                    ? "bg-violet-500/25 text-violet-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Terminal className="h-3 w-3" />
+                <span>Antigravity ACP</span>
+                {acpDetected && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => selectEngine("http")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  engine === "http"
+                    ? "bg-sky-500/20 text-sky-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Bot className="h-3 w-3" />
+                <span>BYOK HTTP API</span>
+              </button>
+            </div>
+            <span className="hidden text-[10px] text-slate-500 sm:inline">
+              {engine === "acp" ? "本机 agy 账号直连" : "Ollama / OpenAI 兼容"}
+            </span>
+          </div>
+        )}
+
+        {engine === "acp" ? (
+          <AntigravityAgentTab
+            open={open}
+            initialPrompt={initialPrompt}
+            activeNotePath={activeNotePath}
+            activeNoteMarkdown={activeNoteMarkdown}
+            onInsertToNote={onInsertToNote}
+            onCreateNote={onCreateNote}
+            onShowToast={onShowToast}
+          />
+        ) : (
+          <>
 
         {/* Collapsible Provider Configuration */}
         {showConfig && (
@@ -577,6 +684,8 @@ export default function AiAssistantModal({
             )}
           </div>
         </div>
+          </>
+        )}
       </aside>
     </div>
   );

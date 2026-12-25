@@ -27,3 +27,4 @@ export * from "./ipc/rss";
 export * from "./ipc/tools";
 export * from "./ipc/system";
 export * from "./ipc/ai";
+export * from "./ipc/acp";

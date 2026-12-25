@@ -2596,7 +2596,7 @@ export default function App() {
       },
       {
         id: "ai-assistant",
-        label: "打开 BYOK AI 写作与知识助手（Ollama / OpenAI）",
+        label: "打开 AI 助手（Antigravity ACP / BYOK）",
         hint: "AI",
         icon: "focus",
         run: () => {
@@ -5145,7 +5145,15 @@ export default function App() {
 
       {/* Desktop Bottom Status Bar */}
       {!mobileFullscreen && settings.showStatusBar && (
-        <StatusBar docStats={docStats} backlinksCount={backlinks.length} />
+        <StatusBar
+          docStats={docStats}
+          backlinksCount={backlinks.length}
+          cloudSyncConfigured={cloudSyncConfigured}
+          cloudSyncBusy={cloudSyncBusy}
+          cloudSyncLabel={cloudSyncLabel}
+          onCloudSync={() => void handleQuickCloudSync()}
+          onOpenAbout={() => setModal("about")}
+        />
       )}
 
       {/* Global Command Palette & Full-Text Search (Ctrl+K / Ctrl+P) */}

@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::AcpManager;
 use crate::companion::CompanionHandle;
 
 pub(crate) enum SaveJob {
@@ -132,6 +133,7 @@ pub struct AppState {
     pub(crate) active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     pub(crate) active_ai: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub(crate) acp: AcpManager,
     pub(crate) current_vault: Arc<Mutex<Option<PathBuf>>>,
     pub(crate) companion: Mutex<Option<CompanionHandle>>,
     pub(crate) vault_watcher: Mutex<Option<RecommendedWatcher>>,
@@ -158,6 +160,7 @@ impl Default for AppState {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             active_stdin: Arc::new(Mutex::new(HashMap::new())),
             active_ai: Arc::new(Mutex::new(HashMap::new())),
+            acp: AcpManager::default(),
             current_vault: Arc::new(Mutex::new(None)),
             companion: Mutex::new(None),
             vault_watcher: Mutex::new(None),

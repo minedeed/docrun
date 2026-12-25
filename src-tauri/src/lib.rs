@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod ai;
 pub mod baidu_pan;
 pub mod commands;
@@ -15,6 +16,7 @@ pub(crate) use commands::reader::finalize_ebook_import;
 pub use commands::system::SystemFontInfo;
 pub use state::AppStatus;
 
+use commands::acp::*;
 use commands::ai::*;
 use commands::reader::*;
 use commands::runner::*;
@@ -62,6 +64,9 @@ pub fn run() {
             // and exit cleanly so no headless background process stays alive holding the single-instance lock.
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let app = window.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.acp.force_kill_on_exit();
+                }
                 for (label, w) in app.webview_windows() {
                     if label != "main" {
                         let _ = w.destroy();
@@ -215,7 +220,17 @@ pub fn run() {
             secure_store_get_all,
             ai_list_models,
             ai_chat_stream,
-            ai_stop_chat
+            ai_stop_chat,
+            acp_status,
+            acp_connect,
+            acp_new_session,
+            acp_disconnect,
+            acp_send_prompt,
+            acp_cancel,
+            acp_set_config_option,
+            acp_set_mode,
+            acp_respond_permission,
+            acp_register_docrun_mcp
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

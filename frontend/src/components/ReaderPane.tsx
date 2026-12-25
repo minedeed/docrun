@@ -2442,25 +2442,17 @@ const ReaderPane = memo(function ReaderPane({
             A+
           </button>
 
-          {onToggleFullWidth && (
+          {onToggleFullWidth && !isFullWidth && (
             <>
               <span className="mx-1 hidden h-3.5 w-px bg-slate-800 lg:inline-block" />
               <button
                 type="button"
                 onClick={onToggleFullWidth}
-                className={`hidden items-center gap-1 rounded px-1.5 py-0.5 transition lg:inline-flex ${
-                  isFullWidth
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                }`}
-                title={isFullWidth ? "恢复笔记与阅读器分屏" : "全宽专注阅读"}
+                className="hidden items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 lg:inline-flex"
+                title="全宽专注阅读"
               >
-                {isFullWidth ? (
-                  <Minimize2 className="h-3 w-3" />
-                ) : (
-                  <Maximize2 className="h-3 w-3" />
-                )}
-                <span>{isFullWidth ? "分屏" : "全宽"}</span>
+                <Maximize2 className="h-3 w-3" />
+                <span>全宽</span>
               </button>
             </>
           )}

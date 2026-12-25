@@ -18,7 +18,6 @@ import {
   Loader2,
   Menu,
   Minus,
-  Moon,
   Network,
   Palette,
   PanelLeft,
@@ -27,14 +26,11 @@ import {
   Save,
   Search,
   Settings,
-  ShieldCheck,
   Sparkles,
   Square,
-  Sun,
   Wifi,
   X,
   ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import type { EditorMode } from "./MarkdownEditor";
 import { useT } from "../lib/i18n";
@@ -238,11 +234,7 @@ export default function TitleBar({
   const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [themePickerOpen, setThemePickerOpen] = useState(false);
-  const [zoomPickerOpen, setZoomPickerOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
-  const themePickerRef = useRef<HTMLDivElement | null>(null);
-  const zoomPickerRef = useRef<HTMLDivElement | null>(null);
   const activeThemeMeta = THEME_BY_ID[appTheme];
   const lightThemes = APP_THEMES.filter((t) => t.group === "light");
   const darkThemes = APP_THEMES.filter((t) => t.group === "dark");
@@ -256,11 +248,9 @@ export default function TitleBar({
 
   // Android back gesture closes the drawer / open menus before anything else.
   useBackHandler(
-    mobileMenuOpen || zoomPickerOpen || themePickerOpen || openMenu !== null,
+    mobileMenuOpen || openMenu !== null,
     () => {
       setMobileMenuOpen(false);
-      setZoomPickerOpen(false);
-      setThemePickerOpen(false);
       setOpenMenu(null);
       setOpenSubmenu(null);
     },
@@ -330,7 +320,7 @@ export default function TitleBar({
 
   // Close menus on outside click/tap or Escape
   useEffect(() => {
-    if (!openMenu && !mobileMenuOpen && !themePickerOpen && !zoomPickerOpen) {
+    if (!openMenu && !mobileMenuOpen) {
       return;
     }
     const onPointerDown = (e: Event) => {
@@ -339,26 +329,12 @@ export default function TitleBar({
         setOpenMenu(null);
         setOpenSubmenu(null);
       }
-      if (
-        themePickerRef.current &&
-        !themePickerRef.current.contains(target)
-      ) {
-        setThemePickerOpen(false);
-      }
-      if (
-        zoomPickerRef.current &&
-        !zoomPickerRef.current.contains(target)
-      ) {
-        setZoomPickerOpen(false);
-      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpenMenu(null);
         setOpenSubmenu(null);
         setMobileMenuOpen(false);
-        setThemePickerOpen(false);
-        setZoomPickerOpen(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
@@ -367,7 +343,7 @@ export default function TitleBar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openMenu, mobileMenuOpen, themePickerOpen, zoomPickerOpen]);
+  }, [openMenu, mobileMenuOpen]);
 
   // Mobile left-edge swipe right to open drawer
   useEffect(() => {
@@ -601,7 +577,21 @@ export default function TitleBar({
           shortcut: "Ctrl+0",
           checked: uiZoom === UI_ZOOM_DEFAULT,
           onClick: () => setZoomPct(UI_ZOOM_DEFAULT),
+        },
+        {
+          label: isEn ? "Zoom Presets" : "界面缩放比例",
+          shortcut: `${uiZoom}%`,
           dividerAfter: true,
+          submenuGroups: [
+            {
+              title: isEn ? "Interface Zoom" : "选择整体缩放比例",
+              items: UI_ZOOM_PRESETS.map((pct) => ({
+                label: pct === UI_ZOOM_DEFAULT ? `${pct}%（默认）` : `${pct}%`,
+                checked: uiZoom === pct,
+                onClick: () => setZoomPct(pct),
+              })),
+            },
+          ],
         },
         {
           label: t("menu.theme"),
@@ -676,12 +666,16 @@ export default function TitleBar({
           label: t("menu.macros"),
           shortcut: "Ctrl+Shift+M",
           onClick: onOpenMacros,
-          dividerAfter: Boolean(onOpenAiAssistant || onOpenHighlightsHub),
+          dividerAfter: true,
+        },
+        {
+          label: t("menu.companion"),
+          onClick: onOpenCompanion,
         },
         ...(onOpenAiAssistant
           ? [
               {
-                label: "BYOK AI 写作与知识助手（Ollama / OpenAI）",
+                label: "AI 助手（Antigravity ACP / BYOK）",
                 onClick: onOpenAiAssistant,
               },
             ]
@@ -700,7 +694,6 @@ export default function TitleBar({
       id: "help",
       label: t("menu.help"),
       items: [
-        { label: t("menu.companion"), onClick: onOpenCompanion, dividerAfter: true },
         { label: t("menu.shortcuts"), onClick: onOpenShortcuts },
         { label: t("menu.about"), onClick: onOpenAbout },
       ],
@@ -1144,7 +1137,7 @@ export default function TitleBar({
                     ...(onOpenAiAssistant
                       ? [
                           {
-                            label: "AI 阅读与写作助手（BYOK）",
+                            label: "AI 助手（Antigravity ACP / BYOK）",
                             icon: <Sparkles className="h-4 w-4 text-violet-400" />,
                             action: onOpenAiAssistant,
                           },
@@ -1341,12 +1334,12 @@ export default function TitleBar({
         </button>
         )}
 
-        {!compactBar && onOpenAiAssistant && effectiveBarWidth >= 1180 && (
+        {!compactBar && onOpenAiAssistant && effectiveBarWidth >= 760 && (
         <button
           type="button"
           onClick={onOpenAiAssistant}
           className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-violet-500/35 bg-violet-500/10 px-2 text-[11px] text-violet-300 transition hover:border-violet-400/60 hover:bg-violet-500/20"
-          title="打开 BYOK AI 写作与知识助手（支持本地 Ollama / OpenAI 兼容接口）"
+          title="打开 AI 助手（Antigravity ACP / 本地 Ollama / OpenAI 兼容接口）"
         >
           <Sparkles className="h-3 w-3 shrink-0 text-violet-400" />
           <span>AI</span>
@@ -1365,119 +1358,7 @@ export default function TitleBar({
         </button>
         )}
 
-        {!compactBar && (
-        <div ref={themePickerRef} data-tauri-drag-region="false" className="relative block shrink-0">
-          <button
-            type="button"
-            onClick={() => setThemePickerOpen((v) => !v)}
-            className={`flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-[11px] transition ${
-              themePickerOpen
-                ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-sky-500/40 hover:text-slate-100"
-            }`}
-            title={`切换全局主题（当前：${activeThemeMeta.name}）`}
-          >
-            {activeThemeMeta.group === "dark" ? (
-              <Moon className="h-3 w-3 shrink-0 text-slate-400" />
-            ) : (
-              <Sun className="h-3 w-3 shrink-0 text-slate-400" />
-            )}
-            <span
-              className="relative inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-full border border-slate-500/60"
-              style={{ backgroundColor: activeThemeMeta.swatchBg }}
-            >
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: activeThemeMeta.swatchAccent }}
-              />
-            </span>
-            <span className="hidden xl:inline">{activeThemeMeta.shortName}</span>
-          </button>
-
-          {themePickerOpen && (
-            <div className="docrun-popover docrun-menu-pop absolute right-0 top-full z-50 mt-1.5 w-72 rounded-xl border border-slate-700/80 p-2.5 backdrop-blur">
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
-                  <Palette className="h-3.5 w-3.5 text-sky-400" />
-                  全局配色主题
-                </span>
-                <span className="text-[10px] text-slate-500">
-                  {APP_THEMES.length} 款预设
-                </span>
-              </div>
-
-              {(
-                [
-                  ["浅色 / 护眼", lightThemes],
-                  ["深色 / 夜间", darkThemes],
-                ] as const
-              ).map(([groupTitle, list], groupIdx) => (
-                <div key={groupTitle} className={groupIdx > 0 ? "mt-2.5" : ""}>
-                  <div className="mb-1 px-1 text-[10px] font-medium text-slate-500">
-                    {groupTitle}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {list.map((t) => {
-                      const active = appTheme === t.id;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => {
-                            onChangeTheme(t.id);
-                            setThemePickerOpen(false);
-                          }}
-                          className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition ${
-                            active
-                              ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                              : "border-slate-800/90 bg-slate-950/60 text-slate-200 hover:border-slate-700 hover:bg-slate-800/70"
-                          }`}
-                          title={t.description}
-                        >
-                          <span
-                            className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-500/60 shadow-inner"
-                            style={{ backgroundColor: t.swatchBg }}
-                          >
-                            <span
-                              className="h-2.5 w-2.5 rounded-full"
-                              style={{ backgroundColor: t.swatchAccent }}
-                            />
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center justify-between gap-1 text-[11px] font-medium leading-tight">
-                              <span className="truncate">{t.name}</span>
-                              {active && (
-                                <Check className="h-3 w-3 shrink-0 text-sky-400" />
-                              )}
-                            </span>
-                            <span className="mt-0.5 block truncate text-[9px] text-slate-500">
-                              {t.description}
-                            </span>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        )}
-
-        {!compactBar && effectiveBarWidth >= 1280 && (
-        <button
-          type="button"
-          onClick={onOpenCompanion}
-          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
-          title={t("menu.companion")}
-        >
-          <Wifi className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
-          <span>{t("bar.companion")}</span>
-        </button>
-        )}
-
-        {!compactBar && effectiveBarWidth >= 1120 && (
+        {!compactBar && workspaceView !== "reader" && effectiveBarWidth >= 1120 && (
         <button
           type="button"
           onClick={onToggleSplit}
@@ -1493,146 +1374,7 @@ export default function TitleBar({
         </button>
         )}
 
-        {/* Global Zoom Quick Control (All Platforms: Phone, Tablet, E-Ink & Desktop) */}
-        <div ref={zoomPickerRef} data-tauri-drag-region="false" className="relative shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setThemePickerOpen(false);
-              setZoomPickerOpen((v) => !v);
-            }}
-            className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[11px] transition sm:px-2 ${
-              zoomPickerOpen || uiZoom !== UI_ZOOM_DEFAULT
-                ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-sky-500/40 hover:text-slate-100"
-            }`}
-            title={
-              isEn
-                ? `Global Interface Zoom (${uiZoom}%)`
-                : `整体放大 / 界面缩放（当前 ${uiZoom}%）`
-            }
-          >
-            {uiZoom < UI_ZOOM_DEFAULT ? (
-              <ZoomOut className="h-3 w-3 shrink-0" />
-            ) : (
-              <ZoomIn className="h-3 w-3 shrink-0" />
-            )}
-            <span
-              className={`font-mono text-[10px] sm:text-[11px] ${
-                uiZoom === UI_ZOOM_DEFAULT ? "hidden sm:inline" : "inline"
-              }`}
-            >
-              {uiZoom}%
-            </span>
-          </button>
-
-          {zoomPickerOpen && (
-            <div className="docrun-popover docrun-menu-pop fixed right-2 top-[calc(2.5rem+0.35rem)] z-50 w-[min(17.5rem,calc(100vw-1rem))] max-h-[calc(100dvh-4rem)] overflow-y-auto rounded-xl border border-slate-700/80 p-3 backdrop-blur">
-              <div className="mb-2.5 flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-                  <ZoomIn className="h-3.5 w-3.5 text-sky-400" />
-                  <span>{isEn ? "Global Zoom" : "整体放大 / 缩放"}</span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
-                    {uiZoom}%
-                  </span>
-                  {uiZoom !== UI_ZOOM_DEFAULT && (
-                    <button
-                      type="button"
-                      onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300"
-                      title={isEn ? "Reset to 100%" : "还原默认 100%"}
-                    >
-                      <RotateCcw className="h-2.5 w-2.5" />
-                      <span>{isEn ? "Reset" : "还原"}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Large Touch-Friendly Stepper Row */}
-              <div className="mb-2.5 grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={uiZoom <= UI_ZOOM_MIN}
-                  onClick={() => adjustZoom(-10)}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 active:bg-sky-500/20 disabled:opacity-40"
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                  <span>{isEn ? "Zoom Out" : "缩小"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoomPct(UI_ZOOM_DEFAULT)}
-                  className="rounded-lg border border-slate-800 bg-slate-950/90 px-2.5 py-2 font-mono text-xs font-semibold text-slate-200 hover:border-sky-500/40 hover:text-sky-300"
-                  title={isEn ? "Tap to reset to 100%" : "点击还原 100%"}
-                >
-                  100%
-                </button>
-                <button
-                  type="button"
-                  disabled={uiZoom >= UI_ZOOM_MAX}
-                  onClick={() => adjustZoom(10)}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 active:bg-sky-500/35 disabled:opacity-40"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>{isEn ? "Zoom In" : "放大"}</span>
-                </button>
-              </div>
-
-              {/* Fine-Grained Range Slider */}
-              <div className="mb-2.5 flex items-center gap-2 px-0.5">
-                <span className="font-mono text-[10px] text-slate-500">
-                  {UI_ZOOM_MIN}%
-                </span>
-                <input
-                  type="range"
-                  min={UI_ZOOM_MIN}
-                  max={UI_ZOOM_MAX}
-                  step={5}
-                  value={uiZoom}
-                  onChange={(e) => setZoomPct(Number(e.target.value))}
-                  className="h-2 flex-1 cursor-pointer accent-sky-500"
-                  aria-label={isEn ? "Interface zoom percentage" : "界面缩放比例"}
-                />
-                <span className="font-mono text-[10px] text-slate-500">
-                  {UI_ZOOM_MAX}%
-                </span>
-              </div>
-
-              {/* Quick Preset Pills */}
-              <div className="grid grid-cols-4 gap-1">
-                {UI_ZOOM_PRESETS.map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    onClick={() => setZoomPct(pct)}
-                    className={`rounded-md border py-1 font-mono text-[10px] transition ${
-                      uiZoom === pct
-                        ? "border-sky-500/60 bg-sky-500/20 font-semibold text-sky-200"
-                        : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                    }`}
-                  >
-                    {pct}%
-                  </button>
-                ))}
-              </div>
-
-              <div className="mt-2.5 border-t border-slate-800/80 pt-2 text-[10px] text-slate-500">
-                {isDesktopTauri
-                  ? isEn
-                    ? "Shortcuts: Ctrl+Wheel / Ctrl+= / - / 0 · Saved automatically"
-                    : "快捷键 Ctrl+滚轮 或 Ctrl+= / - / 0 缩放还原"
-                  : isEn
-                    ? "Scales entire UI, notes & reader · Saved automatically"
-                    : "同步放大菜单、笔记与阅读界面，自动保存生效"}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {onCloudSync && (
+        {compactBar && onCloudSync && (
           <button
             type="button"
             disabled={cloudSyncBusy}
@@ -1671,32 +1413,6 @@ export default function TitleBar({
             {cloudSyncConfigured && !cloudSyncBusy && (
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
             )}
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="group flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-sky-500/40 hover:text-slate-100"
-          title={`${t("menu.settings")} (${keybindings.openSettings})`}
-        >
-          <Settings className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
-          <span className="hidden 2xl:inline">{t("bar.settings")}</span>
-        </button>
-
-        {!compactBar && status && effectiveBarWidth >= 1340 && (
-          <button
-            type="button"
-            onClick={onOpenAbout}
-            className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/60 px-2 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-            title={status.sandbox.note ?? undefined}
-          >
-            <ShieldCheck
-              className={`h-3 w-3 shrink-0 ${
-                status.sandbox.available ? "text-emerald-400" : "text-amber-400"
-              }`}
-            />
-            <span>{status.sandbox.backend}</span>
           </button>
         )}
 
