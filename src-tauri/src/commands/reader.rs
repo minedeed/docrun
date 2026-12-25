@@ -34,10 +34,8 @@ use tauri::ipc::Response;
 #[cfg(not(mobile))]
 use tauri::webview::PageLoadEvent;
 #[cfg(not(mobile))]
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-#[cfg(mobile)]
-use tauri::AppHandle;
-use tauri::State;
+use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, State, Url};
 #[cfg(not(mobile))]
 use tokio::sync::Notify;
 
