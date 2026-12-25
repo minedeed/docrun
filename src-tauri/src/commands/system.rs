@@ -390,7 +390,7 @@ pub fn set_window_background_color(window: WebviewWindow, hex: String) -> Result
     }
     #[cfg(mobile)]
     {
-        let _ = (window, color);
+        let _ = (window, _color);
     }
     Ok(())
 }

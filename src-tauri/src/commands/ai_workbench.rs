@@ -7,17 +7,17 @@ use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::acp::{AcpConfigOption, AcpPromptResult};
 use crate::ai_workbench::{
-    list_available_providers, list_project_files_sync, read_context_file_sync, AgentProviderInfo,
-    AgentProviderKind, GitChangesSnapshot, ProjectFileEntry, WorkbenchThreadStatus, WorkspaceInfo,
+    list_project_files_sync, read_context_file_sync, AgentProviderInfo, AgentProviderKind,
+    GitChangesSnapshot, ProjectFileEntry, WorkbenchThreadStatus, WorkspaceInfo,
     WorktreeCreateResult, WorktreeMergeResult,
 };
 use crate::state::AppState;
 
 #[cfg(desktop)]
 use crate::ai_workbench::{
-    create_git_worktree, get_git_file_diff, inspect_workspace, list_git_changes,
-    load_workbench_state, merge_git_worktree, remove_git_worktree, revert_git_file,
-    save_workbench_state,
+    create_git_worktree, get_git_file_diff, inspect_workspace, list_available_providers,
+    list_git_changes, load_workbench_state, merge_git_worktree, remove_git_worktree,
+    revert_git_file, save_workbench_state,
 };
 
 #[tauri::command]
