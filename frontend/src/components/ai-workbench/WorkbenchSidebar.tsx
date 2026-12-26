@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -17,6 +17,7 @@ import {
   Pin,
   Plus,
   Columns2,
+  Server,
   Settings2,
   ShieldAlert,
   Trash2,
@@ -29,10 +30,18 @@ import ContextMenu, {
 import type {
   AgentProviderInfo,
   AgentProviderKind,
+  CliQuotaSnapshot,
   WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import {
+  SidebarCliQuotaCard,
+  SidebarCliQuotaMinimizedPill,
+} from "./CliQuotaBadge";
+import CreateFolderModal from "./CreateFolderModal";
+import {
   countProjectsInFolderSubtree,
+  formatProjectLocation,
+  formatRemoteSshLabel,
   isDescendantFolder,
   type AiFolder,
   type AiProject,
@@ -48,6 +57,10 @@ interface WorkbenchSidebarProps {
   providers: AgentProviderInfo[];
   defaultProvider: AgentProviderKind;
   customAcpBinary: string;
+  cliQuota?: CliQuotaSnapshot | null;
+  cliQuotaLoading?: boolean;
+  activeModelName?: string | null;
+  onRefreshCliQuota?: () => void;
   threadRuntime: Record<
     string,
     {
@@ -58,6 +71,8 @@ interface WorkbenchSidebarProps {
     }
   >;
   onAddProject: (folderId?: string | null) => void;
+  onAddRemoteProject: (folderId?: string | null) => void;
+  onEditRemoteProject?: (project: AiProject) => void;
   onCreateFolder: (parentId: string | null, name: string) => void;
   onRenameFolder: (folderId: string, name: string) => void;
   onToggleFolderCollapsed: (folderId: string) => void;
@@ -82,7 +97,7 @@ type DragPayload =
   | { kind: "project"; id: string }
   | { kind: "folder"; id: string };
 
-export default function WorkbenchSidebar({
+function WorkbenchSidebarImpl({
   folders,
   projects,
   threads,
@@ -91,8 +106,14 @@ export default function WorkbenchSidebar({
   providers,
   defaultProvider,
   customAcpBinary,
+  cliQuota,
+  cliQuotaLoading,
+  activeModelName,
+  onRefreshCliQuota,
   threadRuntime,
   onAddProject,
+  onAddRemoteProject,
+  onEditRemoteProject,
   onCreateFolder,
   onRenameFolder,
   onToggleFolderCollapsed,
@@ -116,37 +137,66 @@ export default function WorkbenchSidebar({
   const [editingTitle, setEditingTitle] = useState("");
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editingFolderName, setEditingFolderName] = useState("");
-  /** `undefined` = not creating; `null` = creating at root; `string` = creating inside folderId */
-  const [creatingUnderParent, setCreatingUnderParent] = useState<
-    string | null | undefined
-  >(undefined);
-  const [newFolderName, setNewFolderName] = useState("");
+  const [createFolderModal, setCreateFolderModal] = useState<{
+    open: boolean;
+    parentId: string | null;
+  }>({ open: false, parentId: null });
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
   const [dropTarget, setDropTarget] = useState<string | "root" | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [showProviderConfig, setShowProviderConfig] = useState(false);
+  const [showQuotaDetails, setShowQuotaDetails] = useState(false);
+  const [quotaMinimized, setQuotaMinimized] = useState<boolean>(() => {
+    try {
+      return (
+        window.localStorage.getItem("docrun.aiWorkbench.cliQuotaMinimized.v1") ===
+        "1"
+      );
+    } catch {
+      return false;
+    }
+  });
+  const setQuotaMinimizedPersisted = (minimized: boolean) => {
+    setQuotaMinimized(minimized);
+    if (minimized) setShowQuotaDetails(false);
+    try {
+      window.localStorage.setItem(
+        "docrun.aiWorkbench.cliQuotaMinimized.v1",
+        minimized ? "1" : "0"
+      );
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [collapsedBranchThreadIds, setCollapsedBranchThreadIds] = useState<
     Record<string, boolean>
   >({});
+
+  const openCreateFolderModal = (parentId: string | null) => {
+    setCreateFolderModal({ open: true, parentId });
+  };
 
   const openRootContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     const items: ContextMenuItem[] = [
       {
         id: "new-root-folder",
-        label: "新建分组目录",
+        label: "新建分组目录…",
         icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
-        onClick: () => {
-          setCreatingUnderParent(null);
-          setNewFolderName("");
-        },
+        onClick: () => openCreateFolderModal(null),
       },
       {
         id: "add-root-project",
         label: "添加本地项目…",
         icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
-        dividerAfter: Boolean(onSetAllCollapsed && (folders.length > 0 || projects.length > 0)),
         onClick: () => onAddProject(null),
+      },
+      {
+        id: "add-root-remote-project",
+        label: "连接 SSH 远程项目…",
+        icon: <Server className="h-3.5 w-3.5 text-emerald-400" />,
+        dividerAfter: Boolean(onSetAllCollapsed && (folders.length > 0 || projects.length > 0)),
+        onClick: () => onAddRemoteProject(null),
       },
     ];
     if (onSetAllCollapsed && (folders.length > 0 || projects.length > 0)) {
@@ -197,22 +247,27 @@ export default function WorkbenchSidebar({
       items: [
         {
           id: "new-subfolder",
-          label: "新建子目录",
+          label: "新建子目录…",
           icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
-          onClick: () => {
-            if (folder.collapsed) onToggleFolderCollapsed(folder.id);
-            setCreatingUnderParent(folder.id);
-            setNewFolderName("");
-          },
+          onClick: () => openCreateFolderModal(folder.id),
         },
         {
           id: "add-project-in-folder",
           label: "添加本地项目到此目录…",
           icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
-          dividerAfter: true,
           onClick: () => {
             if (folder.collapsed) onToggleFolderCollapsed(folder.id);
             onAddProject(folder.id);
+          },
+        },
+        {
+          id: "add-remote-project-in-folder",
+          label: "连接 SSH 远程项目到此目录…",
+          icon: <Server className="h-3.5 w-3.5 text-emerald-400" />,
+          dividerAfter: true,
+          onClick: () => {
+            if (folder.collapsed) onToggleFolderCollapsed(folder.id);
+            onAddRemoteProject(folder.id);
           },
         },
         {
@@ -282,6 +337,15 @@ export default function WorkbenchSidebar({
       items[0].dividerAfter = true;
     }
 
+    if (project.remote && onEditRemoteProject) {
+      items.push({
+        id: "edit-remote-ssh",
+        label: "编辑 SSH 连接设置…",
+        icon: <Server className="h-3.5 w-3.5 text-emerald-400" />,
+        onClick: () => onEditRemoteProject(project),
+      });
+    }
+
     items.push(
       {
         id: "move-project",
@@ -291,11 +355,13 @@ export default function WorkbenchSidebar({
       },
       {
         id: "copy-project-path",
-        label: "复制项目路径",
+        label: project.remote ? "复制远程项目路径" : "复制项目路径",
         icon: <Copy className="h-3.5 w-3.5" />,
         dividerAfter: true,
         onClick: () => {
-          void navigator.clipboard.writeText(project.path).catch(() => {});
+          void navigator.clipboard
+            .writeText(formatProjectLocation(project))
+            .catch(() => {});
         },
       },
       {
@@ -403,14 +469,6 @@ export default function WorkbenchSidebar({
     setEditingFolderName("");
   };
 
-  const commitNewFolder = () => {
-    if (creatingUnderParent !== undefined && newFolderName.trim()) {
-      onCreateFolder(creatingUnderParent, newFolderName.trim());
-    }
-    setCreatingUnderParent(undefined);
-    setNewFolderName("");
-  };
-
   const handleDropOnTarget = (targetFolderId: string | null) => {
     if (!dragPayload) return;
     if (dragPayload.kind === "project") {
@@ -458,14 +516,16 @@ export default function WorkbenchSidebar({
             type="button"
             onClick={() => onToggleProjectCollapsed(project.id)}
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            title={`${project.path}（可拖动归类到任意目录）`}
+            title={`${formatProjectLocation(project)}（可拖动归类到任意目录）`}
           >
             {project.collapsed ? (
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
             ) : (
               <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
             )}
-            {project.isGitRepo ? (
+            {project.remote ? (
+              <Server className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : project.isGitRepo ? (
               <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
             ) : (
               <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sky-400" />
@@ -473,6 +533,14 @@ export default function WorkbenchSidebar({
             <span className="truncate text-xs font-semibold">
               {project.name}
             </span>
+            {project.remote && (
+              <span
+                className="shrink-0 rounded bg-emerald-500/15 px-1 py-0.5 font-mono text-[9px] leading-none text-emerald-300"
+                title={`SSH 主机：${formatRemoteSshLabel(project.remote)}`}
+              >
+                SSH
+              </span>
+            )}
             {project.branch && (
               <span className="hidden shrink-0 items-center gap-0.5 rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-400 xl:inline-flex">
                 <GitBranch className="h-2.5 w-2.5" />
@@ -486,7 +554,11 @@ export default function WorkbenchSidebar({
               type="button"
               onClick={() => onCreateThread(project.id, false)}
               className="rounded p-1 text-slate-400 transition hover:bg-slate-700/80 hover:text-sky-300"
-              title="在该项目本地目录新建线程"
+              title={
+                project.remote
+                  ? "在该 SSH 远程目录新建线程"
+                  : "在该项目本地目录新建线程"
+              }
             >
               <MessageSquarePlus className="h-3.5 w-3.5" />
             </button>
@@ -679,7 +751,7 @@ export default function WorkbenchSidebar({
                         </span>
                       ) : (
                         <span className="shrink-0 whitespace-nowrap">
-                          本地 · {thread.turns.length} 条
+                          {project.remote ? "SSH" : "本地"} · {thread.turns.length} 条
                         </span>
                       )}
                       {hasBranches && (
@@ -885,11 +957,7 @@ export default function WorkbenchSidebar({
             >
               <button
                 type="button"
-                onClick={() => {
-                  if (folder.collapsed) onToggleFolderCollapsed(folder.id);
-                  setCreatingUnderParent(folder.id);
-                  setNewFolderName("");
-                }}
+                onClick={() => openCreateFolderModal(folder.id)}
                 className="rounded p-1 text-slate-400 hover:bg-slate-700/80 hover:text-amber-300"
                 title="在此目录下新建子目录（支持无限嵌套）"
               >
@@ -929,35 +997,6 @@ export default function WorkbenchSidebar({
           )}
         </div>
 
-        {/* Inline Subfolder Input directly under this folder */}
-        {creatingUnderParent === folder.id && (
-          <div className="ml-4 pr-1">
-            <input
-              type="text"
-              autoFocus
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              onBlur={() => {
-                if (newFolderName.trim()) {
-                  commitNewFolder();
-                } else {
-                  setCreatingUnderParent(undefined);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
-                if (e.key === "Enter") commitNewFolder();
-                if (e.key === "Escape") {
-                  setCreatingUnderParent(undefined);
-                  setNewFolderName("");
-                }
-              }}
-              placeholder="输入子目录名，回车创建…"
-              className="w-full rounded-md border border-amber-500/50 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
-            />
-          </div>
-        )}
-
         {/* Children (nested folders + projects, capped visual indentation) */}
         {!folder.collapsed && (
           <div
@@ -969,13 +1008,11 @@ export default function WorkbenchSidebar({
           >
             {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
             {childProjects.map((cp) => renderProjectNode(cp))}
-            {childFolders.length === 0 &&
-              childProjects.length === 0 &&
-              creatingUnderParent !== folder.id && (
-                <div className="px-2 py-1 text-[10.5px] text-slate-600">
-                  空目录（可新建子目录或拖入项目）
-                </div>
-              )}
+            {childFolders.length === 0 && childProjects.length === 0 && (
+              <div className="px-2 py-1 text-[10.5px] text-slate-600">
+                空目录（可新建子目录或拖入项目）
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1007,14 +1044,19 @@ export default function WorkbenchSidebar({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => {
-              setCreatingUnderParent(null);
-              setNewFolderName("");
-            }}
+            onClick={() => openCreateFolderModal(null)}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-700/80 bg-slate-800/70 text-slate-300 transition hover:border-amber-400/50 hover:bg-amber-500/15 hover:text-amber-200"
             title="新建根目录分组（支持无限嵌套子目录）"
           >
             <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onAddRemoteProject(null)}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-700/80 bg-slate-800/70 text-slate-300 transition hover:border-emerald-400/50 hover:bg-emerald-500/15 hover:text-emerald-200"
+            title="连接另一台 Linux 机器上的 SSH 远程项目"
+          >
+            <Server className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
@@ -1027,35 +1069,6 @@ export default function WorkbenchSidebar({
           </button>
         </div>
       </div>
-
-      {/* Inline Root Folder Creation Input */}
-      {creatingUnderParent === null && (
-        <div className="shrink-0 border-b border-slate-800/70 bg-slate-950/50 px-2.5 py-2">
-          <input
-            type="text"
-            autoFocus
-            value={newFolderName}
-            onChange={(e) => setNewFolderName(e.target.value)}
-            onBlur={() => {
-              if (newFolderName.trim()) {
-                commitNewFolder();
-              } else {
-                setCreatingUnderParent(undefined);
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === "Enter") commitNewFolder();
-              if (e.key === "Escape") {
-                setCreatingUnderParent(undefined);
-                setNewFolderName("");
-              }
-            }}
-            placeholder="输入新分组目录名（如 公司项目 / 前端）…"
-            className="w-full rounded-md border border-amber-500/50 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
-          />
-        </div>
-      )}
 
       {/* Unlimited Nested Folder & Project Tree (right-click blank area to create) */}
       <div
@@ -1096,10 +1109,15 @@ export default function WorkbenchSidebar({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setCreatingUnderParent(null);
-                  setNewFolderName("");
-                }}
+                onClick={() => onAddRemoteProject(null)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>SSH 远程项目</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openCreateFolderModal(null)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-amber-400/50 hover:text-amber-200"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -1115,14 +1133,27 @@ export default function WorkbenchSidebar({
         )}
       </div>
 
-      {/* Footer: CLI Provider Engine Selector */}
+      {/* Footer: CLI Quota Usage + Provider Engine Selector */}
       <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/55 px-3 py-2">
-        <button
-          type="button"
-          onClick={() => setShowProviderConfig((v) => !v)}
-          className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-1 text-left transition hover:bg-slate-800/60"
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
+        {!quotaMinimized &&
+          (cliQuota || cliQuotaLoading || onRefreshCliQuota) && (
+            <SidebarCliQuotaCard
+              quota={cliQuota ?? null}
+              loading={cliQuotaLoading}
+              activeModelName={activeModelName}
+              expanded={showQuotaDetails}
+              onToggleExpanded={() => setShowQuotaDetails((v) => !v)}
+              onMinimize={() => setQuotaMinimizedPersisted(true)}
+              onRefresh={onRefreshCliQuota}
+            />
+          )}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setShowProviderConfig((v) => !v)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left transition hover:bg-slate-800/60"
+            title="展开或收起 CLI 引擎设置"
+          >
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
                 currentProviderInfo?.available
@@ -1133,9 +1164,26 @@ export default function WorkbenchSidebar({
             <span className="truncate text-[11px] font-medium text-slate-200">
               {currentProviderInfo?.name ?? "Antigravity CLI"}
             </span>
-          </div>
-          <Settings2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-        </button>
+          </button>
+          {quotaMinimized &&
+            (cliQuota || cliQuotaLoading || onRefreshCliQuota) && (
+              <SidebarCliQuotaMinimizedPill
+                quota={cliQuota ?? null}
+                loading={cliQuotaLoading}
+                activeModelName={activeModelName}
+                onRestore={() => setQuotaMinimizedPersisted(false)}
+              />
+            )}
+          <button
+            type="button"
+            onClick={() => setShowProviderConfig((v) => !v)}
+            className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-800/60 hover:text-slate-200"
+            title="CLI 引擎设置"
+            aria-label="CLI 引擎设置"
+          >
+            <Settings2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
 
         {showProviderConfig && (
           <div className="mt-2 space-y-2 rounded-lg border border-slate-800 bg-slate-900/90 p-2 text-[11px]">
@@ -1200,6 +1248,59 @@ export default function WorkbenchSidebar({
         )}
       </div>
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
+      <CreateFolderModal
+        open={createFolderModal.open}
+        initialParentId={createFolderModal.parentId}
+        folders={folders}
+        onClose={() => setCreateFolderModal((prev) => ({ ...prev, open: false }))}
+        onConfirm={(parentId, name) => onCreateFolder(parentId, name)}
+      />
     </div>
   );
 }
+
+function areSidebarThreadsVisuallyEqual(
+  prev: AiThread[],
+  next: AiThread[]
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (
+      a.id !== b.id ||
+      a.projectId !== b.projectId ||
+      a.title !== b.title ||
+      Boolean(a.pinned) !== Boolean(b.pinned) ||
+      a.forkedFromThreadId !== b.forkedFromThreadId ||
+      a.worktree?.branch !== b.worktree?.branch ||
+      a.turns.length !== b.turns.length ||
+      (a.queuedTasks?.length ?? 0) !== (b.queuedTasks?.length ?? 0) ||
+      a.updatedAt !== b.updatedAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const WorkbenchSidebar = memo(WorkbenchSidebarImpl, (prev, next) => {
+  return (
+    prev.folders === next.folders &&
+    prev.projects === next.projects &&
+    prev.activeProjectId === next.activeProjectId &&
+    prev.activeThreadId === next.activeThreadId &&
+    prev.providers === next.providers &&
+    prev.defaultProvider === next.defaultProvider &&
+    prev.customAcpBinary === next.customAcpBinary &&
+    prev.cliQuota === next.cliQuota &&
+    prev.cliQuotaLoading === next.cliQuotaLoading &&
+    prev.activeModelName === next.activeModelName &&
+    prev.threadRuntime === next.threadRuntime &&
+    areSidebarThreadsVisuallyEqual(prev.threads, next.threads)
+  );
+});
+
+export default WorkbenchSidebar;

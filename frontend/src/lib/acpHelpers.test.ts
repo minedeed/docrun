@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyAcpEventBatchToTurns,
   applyAcpEventToTurns,
   buildAcpPromptWithNote,
   formatTokenCount,
@@ -130,5 +131,45 @@ describe("acpHelpers", () => {
     expect(perms).toHaveLength(1);
     expect(perms[0].requestId).toBe("req_1");
     expect(perms[0].toolName).toBe("run_command");
+  });
+
+  it("coalesces a batch of streaming events into a single turn update", () => {
+    const initial: AcpChatTurn[] = [
+      { id: "u1", role: "user", content: "check" },
+      { id: "a1", role: "assistant", content: "", thought: "", toolCalls: [] },
+    ];
+    const next = applyAcpEventBatchToTurns(initial, "a1", [
+      { kind: "thought_chunk", session_id: "s1", text: "Step 1. " },
+      { kind: "thought_chunk", session_id: "s1", text: "Step 2." },
+      {
+        kind: "tool_call",
+        session_id: "s1",
+        tool_call_id: "tc1",
+        name: "run_command",
+        tool_kind: "execute",
+        status: "in_progress",
+        title: "cargo test",
+      },
+      {
+        kind: "tool_call",
+        session_id: "s1",
+        tool_call_id: "tc1",
+        name: "run_command",
+        tool_kind: "execute",
+        status: "completed",
+        title: "cargo test",
+        output_text: "ok",
+      },
+      { kind: "message_chunk", session_id: "s1", text: "All " },
+      { kind: "message_chunk", session_id: "s1", text: "passed!" },
+    ]);
+
+    // Historical user turn keeps referential identity for React.memo
+    expect(next[0]).toBe(initial[0]);
+    expect(next[1].thought).toBe("Step 1. Step 2.");
+    expect(next[1].content).toBe("All passed!");
+    expect(next[1].toolCalls).toHaveLength(1);
+    expect(next[1].toolCalls?.[0].status).toBe("completed");
+    expect(next[1].toolCalls?.[0].outputText).toBe("ok");
   });
 });

@@ -23,9 +23,12 @@ import {
   aiWbReadClipboardImages,
   type AcpConfigOption,
   type AcpUsage,
+  type CliQuotaSnapshot,
   type ProjectFileEntry,
+  type RemoteSshConfig,
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
+import { ComposerCliQuotaPill } from "./CliQuotaBadge";
 import { formatUsageSummary } from "../../lib/acpHelpers";
 import {
   base64ClipboardImageToFile,
@@ -49,8 +52,12 @@ export interface VaultNoteRef {
 
 interface WorkbenchComposerProps {
   cwd: string | null;
+  remote?: RemoteSshConfig | null;
   status: WorkbenchThreadStatus | null;
   usage: AcpUsage | null;
+  cliQuota?: CliQuotaSnapshot | null;
+  cliQuotaLoading?: boolean;
+  onRefreshCliQuota?: () => void;
   streaming: boolean;
   connecting: boolean;
   sandbox: boolean;
@@ -202,8 +209,12 @@ function CompactToolbarSelect({
 
 export default function WorkbenchComposer({
   cwd,
+  remote,
   status,
   usage,
+  cliQuota,
+  cliQuotaLoading,
+  onRefreshCliQuota,
   streaming,
   connecting,
   sandbox,
@@ -237,7 +248,7 @@ export default function WorkbenchComposer({
   const [imageError, setImageError] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [openToolbarMenu, setOpenToolbarMenu] = useState<
-    "model" | "effort" | "mode" | null
+    "model" | "effort" | "mode" | "quota" | null
   >(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -390,7 +401,7 @@ export default function WorkbenchComposer({
     let cancelled = false;
     setMentionLoading(true);
     const timer = window.setTimeout(() => {
-      void aiWbListProjectFiles(cwd, trigger.query, 24)
+      void aiWbListProjectFiles(cwd, trigger.query, 24, remote)
         .then((files) => {
           if (!cancelled) setMentionFiles(files);
         })
@@ -405,7 +416,7 @@ export default function WorkbenchComposer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [trigger, cwd, isVaultOnlyQuery]);
+  }, [trigger, cwd, remote, isVaultOnlyQuery]);
 
   const mentionItems = useMemo<MentionItem[]>(() => {
     if (!trigger || trigger.type !== "mention") return [];
@@ -667,6 +678,14 @@ export default function WorkbenchComposer({
     status?.current_mode_id,
     unifiedPermissionOptions,
   ]);
+
+  const activeModelName = useMemo(() => {
+    if (!modelOption) return null;
+    const found = modelOption.options.find(
+      (o) => o.value === modelOption.current_value
+    );
+    return found?.name ?? modelOption.current_value ?? null;
+  }, [modelOption]);
 
   const usageText = formatUsageSummary(usage);
 
@@ -1225,12 +1244,26 @@ export default function WorkbenchComposer({
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {usageText && (
               <span
-                className="hidden whitespace-nowrap font-mono text-[10px] text-slate-500 @[560px]:inline"
+                className="hidden whitespace-nowrap font-mono text-[10px] text-slate-500 @[740px]:inline"
                 title="上下文 Token 占用"
               >
                 {usageText}
               </span>
             )}
+
+            <ComposerCliQuotaPill
+              quota={cliQuota ?? null}
+              loading={cliQuotaLoading}
+              activeModelName={activeModelName}
+              isOpen={openToolbarMenu === "quota"}
+              onToggle={() =>
+                setOpenToolbarMenu((cur) => (cur === "quota" ? null : "quota"))
+              }
+              onClose={() =>
+                setOpenToolbarMenu((cur) => (cur === "quota" ? null : cur))
+              }
+              onRefresh={onRefreshCliQuota}
+            />
 
             {streaming ? (
               <div className="flex shrink-0 items-center gap-1">

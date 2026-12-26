@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Brain,
   Check,
@@ -27,6 +27,7 @@ import {
   aiWbMergeWorktree,
   type GitChangeEntry,
   type GitChangesSnapshot,
+  type RemoteSshConfig,
 } from "../../lib/ipc";
 import type { AcpToolCallState } from "../../lib/acpHelpers";
 import {
@@ -38,6 +39,7 @@ import {
 interface WorkbenchInspectorProps {
   repoPath: string | null;
   cwd: string | null;
+  remote?: RemoteSshConfig | null;
   worktree?: AiThreadWorktree | null;
   memories: AiMemoryItem[];
   toolCalls: AcpToolCallState[];
@@ -59,9 +61,10 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   U: { label: "!", cls: "bg-rose-500/25 text-rose-200 border-rose-500/50" },
 };
 
-export default function WorkbenchInspector({
+function WorkbenchInspectorImpl({
   repoPath,
   cwd,
+  remote,
   worktree,
   memories,
   toolCalls,
@@ -96,7 +99,7 @@ export default function WorkbenchInspector({
     }
     setLoading(true);
     try {
-      const snap = await aiWbGitChanges(cwd);
+      const snap = await aiWbGitChanges(cwd, remote);
       setSnapshot(snap);
       setSelectedFile((prev) => {
         if (prev) {
@@ -110,7 +113,7 @@ export default function WorkbenchInspector({
     } finally {
       setLoading(false);
     }
-  }, [cwd]);
+  }, [cwd, remote]);
 
   useEffect(() => {
     void refreshChanges();
@@ -123,7 +126,7 @@ export default function WorkbenchInspector({
     }
     let cancelled = false;
     setDiffLoading(true);
-    void aiWbGitFileDiff(cwd, selectedFile.path, selectedFile.untracked)
+    void aiWbGitFileDiff(cwd, selectedFile.path, selectedFile.untracked, remote)
       .then((raw) => {
         if (!cancelled) setDiffText(raw);
       })
@@ -136,14 +139,14 @@ export default function WorkbenchInspector({
     return () => {
       cancelled = true;
     };
-  }, [cwd, selectedFile, refreshNonce]);
+  }, [cwd, remote, selectedFile, refreshNonce]);
 
   const parsedDiffLines = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
 
   const handleRevert = async (entry: GitChangeEntry) => {
     if (!cwd) return;
     try {
-      await aiWbGitRevertFile(cwd, entry.path, entry.untracked);
+      await aiWbGitRevertFile(cwd, entry.path, entry.untracked, remote);
       setConfirmRevertPath(null);
       onNotify(`已还原 ${entry.path}`);
       await refreshChanges();
@@ -172,6 +175,7 @@ export default function WorkbenchInspector({
         worktreePath: worktree.path,
         branchName: worktree.branch,
         cleanupWorktree: mergeCleanup,
+        remote,
       });
       setMergeConfirmOpen(false);
       onNotify(res.summary);
@@ -733,3 +737,18 @@ export default function WorkbenchInspector({
     </div>
   );
 }
+
+const WorkbenchInspector = memo(WorkbenchInspectorImpl, (prev, next) => {
+  return (
+    prev.repoPath === next.repoPath &&
+    prev.cwd === next.cwd &&
+    prev.remote === next.remote &&
+    prev.worktree === next.worktree &&
+    prev.memories === next.memories &&
+    prev.toolCalls === next.toolCalls &&
+    prev.refreshNonce === next.refreshNonce &&
+    Boolean(prev.onPopOutFloat) === Boolean(next.onPopOutFloat)
+  );
+});
+
+export default WorkbenchInspector;

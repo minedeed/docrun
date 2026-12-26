@@ -128,55 +128,92 @@ export function resolveStreamingTargetTurnId(
   return null;
 }
 
-/** Apply an incoming streaming ACP event to the target assistant turn cleanly. */
+/** Apply a single incoming streaming ACP event to the target assistant turn cleanly. */
 export function applyAcpEventToTurns(
   turns: AcpChatTurn[],
   targetTurnId: string | null,
   ev: AcpEvent
 ): AcpChatTurn[] {
-  if (!targetTurnId) return turns;
-  if (
-    ev.kind !== "message_chunk" &&
-    ev.kind !== "thought_chunk" &&
-    ev.kind !== "tool_call"
-  ) {
+  return applyAcpEventBatchToTurns(turns, targetTurnId, [ev]);
+}
+
+/**
+ * Apply a coalesced batch of streaming ACP events (`message_chunk`, `thought_chunk`, `tool_call`)
+ * to the target assistant turn in a single pass, minimizing object allocations and React re-renders.
+ */
+export function applyAcpEventBatchToTurns(
+  turns: AcpChatTurn[],
+  targetTurnId: string | null,
+  events: readonly AcpEvent[]
+): AcpChatTurn[] {
+  if (!targetTurnId || events.length === 0) return turns;
+
+  let contentDelta = "";
+  let thoughtDelta = "";
+  let toolEvents: Array<Extract<AcpEvent, { kind: "tool_call" }>> | null = null;
+
+  for (const ev of events) {
+    if (ev.kind === "message_chunk") {
+      contentDelta += ev.text;
+    } else if (ev.kind === "thought_chunk") {
+      thoughtDelta += ev.text;
+    } else if (ev.kind === "tool_call") {
+      if (!toolEvents) toolEvents = [];
+      toolEvents.push(ev);
+    }
+  }
+
+  if (!contentDelta && !thoughtDelta && !toolEvents) {
     return turns;
   }
 
   const applyToTurn = (turn: AcpChatTurn): AcpChatTurn => {
-    if (ev.kind === "message_chunk") {
-      return { ...turn, content: turn.content + ev.text };
+    let nextTools = turn.toolCalls;
+    if (toolEvents && toolEvents.length > 0) {
+      const copy = [...(turn.toolCalls ?? [])];
+      const idxById = new Map<string, number>();
+      for (let i = 0; i < copy.length; i += 1) {
+        idxById.set(copy[i].toolCallId, i);
+      }
+      for (const ev of toolEvents) {
+        const idx = idxById.get(ev.tool_call_id);
+        const prev = idx !== undefined ? copy[idx] : undefined;
+        const nextItem: AcpToolCallState = {
+          toolCallId: ev.tool_call_id,
+          name: ev.name || prev?.name || "tool",
+          toolKind: ev.tool_kind || prev?.toolKind || "other",
+          status: ev.status || prev?.status || "in_progress",
+          title: ev.title || prev?.title || ev.name,
+          path: ev.path ?? prev?.path,
+          rawInput: ev.raw_input ?? prev?.rawInput,
+          outputText: ev.output_text ?? prev?.outputText,
+          diff: ev.diff ?? prev?.diff,
+        };
+        if (idx !== undefined) {
+          copy[idx] = nextItem;
+        } else {
+          idxById.set(ev.tool_call_id, copy.length);
+          copy.push(nextItem);
+        }
+      }
+      nextTools = copy;
     }
-    if (ev.kind === "thought_chunk") {
-      return { ...turn, thought: (turn.thought ?? "") + ev.text };
-    }
-    // tool_call upsert by toolCallId
-    const existing = turn.toolCalls ?? [];
-    const idx = existing.findIndex((t) => t.toolCallId === ev.tool_call_id);
-    const prev = idx >= 0 ? existing[idx] : undefined;
-    const nextItem: AcpToolCallState = {
-      toolCallId: ev.tool_call_id,
-      name: ev.name || prev?.name || "tool",
-      toolKind: ev.tool_kind || prev?.toolKind || "other",
-      status: ev.status || prev?.status || "in_progress",
-      title: ev.title || prev?.title || ev.name,
-      path: ev.path ?? prev?.path,
-      rawInput: ev.raw_input ?? prev?.rawInput,
-      outputText: ev.output_text ?? prev?.outputText,
-      diff: ev.diff ?? prev?.diff,
+
+    return {
+      ...turn,
+      content: contentDelta ? turn.content + contentDelta : turn.content,
+      thought: thoughtDelta ? (turn.thought ?? "") + thoughtDelta : turn.thought,
+      toolCalls: nextTools,
     };
-    const nextTools =
-      idx >= 0
-        ? existing.map((item, i) => (i === idx ? nextItem : item))
-        : [...existing, nextItem];
-    return { ...turn, toolCalls: nextTools };
   };
 
-  if (turns.some((t) => t.id === targetTurnId)) {
-    return turns.map((turn) =>
-      turn.id === targetTurnId ? applyToTurn(turn) : turn
-    );
-  }
+  let matched = false;
+  const updated = turns.map((turn) => {
+    if (turn.id !== targetTurnId) return turn;
+    matched = true;
+    return applyToTurn(turn);
+  });
+  if (matched) return updated;
 
   // Cross-window race fallback: a streaming event arrived slightly before disk state reload
   // added the assistant turn; create the placeholder turn so chunks are never dropped.

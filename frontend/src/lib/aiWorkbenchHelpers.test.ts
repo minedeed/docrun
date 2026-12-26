@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  areRemoteSshConfigsEqual,
   base64ClipboardImageToFile,
+  buildFolderTreeOptions,
   buildSessionContinuityPreamble,
   buildThreadAutoConnectKey,
   buildUnifiedPermissionOptions,
   buildWorkbenchPrompt,
   closePaneInTree,
   collapseSplitTreeIfAllEmpty,
+  compactThreadForPersistence,
   countProjectsInFolderSubtree,
   createEmptyWorkbenchState,
   createForkedBranchThread,
@@ -19,8 +22,13 @@ import {
   enqueueTaskForThread,
   extractBase64FromDataUrl,
   findMergeTargetFloatingWindow,
+  formatProjectLocation,
+  formatQuotaResetCountdown,
+  formatRemoteSshLabel,
   FULL_AUTO_MODE_VALUE,
   getFloatingWindowThreadIds,
+  getFolderBreadcrumbPath,
+  hasDuplicateSiblingFolder,
   isDescendantFolder,
   isImageFileUriText,
   isLikelyImageFile,
@@ -39,9 +47,12 @@ import {
   removeThreadFromFloatingWindow,
   removeThreadsFromAllFloatingWindows,
   replaceDeletedThreadInTree,
+  sanitizeRemoteSshConfig,
+  selectPrimaryCliQuota,
   serializeWorkbenchStateForDisk,
   setPaneThreadInTree,
   shouldAutoContinueQueuedTasks,
+  splitMarkdownIntoStableBlocks,
   splitPaneInTree,
   updateSplitRatioInTree,
   type PersistedFloatingChat,
@@ -819,5 +830,305 @@ describe("aiWorkbenchHelpers", () => {
       threadId: null,
     });
     expect(parsed.focusedPaneId).toBe("pane_main");
+  });
+
+  it("sanitizes, formats, and persists SSH remote Linux project settings", () => {
+    expect(sanitizeRemoteSshConfig(null)).toBeNull();
+    expect(sanitizeRemoteSshConfig({ host: "   " })).toBeNull();
+
+    const cfg = sanitizeRemoteSshConfig({
+      host: " dev-gpu ",
+      user: " ubuntu ",
+      port: 2222,
+      identityFile: " ~/.ssh/id_ed25519 ",
+      remoteAgyPath: " /usr/local/bin/agy ",
+    });
+    expect(cfg).toEqual({
+      host: "dev-gpu",
+      user: "ubuntu",
+      port: 2222,
+      identityFile: "~/.ssh/id_ed25519",
+      remoteAgyPath: "/usr/local/bin/agy",
+    });
+
+    expect(formatRemoteSshLabel(cfg)).toBe("ubuntu@dev-gpu:2222");
+    expect(
+      formatRemoteSshLabel({ host: "alice@box", port: 22 })
+    ).toBe("alice@box");
+    expect(
+      formatProjectLocation({ path: "/home/ubuntu/app", remote: cfg })
+    ).toBe("ubuntu@dev-gpu:2222:/home/ubuntu/app");
+    expect(
+      areRemoteSshConfigsEqual(cfg, { ...cfg! })
+    ).toBe(true);
+    expect(
+      areRemoteSshConfigsEqual(cfg, { ...cfg!, port: 22 })
+    ).toBe(false);
+
+    const raw = serializeWorkbenchStateForDisk({
+      ...createEmptyWorkbenchState(),
+      projects: [
+        {
+          id: "p_ssh",
+          name: "remote-app",
+          path: "/home/ubuntu/app",
+          remote: cfg,
+          isGitRepo: true,
+          branch: "main",
+          addedAt: 10,
+        },
+      ],
+      threads: [
+        {
+          id: "t_ssh",
+          projectId: "p_ssh",
+          title: "远程开发",
+          provider: "antigravity",
+          sandbox: false,
+          turns: [],
+          createdAt: 10,
+          updatedAt: 20,
+        },
+      ],
+      activeProjectId: "p_ssh",
+      activeThreadId: "t_ssh",
+    });
+    const parsed = parsePersistedWorkbenchState(raw);
+    expect(parsed.projects[0].remote).toEqual(cfg);
+
+    const picked = pickStartupPrewarmThread(parsed);
+    expect(picked?.project.remote).toEqual(cfg);
+
+    const localKey = buildThreadAutoConnectKey(
+      parsed.threads[0],
+      "/home/ubuntu/app",
+      true,
+      "",
+      null
+    );
+    const remoteKey = buildThreadAutoConnectKey(
+      parsed.threads[0],
+      "/home/ubuntu/app",
+      true,
+      "",
+      cfg
+    );
+    expect(localKey).not.toBe(remoteKey);
+  });
+
+  it("selects primary CLI quota group by active model and formats reset countdown", () => {
+    const quota = {
+      available: true,
+      sourceLabel: "本机 agy",
+      fetchedAt: 1000,
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini Neon, Gemini Carbon",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remainingPercent: 62,
+              usedPercent: 38,
+              resetTime: "2026-12-27T00:44:56Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remainingPercent: 87,
+              usedPercent: 13,
+              resetTime: "2026-12-26T10:39:45Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          buckets: [
+            {
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remainingPercent: 90,
+              usedPercent: 10,
+            },
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remainingPercent: 95,
+              usedPercent: 5,
+            },
+          ],
+        },
+      ],
+    };
+
+    const geminiSummary = selectPrimaryCliQuota(quota, "Gemini Neon (High)");
+    expect(geminiSummary?.group.name).toBe("Gemini Models");
+    expect(geminiSummary?.compactLabel).toBe("5h 13% · 周 38%");
+    expect(geminiSummary?.peakUsedPercent).toBe(38);
+
+    const claudeSummary = selectPrimaryCliQuota(quota, "Claude Sonnet 5.5");
+    expect(claudeSummary?.group.name).toBe("Claude and GPT models");
+    expect(claudeSummary?.compactLabel).toBe("5h 5% · 周 10%");
+    expect(claudeSummary?.peakUsedPercent).toBe(10);
+
+    const nowMs = Date.parse("2026-12-26T09:28:00Z");
+    expect(formatQuotaResetCountdown("2026-12-26T10:39:45Z", nowMs)).toBe(
+      "1小时12分后重置"
+    );
+    expect(formatQuotaResetCountdown("2026-12-27T00:44:56Z", nowMs)).toBe(
+      "15小时17分后重置"
+    );
+    expect(formatQuotaResetCountdown("2026-12-26T09:28:20Z", nowMs)).toBe(
+      "即将重置"
+    );
+  });
+
+  it("builds folder picker tree options, breadcrumbs, and checks sibling duplicates", () => {
+    const folders = [
+      { id: "f_b", name: "shuaixi", parentId: null, createdAt: 2 },
+      { id: "f_a", name: "note", parentId: null, createdAt: 1 },
+      { id: "f_sub", name: "frontend", parentId: "f_b", createdAt: 3 },
+      { id: "f_leaf", name: "ui", parentId: "f_sub", createdAt: 4 },
+    ];
+
+    const opts = buildFolderTreeOptions(folders);
+    expect(opts.map((o) => `${o.depth}:${o.pathLabel}`)).toEqual([
+      "0:note",
+      "0:shuaixi",
+      "1:shuaixi / frontend",
+      "2:shuaixi / frontend / ui",
+    ]);
+
+    expect(getFolderBreadcrumbPath(folders, null)).toBe("根目录");
+    expect(getFolderBreadcrumbPath(folders, "f_missing")).toBe("根目录");
+    expect(getFolderBreadcrumbPath(folders, "f_leaf")).toBe(
+      "根目录 / shuaixi / frontend / ui"
+    );
+
+    expect(hasDuplicateSiblingFolder(folders, null, "  NOTE ")).toBe(true);
+    expect(hasDuplicateSiblingFolder(folders, "f_b", "note")).toBe(false);
+    expect(hasDuplicateSiblingFolder(folders, "f_b", "Frontend")).toBe(true);
+    expect(hasDuplicateSiblingFolder(folders, "f_b", "   ")).toBe(false);
+  });
+
+  it("compacts historical tool call payloads on persistence and branch fork while keeping recent details", () => {
+    const huge = "x".repeat(5000);
+    const makeAssistantTurn = (id: string) => ({
+      id,
+      role: "assistant" as const,
+      content: `reply ${id}`,
+      thought: "t".repeat(7000),
+      toolCalls: [
+        {
+          toolCallId: `${id}_tc1`,
+          name: "read_file",
+          toolKind: "read",
+          status: "completed",
+          title: `Read ${id}.ts`,
+          path: `src/${id}.ts`,
+          rawInput: huge,
+          outputText: huge,
+          diff: { path: `src/${id}.ts`, old_text: huge, new_text: huge },
+        },
+      ],
+    });
+
+    const thread = {
+      id: "thr_big",
+      projectId: "p1",
+      title: "大型对话",
+      provider: "antigravity" as const,
+      sandbox: false,
+      turns: [
+        { id: "u1", role: "user" as const, content: "q1" },
+        makeAssistantTurn("a1"), // historical (older than last 2 assistant turns)
+        { id: "u2", role: "user" as const, content: "q2" },
+        makeAssistantTurn("a2"), // recent #2
+        { id: "u3", role: "user" as const, content: "q3" },
+        makeAssistantTurn("a3"), // recent #1
+      ],
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    const compacted = compactThreadForPersistence(thread);
+    // Older historical assistant turn drops bulky rawInput/outputText/diff while keeping step metadata
+    const oldTool = compacted.turns[1].toolCalls?.[0];
+    expect(oldTool).toEqual({
+      toolCallId: "a1_tc1",
+      name: "read_file",
+      toolKind: "read",
+      status: "completed",
+      title: "Read a1.ts",
+      path: "src/a1.ts",
+    });
+    expect(compacted.turns[1].thought?.length).toBe(2500);
+
+    // Last 2 assistant turns preserve bounded tool details
+    const recentTool = compacted.turns[5].toolCalls?.[0];
+    expect(recentTool?.rawInput?.length).toBe(600);
+    expect(recentTool?.outputText?.length).toBe(1000);
+    expect(recentTool?.diff?.old_text?.length).toBe(1200);
+    expect(recentTool?.diff?.new_text?.length).toBe(1200);
+    expect(compacted.turns[5].thought?.length).toBe(6000);
+
+    // Forked branch strips bulky inherited tool outputs/diffs immediately
+    const forked = createForkedBranchThread(thread, [thread], "thr_fork", 99);
+    expect(forked.turns[5].toolCalls?.[0]).toEqual({
+      toolCallId: "a3_tc1",
+      name: "read_file",
+      toolKind: "read",
+      status: "completed",
+      title: "Read a3.ts",
+      path: "src/a3.ts",
+    });
+    expect(forked.turns[5].content).toBe("reply a3");
+  });
+
+  it("splits streaming Markdown into fence-aware stable blocks without breaking code blocks", () => {
+    expect(splitMarkdownIntoStableBlocks("")).toEqual([]);
+
+    const md = [
+      "# Title",
+      "",
+      "First paragraph line 1",
+      "First paragraph line 2",
+      "",
+      "```ts",
+      "const a = 1;",
+      "",
+      "const b = 2;",
+      "```",
+      "",
+      "~~~bash",
+      "echo hi",
+      "",
+      "echo bye",
+      "~~~",
+      "",
+      "Trailing active paragraph",
+    ].join("\n");
+
+    const blocks = splitMarkdownIntoStableBlocks(md);
+    expect(blocks).toEqual([
+      "# Title",
+      "First paragraph line 1\nFirst paragraph line 2",
+      "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+      "~~~bash\necho hi\n\necho bye\n~~~",
+      "Trailing active paragraph",
+    ]);
+
+    // Unclosed streaming code fence stays intact as a single trailing block
+    const unclosed = "Intro\n\n```rust\nfn main() {\n\n  println!(\"hi\");";
+    expect(splitMarkdownIntoStableBlocks(unclosed)).toEqual([
+      "Intro",
+      "```rust\nfn main() {\n\n  println!(\"hi\");",
+    ]);
   });
 });

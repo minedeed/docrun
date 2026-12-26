@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc as std_mpsc;
@@ -130,12 +130,84 @@ impl SaveWorker {
     }
 }
 
+/// Tracks native OS floating chat windows, prewarmed hidden standby windows,
+/// and zero-disk-I/O in-memory bootstrap payloads for instant floating pop-out.
+#[derive(Default)]
+pub(crate) struct FloatingPoolState {
+    pub(crate) win_id_to_label: HashMap<String, String>,
+    pub(crate) label_to_win_id: HashMap<String, String>,
+    pub(crate) standby_labels: Vec<String>,
+    pub(crate) ready_standby_labels: HashSet<String>,
+    pub(crate) bootstrap_by_win_id: HashMap<String, String>,
+    pub(crate) next_standby_seq: u64,
+}
+
+#[allow(dead_code)]
+impl FloatingPoolState {
+    pub(crate) fn is_standby_label(&self, label: &str) -> bool {
+        self.standby_labels.iter().any(|l| l == label)
+    }
+
+    pub(crate) fn resolve_label(&self, win_id: &str) -> Option<String> {
+        self.win_id_to_label.get(win_id).cloned()
+    }
+
+    pub(crate) fn bind_standby(&mut self, win_id: &str, label: &str) {
+        self.standby_labels.retain(|l| l != label);
+        self.ready_standby_labels.remove(label);
+        self.win_id_to_label
+            .insert(win_id.to_string(), label.to_string());
+        self.label_to_win_id
+            .insert(label.to_string(), win_id.to_string());
+    }
+
+    pub(crate) fn bind_direct(&mut self, win_id: &str, label: &str) {
+        self.win_id_to_label
+            .insert(win_id.to_string(), label.to_string());
+        self.label_to_win_id
+            .insert(label.to_string(), win_id.to_string());
+    }
+
+    /// Clean up maps when a native `ai-float-*` window is destroyed.
+    /// Returns `Some(win_id)` for a real bound floating window, or `None` for an unbound standby window.
+    pub(crate) fn on_window_destroyed(&mut self, label: &str) -> Option<String> {
+        let was_standby = self.standby_labels.iter().any(|l| l == label);
+        self.standby_labels.retain(|l| l != label);
+        self.ready_standby_labels.remove(label);
+        if let Some(win_id) = self.label_to_win_id.remove(label) {
+            if self
+                .win_id_to_label
+                .get(&win_id)
+                .is_some_and(|mapped| mapped == label)
+            {
+                self.win_id_to_label.remove(&win_id);
+            }
+            self.bootstrap_by_win_id.remove(&win_id);
+            return Some(win_id);
+        }
+        if was_standby || label.starts_with("ai-float-standby-") {
+            return None;
+        }
+        label.strip_prefix("ai-float-").map(String::from)
+    }
+
+    pub(crate) fn unbind_win_id(&mut self, win_id: &str) -> Option<String> {
+        self.bootstrap_by_win_id.remove(win_id);
+        if let Some(label) = self.win_id_to_label.remove(win_id) {
+            self.label_to_win_id.remove(&label);
+            return Some(label);
+        }
+        None
+    }
+}
+
 pub struct AppState {
     pub(crate) active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) active_stdin: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     pub(crate) active_ai: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) acp: AcpManager,
     pub(crate) ai_workbench: AiWorkbenchManager,
+    pub(crate) floating_pool: Mutex<FloatingPoolState>,
     pub(crate) current_vault: Arc<Mutex<Option<PathBuf>>>,
     pub(crate) companion: Mutex<Option<CompanionHandle>>,
     pub(crate) vault_watcher: Mutex<Option<RecommendedWatcher>>,
@@ -165,6 +237,7 @@ impl Default for AppState {
             active_ai: Arc::new(Mutex::new(HashMap::new())),
             acp: AcpManager::default(),
             ai_workbench: AiWorkbenchManager::default(),
+            floating_pool: Mutex::new(FloatingPoolState::default()),
             current_vault: Arc::new(Mutex::new(None)),
             companion: Mutex::new(None),
             vault_watcher: Mutex::new(None),

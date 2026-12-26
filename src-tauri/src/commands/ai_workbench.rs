@@ -8,17 +8,54 @@ use tauri::{AppHandle, State, WebviewWindow};
 use crate::acp::{AcpConfigOption, AcpPromptResult};
 use crate::ai_workbench::{
     list_project_files_sync, read_context_file_sync, AgentProviderInfo, AgentProviderKind,
-    AiPromptImage, ClipboardImagePayload, GitChangesSnapshot, ProjectFileEntry,
-    WorkbenchThreadStatus, WorkspaceInfo, WorktreeCreateResult, WorktreeMergeResult,
+    AiPromptImage, CliQuotaSnapshot, ClipboardImagePayload, GitChangesSnapshot, ProjectFileEntry,
+    RemoteSshConfig, SshHostEntry, WorkbenchThreadStatus, WorkspaceInfo, WorktreeCreateResult,
+    WorktreeMergeResult,
 };
 use crate::state::AppState;
 
 #[cfg(desktop)]
 use crate::ai_workbench::{
-    create_git_worktree, get_git_file_diff, inspect_workspace, list_available_providers,
-    list_git_changes, load_workbench_state, merge_git_worktree, read_clipboard_images_native,
-    remove_git_worktree, revert_git_file, save_workbench_state,
+    create_git_worktree, fetch_cli_quota, get_git_file_diff, inspect_workspace,
+    list_available_providers, list_git_changes, list_project_files_remote, list_ssh_config_hosts,
+    load_workbench_state, merge_git_worktree, read_clipboard_images_native,
+    read_context_file_remote, remove_git_worktree, revert_git_file, save_workbench_state,
 };
+
+#[tauri::command]
+pub async fn ai_wb_cli_quota(
+    custom_binary: Option<String>,
+    remote: Option<RemoteSshConfig>,
+) -> Result<CliQuotaSnapshot, String> {
+    #[cfg(desktop)]
+    {
+        Ok(fetch_cli_quota(custom_binary.as_deref(), remote.as_ref()).await)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (custom_binary, remote);
+        Ok(CliQuotaSnapshot {
+            available: false,
+            source_label: "桌面端".to_string(),
+            fetched_at: 0,
+            description: None,
+            groups: Vec::new(),
+            error: Some("AI 工作台模式仅支持桌面端".to_string()),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
+    #[cfg(desktop)]
+    {
+        Ok(list_ssh_config_hosts())
+    }
+    #[cfg(not(desktop))]
+    {
+        Ok(Vec::new())
+    }
+}
 
 #[tauri::command]
 pub async fn ai_wb_list_providers(
@@ -36,13 +73,17 @@ pub async fn ai_wb_list_providers(
 }
 
 #[tauri::command]
-pub async fn ai_wb_inspect_workspace(path: String) -> Result<WorkspaceInfo, String> {
+pub async fn ai_wb_inspect_workspace(
+    path: String,
+    remote: Option<RemoteSshConfig>,
+) -> Result<WorkspaceInfo, String> {
     #[cfg(desktop)]
     {
-        Ok(inspect_workspace(&PathBuf::from(path)).await)
+        Ok(inspect_workspace(&PathBuf::from(path), remote.as_ref()).await)
     }
     #[cfg(not(desktop))]
     {
+        let _ = remote;
         Ok(WorkspaceInfo {
             path,
             name: String::new(),
@@ -51,6 +92,8 @@ pub async fn ai_wb_inspect_workspace(path: String) -> Result<WorkspaceInfo, Stri
             git_root: None,
             branch: None,
             dirty_count: 0,
+            remote_agy_path: None,
+            error: Some("AI 工作台模式仅支持桌面端".to_string()),
         })
     }
 }
@@ -82,6 +125,7 @@ pub async fn ai_wb_connect_thread(
     custom_binary: Option<String>,
     sandbox: Option<bool>,
     auto_approve: Option<bool>,
+    remote: Option<RemoteSshConfig>,
     state: State<'_, AppState>,
 ) -> Result<WorkbenchThreadStatus, String> {
     #[cfg(desktop)]
@@ -96,6 +140,7 @@ pub async fn ai_wb_connect_thread(
                 custom_binary,
                 sandbox.unwrap_or(false),
                 auto_approve.unwrap_or(true),
+                remote,
             )
             .await
     }
@@ -109,6 +154,7 @@ pub async fn ai_wb_connect_thread(
             custom_binary,
             sandbox,
             auto_approve,
+            remote,
             state,
         );
         Err("AI 工作台模式需要桌面端本机 CLI 环境".to_string())
@@ -254,6 +300,7 @@ pub async fn ai_wb_create_worktree(
     repo_path: String,
     thread_id: String,
     branch_hint: Option<String>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<WorktreeCreateResult, String> {
     #[cfg(desktop)]
     {
@@ -262,12 +309,13 @@ pub async fn ai_wb_create_worktree(
             &PathBuf::from(repo_path),
             &thread_id,
             branch_hint.as_deref(),
+            remote.as_ref(),
         )
         .await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, repo_path, thread_id, branch_hint);
+        let _ = (app, repo_path, thread_id, branch_hint, remote);
         Err("Git Worktree 隔离仅支持桌面端".to_string())
     }
 }
@@ -278,6 +326,7 @@ pub async fn ai_wb_remove_worktree(
     worktree_path: String,
     delete_branch: Option<bool>,
     branch_name: Option<String>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<bool, String> {
     #[cfg(desktop)]
     {
@@ -286,12 +335,13 @@ pub async fn ai_wb_remove_worktree(
             &PathBuf::from(worktree_path),
             delete_branch.unwrap_or(false),
             branch_name.as_deref(),
+            remote.as_ref(),
         )
         .await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (repo_path, worktree_path, delete_branch, branch_name);
+        let _ = (repo_path, worktree_path, delete_branch, branch_name, remote);
         Ok(false)
     }
 }
@@ -303,6 +353,7 @@ pub async fn ai_wb_merge_worktree(
     branch_name: String,
     commit_message: Option<String>,
     cleanup_worktree: Option<bool>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<WorktreeMergeResult, String> {
     #[cfg(desktop)]
     {
@@ -312,6 +363,7 @@ pub async fn ai_wb_merge_worktree(
             &branch_name,
             commit_message.as_deref(),
             cleanup_worktree.unwrap_or(true),
+            remote.as_ref(),
         )
         .await
     }
@@ -323,20 +375,24 @@ pub async fn ai_wb_merge_worktree(
             branch_name,
             commit_message,
             cleanup_worktree,
+            remote,
         );
         Err("Git Worktree 合并仅支持桌面端".to_string())
     }
 }
 
 #[tauri::command]
-pub async fn ai_wb_git_changes(cwd: String) -> Result<GitChangesSnapshot, String> {
+pub async fn ai_wb_git_changes(
+    cwd: String,
+    remote: Option<RemoteSshConfig>,
+) -> Result<GitChangesSnapshot, String> {
     #[cfg(desktop)]
     {
-        list_git_changes(&PathBuf::from(cwd)).await
+        list_git_changes(&PathBuf::from(cwd), remote.as_ref()).await
     }
     #[cfg(not(desktop))]
     {
-        let _ = cwd;
+        let _ = (cwd, remote);
         Ok(GitChangesSnapshot {
             is_git_repo: false,
             branch: None,
@@ -352,14 +408,21 @@ pub async fn ai_wb_git_file_diff(
     cwd: String,
     rel_path: String,
     untracked: Option<bool>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<String, String> {
     #[cfg(desktop)]
     {
-        get_git_file_diff(&PathBuf::from(cwd), &rel_path, untracked.unwrap_or(false)).await
+        get_git_file_diff(
+            &PathBuf::from(cwd),
+            &rel_path,
+            untracked.unwrap_or(false),
+            remote.as_ref(),
+        )
+        .await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (cwd, rel_path, untracked);
+        let _ = (cwd, rel_path, untracked, remote);
         Ok(String::new())
     }
 }
@@ -369,14 +432,21 @@ pub async fn ai_wb_git_revert_file(
     cwd: String,
     rel_path: String,
     untracked: Option<bool>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<bool, String> {
     #[cfg(desktop)]
     {
-        revert_git_file(&PathBuf::from(cwd), &rel_path, untracked.unwrap_or(false)).await
+        revert_git_file(
+            &PathBuf::from(cwd),
+            &rel_path,
+            untracked.unwrap_or(false),
+            remote.as_ref(),
+        )
+        .await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (cwd, rel_path, untracked);
+        let _ = (cwd, rel_path, untracked, remote);
         Ok(false)
     }
 }
@@ -386,10 +456,17 @@ pub async fn ai_wb_list_project_files(
     cwd: String,
     query: Option<String>,
     limit: Option<usize>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<Vec<ProjectFileEntry>, String> {
-    let dir = PathBuf::from(cwd);
     let q = query.unwrap_or_default();
     let lim = limit.unwrap_or(40);
+    #[cfg(desktop)]
+    if let Some(ssh) = remote {
+        return list_project_files_remote(&ssh, &cwd, &q, lim).await;
+    }
+    #[cfg(not(desktop))]
+    let _ = remote;
+    let dir = PathBuf::from(cwd);
     tokio::task::spawn_blocking(move || list_project_files_sync(&dir, &q, lim))
         .await
         .map_err(|e| format!("扫描项目文件失败: {e}"))
@@ -400,9 +477,16 @@ pub async fn ai_wb_read_context_file(
     cwd: String,
     rel_path: String,
     max_bytes: Option<usize>,
+    remote: Option<RemoteSshConfig>,
 ) -> Result<String, String> {
-    let dir = PathBuf::from(cwd);
     let max_b = max_bytes.unwrap_or(48 * 1024);
+    #[cfg(desktop)]
+    if let Some(ssh) = remote {
+        return read_context_file_remote(&ssh, &cwd, &rel_path, max_b).await;
+    }
+    #[cfg(not(desktop))]
+    let _ = remote;
+    let dir = PathBuf::from(cwd);
     tokio::task::spawn_blocking(move || read_context_file_sync(&dir, &rel_path, max_b))
         .await
         .map_err(|e| format!("读取上下文文件失败: {e}"))?
@@ -439,16 +523,113 @@ pub struct AiWorkbenchStatePatch {
 pub async fn ai_wb_load_state(app: AppHandle) -> Result<Option<String>, String> {
     #[cfg(desktop)]
     {
-        let _guard = state_file_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        load_workbench_state(&app)
+        tokio::task::spawn_blocking(move || {
+            let _guard = state_file_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            load_workbench_state(&app)
+        })
+        .await
+        .map_err(|e| format!("读取 AI 工作台历史线程异常: {e}"))?
     }
     #[cfg(not(desktop))]
     {
         let _ = app;
         Ok(None)
     }
+}
+
+#[cfg(desktop)]
+pub(crate) fn has_active_bound_floating_windows(app: &AppHandle) -> bool {
+    let standby: std::collections::HashSet<String> = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.floating_pool
+                .lock()
+                .ok()
+                .map(|p| p.standby_labels.iter().cloned().collect())
+        })
+        .unwrap_or_default();
+    app.webview_windows()
+        .keys()
+        .any(|k| k.starts_with("ai-float-") && !standby.contains(k))
+}
+
+#[cfg(desktop)]
+fn resolve_floating_window_label(app: &AppHandle, win_id: &str) -> String {
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(pool) = st.floating_pool.lock() {
+            if let Some(mapped) = pool.resolve_label(win_id) {
+                return mapped;
+            }
+        }
+    }
+    floating_window_label(win_id)
+}
+
+#[cfg(desktop)]
+pub(crate) fn prewarm_standby_floating_window_inner(app: &AppHandle) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let label = {
+        let Ok(mut pool) = state.floating_pool.lock() else {
+            return false;
+        };
+        // Prune any dead standby labels first
+        let pool_ref = &mut *pool;
+        pool_ref
+            .standby_labels
+            .retain(|l| app.get_webview_window(l).is_some());
+        pool_ref
+            .ready_standby_labels
+            .retain(|l| pool_ref.standby_labels.iter().any(|s| s == l));
+        // Keep at most 1 prewarmed hidden standby window to balance instant pop-out and RAM
+        if !pool.standby_labels.is_empty() {
+            return false;
+        }
+        pool.next_standby_seq += 1;
+        let next_label = format!("ai-float-standby-{}", pool.next_standby_seq);
+        pool.standby_labels.push(next_label.clone());
+        next_label
+    };
+
+    let init_script = "window.__DOCRUN_FLOATING_STANDBY__ = true;";
+    let built = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .initialization_script(init_script)
+        .title("DocRun")
+        .inner_size(540.0, 580.0)
+        .min_inner_size(360.0, 320.0)
+        .decorations(false)
+        .transparent(true)
+        .background_color(tauri::window::Color(0, 0, 0, 0))
+        .resizable(true)
+        .maximizable(true)
+        .visible(false)
+        .skip_taskbar(true)
+        .disable_drag_drop_handler()
+        .build();
+
+    if built.is_err() {
+        if let Ok(mut pool) = state.floating_pool.lock() {
+            pool.standby_labels.retain(|l| l != &label);
+            pool.ready_standby_labels.remove(&label);
+        }
+        return false;
+    }
+    true
+}
+
+#[cfg(desktop)]
+fn schedule_replenish_standby_window(app: &AppHandle, delay_ms: u64) {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        // Only replenish if main window is still alive
+        if app_clone.get_webview_window("main").is_some() {
+            let _ = prewarm_standby_floating_window_inner(&app_clone);
+        }
+    });
 }
 
 #[tauri::command]
@@ -459,16 +640,22 @@ pub async fn ai_wb_save_state(
 ) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        {
+        let app_for_io = app.clone();
+        tokio::task::spawn_blocking(move || {
             let _guard = state_file_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            save_workbench_state(&app, &json_payload)?;
+            save_workbench_state(&app_for_io, &json_payload)
+        })
+        .await
+        .map_err(|e| format!("保存 AI 工作台历史线程异常: {e}"))??;
+
+        if has_active_bound_floating_windows(&app) {
+            let _ = app.emit(
+                "ai-workbench://state-changed",
+                serde_json::json!({ "sourceLabel": window.label() }),
+            );
         }
-        let _ = app.emit(
-            "ai-workbench://state-changed",
-            serde_json::json!({ "sourceLabel": window.label() }),
-        );
         Ok(())
     }
     #[cfg(not(desktop))]
@@ -486,11 +673,12 @@ pub async fn ai_wb_patch_state(
 ) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        {
+        let app_for_io = app.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
             let _guard = state_file_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let raw = load_workbench_state(&app)?.unwrap_or_else(|| "{}".to_string());
+            let raw = load_workbench_state(&app_for_io)?.unwrap_or_else(|| "{}".to_string());
             let mut root: serde_json::Value =
                 serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
             if !root.is_object() {
@@ -536,18 +724,100 @@ pub async fn ai_wb_patch_state(
             }
             let serialized = serde_json::to_string(&root)
                 .map_err(|e| format!("序列化 AI 工作台状态失败: {e}"))?;
-            save_workbench_state(&app, &serialized)?;
+            save_workbench_state(&app_for_io, &serialized)
+        })
+        .await
+        .map_err(|e| format!("合并保存 AI 工作台状态线程异常: {e}"))??;
+
+        if has_active_bound_floating_windows(&app) {
+            let _ = app.emit(
+                "ai-workbench://state-changed",
+                serde_json::json!({ "sourceLabel": window.label() }),
+            );
         }
-        let _ = app.emit(
-            "ai-workbench://state-changed",
-            serde_json::json!({ "sourceLabel": window.label() }),
-        );
         Ok(())
     }
     #[cfg(not(desktop))]
     {
         let _ = (app, window, patch);
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_prewarm_floating_window(app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        Ok(prewarm_standby_floating_window_inner(&app))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_mark_standby_ready(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        let label = window.label().to_string();
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut pool) = state.floating_pool.lock() {
+                if pool.is_standby_label(&label) {
+                    pool.ready_standby_labels.insert(label);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, window);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_take_floating_bootstrap(
+    app: AppHandle,
+    win_id: String,
+) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut pool) = state.floating_pool.lock() {
+                return Ok(pool.bootstrap_by_win_id.remove(&win_id));
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, win_id);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_reveal_floating_window(window: WebviewWindow) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+        let _ = window.set_skip_taskbar(false);
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        Ok(true)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = window;
+        Ok(false)
     }
 }
 
@@ -559,12 +829,14 @@ pub async fn ai_wb_open_floating_window(
     width: Option<f64>,
     height: Option<f64>,
     always_on_top: Option<bool>,
+    bootstrap_json: Option<String>,
 ) -> Result<bool, String> {
     #[cfg(desktop)]
     {
-        let label = floating_window_label(&win_id);
-        if let Some(existing) = app.get_webview_window(&label) {
+        let existing_label = resolve_floating_window_label(&app, &win_id);
+        if let Some(existing) = app.get_webview_window(&existing_label) {
             let _ = existing.set_title(&title);
+            let _ = existing.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             let _ = existing.unminimize();
             let _ = existing.show();
             let _ = existing.set_focus();
@@ -573,6 +845,70 @@ pub async fn ai_wb_open_floating_window(
 
         let w = width.unwrap_or(540.0).clamp(380.0, 1280.0);
         let h = height.unwrap_or(580.0).clamp(340.0, 960.0);
+
+        // Fast path: bind an already-prewarmed hidden standby WebviewWindow (< 50ms pop-out!)
+        let claimed_standby = app.try_state::<AppState>().and_then(|state| {
+            let mut pool = state.floating_pool.lock().ok()?;
+            let idx = pool.standby_labels.iter().position(|l| {
+                pool.ready_standby_labels.contains(l) && app.get_webview_window(l).is_some()
+            })?;
+            let standby_label = pool.standby_labels.remove(idx);
+            pool.ready_standby_labels.remove(&standby_label);
+            pool.bind_standby(&win_id, &standby_label);
+            if let Some(ref payload) = bootstrap_json {
+                pool.bootstrap_by_win_id
+                    .insert(win_id.clone(), payload.clone());
+            }
+            Some(standby_label)
+        });
+
+        if let Some(standby_label) = claimed_standby {
+            if let Some(win) = app.get_webview_window(&standby_label) {
+                let _ = win.set_title(&title);
+                let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                if (w - 540.0).abs() > 1.0 || (h - 580.0).abs() > 1.0 {
+                    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+                }
+                let _ = win.set_always_on_top(always_on_top.unwrap_or(false));
+                let _ = app.emit_to(
+                    &standby_label,
+                    "ai-workbench://bind-floating-window",
+                    serde_json::json!({
+                        "winId": win_id,
+                        "bootstrapJson": bootstrap_json,
+                    }),
+                );
+                // Reveal happens from frontend `ai_wb_reveal_floating_window` once bound DOM is flushed,
+                // eliminating WebKitGTK's unpainted black frame flash; keep a 180ms safety-net reveal.
+                let fallback_app = app.clone();
+                let fallback_label = standby_label.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    if let Some(w) = fallback_app.get_webview_window(&fallback_label) {
+                        if !w.is_visible().unwrap_or(false) {
+                            let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                            let _ = w.set_skip_taskbar(false);
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+                schedule_replenish_standby_window(&app, 450);
+                return Ok(true);
+            }
+        }
+
+        // Fallback path: direct creation (hidden until first paint + 600ms safety-net)
+        let label = floating_window_label(&win_id);
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut pool) = state.floating_pool.lock() {
+                pool.bind_direct(&win_id, &label);
+                if let Some(payload) = bootstrap_json {
+                    pool.bootstrap_by_win_id.insert(win_id.clone(), payload);
+                }
+            }
+        }
         let win_id_json = serde_json::to_string(&win_id).unwrap_or_else(|_| "\"\"".to_string());
         let init_script = format!("window.__DOCRUN_FLOATING_WIN_ID__ = {win_id_json};");
         let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
@@ -582,19 +918,36 @@ pub async fn ai_wb_open_floating_window(
             .min_inner_size(360.0, 320.0)
             .decorations(false)
             .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .resizable(true)
             .maximizable(true)
+            .visible(false)
             .always_on_top(always_on_top.unwrap_or(false))
             .disable_drag_drop_handler();
 
         builder
             .build()
             .map_err(|e| format!("创建独立悬浮对话窗口失败: {e}"))?;
+
+        let fallback_app = app.clone();
+        let fallback_label = label.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            if let Some(w) = fallback_app.get_webview_window(&fallback_label) {
+                if !w.is_visible().unwrap_or(false) {
+                    let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+        schedule_replenish_standby_window(&app, 900);
         Ok(true)
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, win_id, title, width, height, always_on_top);
+        let _ = (app, win_id, title, width, height, always_on_top, bootstrap_json);
         Ok(false)
     }
 }
@@ -603,10 +956,13 @@ pub async fn ai_wb_open_floating_window(
 pub async fn ai_wb_close_floating_window(app: AppHandle, win_id: String) -> Result<bool, String> {
     #[cfg(desktop)]
     {
-        let label = floating_window_label(&win_id);
+        let label = resolve_floating_window_label(&app, &win_id);
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(mut guard) = state.saved_window_bounds.lock() {
                 guard.remove(&label);
+            }
+            if let Ok(mut pool) = state.floating_pool.lock() {
+                pool.unbind_win_id(&win_id);
             }
         }
         if let Some(win) = app.get_webview_window(&label) {
@@ -626,7 +982,7 @@ pub async fn ai_wb_close_floating_window(app: AppHandle, win_id: String) -> Resu
 pub async fn ai_wb_focus_floating_window(app: AppHandle, win_id: String) -> Result<bool, String> {
     #[cfg(desktop)]
     {
-        let label = floating_window_label(&win_id);
+        let label = resolve_floating_window_label(&app, &win_id);
         if let Some(win) = app.get_webview_window(&label) {
             let _ = win.unminimize();
             let _ = win.show();

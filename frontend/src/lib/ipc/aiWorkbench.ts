@@ -61,6 +61,47 @@ export interface PendingPermissionSnapshot {
   options: AcpPermissionOption[];
 }
 
+export interface RemoteSshConfig {
+  host: string;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+  remoteAgyPath?: string | null;
+}
+
+export interface SshHostEntry {
+  alias: string;
+  hostname?: string | null;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+}
+
+export interface CliQuotaBucket {
+  id: string;
+  name: string;
+  window: string;
+  remainingPercent: number;
+  usedPercent: number;
+  resetTime?: string | null;
+  description?: string | null;
+}
+
+export interface CliQuotaGroup {
+  name: string;
+  description?: string | null;
+  buckets: CliQuotaBucket[];
+}
+
+export interface CliQuotaSnapshot {
+  available: boolean;
+  sourceLabel: string;
+  fetchedAt: number;
+  description?: string | null;
+  groups: CliQuotaGroup[];
+  error?: string | null;
+}
+
 export interface WorkbenchThreadStatus {
   thread_id: string;
   provider: AgentProviderKind;
@@ -73,6 +114,7 @@ export interface WorkbenchThreadStatus {
   agent_version: string | null;
   tier_name: string | null;
   cwd: string | null;
+  remote?: RemoteSshConfig | null;
   sandbox: boolean;
   auto_approve: boolean;
   config_options: AcpConfigOption[];
@@ -98,6 +140,8 @@ export interface WorkspaceInfo {
   git_root: string | null;
   branch: string | null;
   dirty_count: number;
+  remote_agy_path?: string | null;
+  error?: string | null;
 }
 
 export interface WorktreeCreateResult {
@@ -150,7 +194,34 @@ export async function aiWbListProviders(
   });
 }
 
-export async function aiWbInspectWorkspace(path: string): Promise<WorkspaceInfo> {
+export async function aiWbCliQuota(
+  customBinary?: string,
+  remote?: RemoteSshConfig | null
+): Promise<CliQuotaSnapshot> {
+  if (!isAiWorkbenchDesktopSupported()) {
+    return {
+      available: false,
+      sourceLabel: "桌面端",
+      fetchedAt: 0,
+      groups: [],
+      error: "AI 工作台模式仅支持桌面端",
+    };
+  }
+  return invoke<CliQuotaSnapshot>("ai_wb_cli_quota", {
+    customBinary: customBinary?.trim() ? customBinary.trim() : null,
+    remote: remote ?? null,
+  });
+}
+
+export async function aiWbListSshHosts(): Promise<SshHostEntry[]> {
+  if (!isAiWorkbenchDesktopSupported()) return [];
+  return invoke<SshHostEntry[]>("ai_wb_list_ssh_hosts");
+}
+
+export async function aiWbInspectWorkspace(
+  path: string,
+  remote?: RemoteSshConfig | null
+): Promise<WorkspaceInfo> {
   if (!isAiWorkbenchDesktopSupported()) {
     return {
       path,
@@ -160,9 +231,14 @@ export async function aiWbInspectWorkspace(path: string): Promise<WorkspaceInfo>
       git_root: null,
       branch: null,
       dirty_count: 0,
+      remote_agy_path: null,
+      error: "AI 工作台模式仅支持桌面端",
     };
   }
-  return invoke<WorkspaceInfo>("ai_wb_inspect_workspace", { path });
+  return invoke<WorkspaceInfo>("ai_wb_inspect_workspace", {
+    path,
+    remote: remote ?? null,
+  });
 }
 
 export async function aiWbThreadStatus(
@@ -206,6 +282,7 @@ export async function aiWbConnectThread(opts: {
   customBinary?: string;
   sandbox?: boolean;
   autoApprove?: boolean;
+  remote?: RemoteSshConfig | null;
 }): Promise<WorkbenchThreadStatus> {
   if (!isAiWorkbenchDesktopSupported()) {
     throw new Error("AI 工作台模式需要桌面端本机 CLI 环境");
@@ -217,6 +294,7 @@ export async function aiWbConnectThread(opts: {
     customBinary: opts.customBinary?.trim() ? opts.customBinary.trim() : null,
     sandbox: opts.sandbox ?? false,
     autoApprove: opts.autoApprove ?? true,
+    remote: opts.remote ?? null,
   });
 }
 
@@ -314,6 +392,7 @@ export async function aiWbCreateWorktree(opts: {
   repoPath: string;
   threadId: string;
   branchHint?: string;
+  remote?: RemoteSshConfig | null;
 }): Promise<WorktreeCreateResult> {
   if (!isAiWorkbenchDesktopSupported()) {
     throw new Error("Git Worktree 隔离仅支持桌面端");
@@ -322,6 +401,7 @@ export async function aiWbCreateWorktree(opts: {
     repoPath: opts.repoPath,
     threadId: opts.threadId,
     branchHint: opts.branchHint?.trim() ? opts.branchHint.trim() : null,
+    remote: opts.remote ?? null,
   });
 }
 
@@ -330,6 +410,7 @@ export async function aiWbRemoveWorktree(opts: {
   worktreePath: string;
   deleteBranch?: boolean;
   branchName?: string | null;
+  remote?: RemoteSshConfig | null;
 }): Promise<boolean> {
   if (!isAiWorkbenchDesktopSupported()) return false;
   return invoke<boolean>("ai_wb_remove_worktree", {
@@ -337,6 +418,7 @@ export async function aiWbRemoveWorktree(opts: {
     worktreePath: opts.worktreePath,
     deleteBranch: opts.deleteBranch ?? false,
     branchName: opts.branchName ?? null,
+    remote: opts.remote ?? null,
   });
 }
 
@@ -346,6 +428,7 @@ export async function aiWbMergeWorktree(opts: {
   branchName: string;
   commitMessage?: string;
   cleanupWorktree?: boolean;
+  remote?: RemoteSshConfig | null;
 }): Promise<WorktreeMergeResult> {
   if (!isAiWorkbenchDesktopSupported()) {
     throw new Error("Git Worktree 合并仅支持桌面端");
@@ -356,10 +439,14 @@ export async function aiWbMergeWorktree(opts: {
     branchName: opts.branchName,
     commitMessage: opts.commitMessage?.trim() ? opts.commitMessage.trim() : null,
     cleanupWorktree: opts.cleanupWorktree ?? true,
+    remote: opts.remote ?? null,
   });
 }
 
-export async function aiWbGitChanges(cwd: string): Promise<GitChangesSnapshot> {
+export async function aiWbGitChanges(
+  cwd: string,
+  remote?: RemoteSshConfig | null
+): Promise<GitChangesSnapshot> {
   if (!isAiWorkbenchDesktopSupported()) {
     return {
       is_git_repo: false,
@@ -369,48 +456,62 @@ export async function aiWbGitChanges(cwd: string): Promise<GitChangesSnapshot> {
       total_deletions: 0,
     };
   }
-  return invoke<GitChangesSnapshot>("ai_wb_git_changes", { cwd });
+  return invoke<GitChangesSnapshot>("ai_wb_git_changes", {
+    cwd,
+    remote: remote ?? null,
+  });
 }
 
 export async function aiWbGitFileDiff(
   cwd: string,
   relPath: string,
-  untracked = false
+  untracked = false,
+  remote?: RemoteSshConfig | null
 ): Promise<string> {
   if (!isAiWorkbenchDesktopSupported()) return "";
-  return invoke<string>("ai_wb_git_file_diff", { cwd, relPath, untracked });
+  return invoke<string>("ai_wb_git_file_diff", {
+    cwd,
+    relPath,
+    untracked,
+    remote: remote ?? null,
+  });
 }
 
 export async function aiWbGitRevertFile(
   cwd: string,
   relPath: string,
-  untracked = false
+  untracked = false,
+  remote?: RemoteSshConfig | null
 ): Promise<boolean> {
   if (!isAiWorkbenchDesktopSupported()) return false;
   return invoke<boolean>("ai_wb_git_revert_file", {
     cwd,
     relPath,
     untracked,
+    remote: remote ?? null,
   });
 }
 
 export async function aiWbListProjectFiles(
   cwd: string,
   query = "",
-  limit = 40
+  limit = 40,
+  remote?: RemoteSshConfig | null
 ): Promise<ProjectFileEntry[]> {
   if (!isAiWorkbenchDesktopSupported()) return [];
   return invoke<ProjectFileEntry[]>("ai_wb_list_project_files", {
     cwd,
     query,
     limit,
+    remote: remote ?? null,
   });
 }
 
 export async function aiWbReadContextFile(
   cwd: string,
   relPath: string,
-  maxBytes = 48 * 1024
+  maxBytes = 48 * 1024,
+  remote?: RemoteSshConfig | null
 ): Promise<string> {
   if (!isAiWorkbenchDesktopSupported()) {
     throw new Error("读取项目上下文文件仅支持桌面端");
@@ -419,6 +520,7 @@ export async function aiWbReadContextFile(
     cwd,
     relPath,
     maxBytes,
+    remote: remote ?? null,
   });
 }
 
@@ -453,6 +555,7 @@ export async function aiWbOpenFloatingWindow(opts: {
   width?: number;
   height?: number;
   alwaysOnTop?: boolean;
+  bootstrapJson?: string | null;
 }): Promise<boolean> {
   if (!isAiWorkbenchDesktopSupported()) return false;
   return invoke<boolean>("ai_wb_open_floating_window", {
@@ -461,7 +564,45 @@ export async function aiWbOpenFloatingWindow(opts: {
     width: opts.width ?? 540,
     height: opts.height ?? 580,
     alwaysOnTop: opts.alwaysOnTop ?? false,
+    bootstrapJson: opts.bootstrapJson ?? null,
   });
+}
+
+export async function aiWbPrewarmFloatingWindow(): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_prewarm_floating_window");
+}
+
+export async function aiWbMarkStandbyReady(): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_mark_standby_ready");
+}
+
+export async function aiWbTakeFloatingBootstrap(
+  winId: string
+): Promise<string | null> {
+  if (!isAiWorkbenchDesktopSupported()) return null;
+  return invoke<string | null>("ai_wb_take_floating_bootstrap", { winId });
+}
+
+export async function aiWbRevealFloatingWindow(): Promise<boolean> {
+  if (!isAiWorkbenchDesktopSupported()) return false;
+  return invoke<boolean>("ai_wb_reveal_floating_window");
+}
+
+export interface BindFloatingWindowPayload {
+  winId: string;
+  bootstrapJson?: string | null;
+}
+
+export async function onBindFloatingWindow(
+  handler: (payload: BindFloatingWindowPayload) => void
+): Promise<UnlistenFn> {
+  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  return listen<BindFloatingWindowPayload>(
+    "ai-workbench://bind-floating-window",
+    (event) => handler(event.payload)
+  );
 }
 
 export async function aiWbCloseFloatingWindow(winId: string): Promise<boolean> {

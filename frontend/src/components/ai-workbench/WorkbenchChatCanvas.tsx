@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import {
@@ -20,6 +20,7 @@ import {
   PictureInPicture2,
   Plug,
   Rows2,
+  Server,
   ShieldAlert,
   Sparkles,
   Terminal,
@@ -34,7 +35,13 @@ import type {
   AcpPendingPermission,
   AcpToolCallState,
 } from "../../lib/acpHelpers";
-import type { AiProject, AiThread } from "../../lib/aiWorkbenchHelpers";
+import {
+  formatProjectLocation,
+  formatRemoteSshLabel,
+  splitMarkdownIntoStableBlocks,
+  type AiProject,
+  type AiThread,
+} from "../../lib/aiWorkbenchHelpers";
 
 interface WorkbenchChatCanvasProps {
   project: AiProject | null;
@@ -63,6 +70,7 @@ interface WorkbenchChatCanvasProps {
   onCreateNote: (title: string, content: string) => void;
   onSaveMemory?: (content: string) => void;
   onAddProject: () => void;
+  onAddRemoteProject?: () => void;
 }
 
 function escapeHtmlAttr(s: string): string {
@@ -73,7 +81,7 @@ function escapeHtmlAttr(s: string): string {
     .replace(/>/g, "&gt;");
 }
 
-function renderSafeMarkdown(md: string): string {
+const SHARED_MARKDOWN_RENDERER = (() => {
   const renderer = new marked.Renderer();
   renderer.code = ({ text, lang }) => {
     const cleanLang = (lang ?? "").trim().split(/\s+/)[0] || "text";
@@ -91,11 +99,15 @@ function renderSafeMarkdown(md: string): string {
       `</div>`,
     ].join("");
   };
+  return renderer;
+})();
+
+function renderSafeMarkdown(md: string): string {
   const rawHtml = marked.parse(md, {
     async: false,
     gfm: true,
     breaks: false,
-    renderer,
+    renderer: SHARED_MARKDOWN_RENDERER,
   }) as string;
   // Wrap GFM tables in an overflow-x scroll card container so columns never collide
   const wrappedHtml = rawHtml
@@ -114,57 +126,92 @@ function isEinkMotionDisabled(): boolean {
   );
 }
 
-/** 60fps smooth typewriter catch-up reveal for streaming assistant turns (bypassed on E-Ink). */
-function useSmoothStreamText(fullText: string, active: boolean): string {
-  // Start at existing fullText.length so switching to a floating/main window mid-stream
-  // immediately displays everything already generated and smoothly reveals new incoming chunks.
-  const [displayedLen, setDisplayedLen] = useState<number>(() => fullText.length);
-  const targetRef = useRef(fullText);
-  targetRef.current = fullText;
+/**
+ * Throttle streaming Markdown updates to ~13fps (every ~75ms) instead of 60fps rAF
+ * to avoid burning CPU on repeated marked + DOMPurify passes while keeping output crisp.
+ */
+function useThrottledStreamValue(
+  value: string,
+  active: boolean,
+  intervalMs = 75
+): string {
+  const [displayed, setDisplayed] = useState(value);
+  const lastEmitAtRef = useRef<number>(0);
+  const timerRef = useRef<number | null>(null);
+  const latestRef = useRef(value);
+  latestRef.current = value;
 
   useEffect(() => {
     if (!active || isEinkMotionDisabled()) {
-      setDisplayedLen(fullText.length);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setDisplayed(value);
+      lastEmitAtRef.current = Date.now();
       return;
     }
-    if (fullText.length < displayedLen) {
-      setDisplayedLen(fullText.length);
+
+    const now = Date.now();
+    const elapsed = now - lastEmitAtRef.current;
+    if (elapsed >= intervalMs) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastEmitAtRef.current = now;
+      setDisplayed(value);
       return;
     }
-    let rafId = 0;
-    const step = () => {
-      setDisplayedLen((cur) => {
-        const target = targetRef.current.length;
-        if (cur >= target) return cur;
-        const backlog = target - cur;
-        // Smooth adaptive reveal: gentle for small chunks, faster when large bursts arrive
-        const advance = Math.max(2, Math.min(28, Math.ceil(backlog / 5)));
-        return Math.min(target, cur + advance);
-      });
-      if (targetRef.current.length > 0) {
-        rafId = window.requestAnimationFrame(step);
+
+    if (timerRef.current === null) {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        lastEmitAtRef.current = Date.now();
+        setDisplayed(latestRef.current);
+      }, Math.max(16, intervalMs - elapsed));
+    }
+  }, [value, active, intervalMs]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
-    rafId = window.requestAnimationFrame(step);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [active, fullText.length]);
+  }, []);
 
-  if (!active || isEinkMotionDisabled() || displayedLen >= fullText.length) {
-    return fullText;
-  }
-  return fullText.slice(0, displayedLen);
+  return active && !isEinkMotionDisabled() ? displayed : value;
 }
 
-function MarkdownMessage({
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  markdown,
+}: {
+  markdown: string;
+}) {
+  const html = useMemo(() => renderSafeMarkdown(markdown), [markdown]);
+  return <div dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
+const MarkdownMessage = memo(function MarkdownMessage({
   content,
   isStreaming = false,
 }: {
   content: string;
   isStreaming?: boolean;
 }) {
-  const visibleContent = useSmoothStreamText(content, isStreaming);
-  const html = useMemo(() => renderSafeMarkdown(visibleContent), [visibleContent]);
-  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  const visibleContent = useThrottledStreamValue(content, isStreaming, 75);
+  const streamingBlocks = useMemo(
+    () => (isStreaming ? splitMarkdownIntoStableBlocks(visibleContent) : null),
+    [isStreaming, visibleContent]
+  );
+  const finalHtml = useMemo(
+    () => (isStreaming ? null : renderSafeMarkdown(visibleContent)),
+    [isStreaming, visibleContent]
+  );
+
+  const handleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     const btn = target?.closest<HTMLButtonElement>("button[data-copy-code]");
     if (!btn) return;
@@ -178,10 +225,17 @@ function MarkdownMessage({
         btn.textContent = prev || "复制代码";
       }, 1500);
     });
-  };
+  }, []);
+
   return (
     <div onClick={handleClick} className="docrun-ai-prose max-w-none">
-      <div dangerouslySetInnerHTML={{ __html: html }} />
+      {streamingBlocks ? (
+        streamingBlocks.map((block, idx) => (
+          <MemoMarkdownBlock key={idx} markdown={block} />
+        ))
+      ) : (
+        <div dangerouslySetInnerHTML={{ __html: finalHtml ?? "" }} />
+      )}
       {isStreaming && (
         <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-sky-400/90">
           <span className="docrun-stream-caret" aria-hidden="true" />
@@ -190,7 +244,36 @@ function MarkdownMessage({
       )}
     </div>
   );
-}
+});
+
+const LiveThoughtBox = memo(function LiveThoughtBox({
+  thought,
+  isActivelyThinking,
+}: {
+  thought: string;
+  isActivelyThinking: boolean;
+}) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!isActivelyThinking) return;
+    const el = boxRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [thought.length, isActivelyThinking]);
+
+  return (
+    <div
+      ref={boxRef}
+      className={`docrun-ai-expand max-h-56 overflow-y-auto rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+        isActivelyThinking
+          ? "border-sky-500/35 bg-sky-950/20 text-slate-300"
+          : "border-slate-800/75 bg-slate-900/40 text-slate-400"
+      }`}
+    >
+      {thought}
+    </div>
+  );
+});
 
 function InlineToolRow({ tool }: { tool: AcpToolCallState }) {
   const [open, setOpen] = useState(false);
@@ -325,6 +408,323 @@ const STARTER_CARDS = [
   },
 ];
 
+interface ChatTurnItemProps {
+  turn: AcpChatTurn;
+  isStreamingTurn: boolean;
+  isHighlighted: boolean;
+  isCopied: boolean;
+  thoughtOverride: boolean | undefined;
+  toolsOpen: boolean;
+  agentName: string;
+  activeModelLabel: string | null;
+  threadTitle: string;
+  hasSaveMemory: boolean;
+  onToggleThought: (turnId: string, nextOpen: boolean) => void;
+  onToggleTools: (turnId: string) => void;
+  onCopy: (turnId: string, text: string) => void;
+  onOpenLightbox: (img: { src: string; alt: string }) => void;
+  onSaveMemory?: (content: string) => void;
+  onInsertToNote: (markdown: string) => void;
+  onCreateNote: (title: string, content: string) => void;
+}
+
+const ChatTurnItem = memo(function ChatTurnItem({
+  turn,
+  isStreamingTurn,
+  isHighlighted,
+  isCopied,
+  thoughtOverride,
+  toolsOpen,
+  agentName,
+  activeModelLabel,
+  threadTitle,
+  hasSaveMemory,
+  onToggleThought,
+  onToggleTools,
+  onCopy,
+  onOpenLightbox,
+  onSaveMemory,
+  onInsertToNote,
+  onCreateNote,
+}: ChatTurnItemProps) {
+  if (turn.role === "user") {
+    return (
+      <div
+        data-turn-id={turn.id}
+        className="docrun-ai-msg-in flex justify-end"
+      >
+        <div
+          className={`max-w-[80%] rounded-[18px] rounded-br-[5px] border border-sky-500/30 bg-sky-500/14 px-4 py-2.5 text-[14px] leading-relaxed text-slate-100 ${
+            isHighlighted ? "docrun-ai-msg-highlight" : ""
+          }`}
+        >
+          {turn.noteAttached && (
+            <div className="mb-1.5 inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+              <FileText className="h-3 w-3" />
+              <span>{turn.noteAttached}</span>
+            </div>
+          )}
+          {turn.images && turn.images.length > 0 && (
+            <div className={`flex flex-wrap gap-2 ${turn.content ? "mb-2" : ""}`}>
+              {turn.images.map((img) => (
+                <button
+                  key={img.id}
+                  type="button"
+                  onClick={() =>
+                    onOpenLightbox({
+                      src: img.dataUrl,
+                      alt: img.name,
+                    })
+                  }
+                  className="group/img relative overflow-hidden rounded-xl border border-sky-400/25 bg-slate-950/60 transition hover:border-sky-400/60"
+                  title={`${img.name} · 点击查看大图`}
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    className="max-h-44 max-w-[220px] cursor-zoom-in object-cover"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+          {turn.content && (
+            <div className="whitespace-pre-wrap break-words">{turn.content}</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const tools = turn.toolCalls ?? [];
+  const runningTool = tools.find(
+    (tc) =>
+      tc.status !== "completed" &&
+      tc.status !== "done" &&
+      tc.status !== "failed" &&
+      tc.status !== "error"
+  );
+  const failedCount = tools.filter(
+    (tc) => tc.status === "failed" || tc.status === "error"
+  ).length;
+  const isActivelyThinking =
+    isStreamingTurn && Boolean(turn.thought) && !turn.content;
+  // Auto-expand live thinking preview while waiting for answer text so the UI never feels frozen;
+  // automatically collapses once final reply starts streaming unless explicitly toggled by user.
+  const thoughtOpen =
+    thoughtOverride !== undefined ? thoughtOverride : isActivelyThinking;
+
+  return (
+    <article
+      data-turn-id={turn.id}
+      className={`group/turn docrun-ai-msg-in rounded-xl transition ${
+        isHighlighted ? "docrun-ai-msg-highlight p-2 -mx-2" : ""
+      }`}
+    >
+      {/* Editorial Role Anchor */}
+      <div className="mb-2 flex items-center gap-2 text-xs">
+        <span
+          className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[7px] text-[11px] font-bold ring-1 ${
+            isStreamingTurn
+              ? "bg-sky-500/20 text-sky-300 ring-sky-400/50"
+              : "bg-sky-500/12 text-sky-400 ring-sky-500/25"
+          }`}
+        >
+          {isStreamingTurn ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            "A"
+          )}
+        </span>
+        <span className="font-semibold text-slate-200">{agentName}</span>
+        {activeModelLabel && (
+          <span className="text-[11px] text-slate-500">
+            · {activeModelLabel}
+          </span>
+        )}
+        {isStreamingTurn && (
+          <span className="ml-1 inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+            {isActivelyThinking ? "思考中" : runningTool ? "执行工具" : "生成中"}
+          </span>
+        )}
+      </div>
+
+      {/* Compact Single-Row Hairline Activity Pills (Thought + Collapsed Tool Steps) */}
+      {(turn.thought || tools.length > 0) && (
+        <div className="mb-2.5 space-y-1.5">
+          <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden">
+            {turn.thought && (
+              <button
+                type="button"
+                onClick={() => onToggleThought(turn.id, !thoughtOpen)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                  thoughtOpen
+                    ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                    : "border-slate-800/80 bg-slate-900/45 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400 ${
+                    isActivelyThinking ? "animate-pulse" : ""
+                  }`}
+                />
+                <span>
+                  {isActivelyThinking ? "正在思考" : "思考"} ·{" "}
+                  {turn.thought.length}字
+                </span>
+                {thoughtOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                )}
+              </button>
+            )}
+
+            {tools.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onToggleTools(turn.id)}
+                className={`inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                  runningTool
+                    ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                    : toolsOpen
+                      ? "border-slate-700 bg-slate-900 text-slate-200"
+                      : "border-slate-800/80 bg-slate-900/45 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                {runningTool ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                ) : failedCount > 0 ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-400" />
+                ) : (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                )}
+                <span className="min-w-0 truncate">
+                  {runningTool
+                    ? `执行中：${runningTool.title || runningTool.name} (${tools.length}步)`
+                    : `已完成 ${tools.length} 步${summarizeToolCalls(tools)}${
+                        failedCount > 0 ? ` · ${failedCount} 失败` : ""
+                      }`}
+                </span>
+                {toolsOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                )}
+              </button>
+            )}
+          </div>
+
+          {turn.thought && thoughtOpen && (
+            <LiveThoughtBox
+              thought={turn.thought}
+              isActivelyThinking={isActivelyThinking}
+            />
+          )}
+
+          {tools.length > 0 && toolsOpen && (
+            <div className="docrun-ai-expand max-h-60 divide-y divide-slate-800/55 overflow-y-auto rounded-xl border border-slate-800/75 bg-slate-900/40">
+              {tools.map((tc, i) => (
+                <InlineToolRow key={`${tc.toolCallId}-${i}`} tool={tc} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Editorial Prose Body — directly on canvas, zero heavy outer wireframe box */}
+      <div
+        className={isStreamingTurn ? "docrun-stream-bar rounded-lg pt-1.5" : ""}
+      >
+        {turn.content ? (
+          <MarkdownMessage
+            content={turn.content}
+            isStreaming={isStreamingTurn}
+          />
+        ) : isStreamingTurn ? (
+          <div className="flex items-center gap-2.5 py-1 text-xs text-slate-400">
+            <span className="docrun-typing-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span>
+              {runningTool
+                ? `正在执行「${runningTool.title || runningTool.name}」…`
+                : turn.thought
+                  ? "正在深度思考中，马上生成回复…"
+                  : "已发送给模型，正在等待首字响应…"}
+            </span>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Subtle Ghost Action Bar (no clumsy horizontal divider line; reveals crisply on hover) */}
+      {turn.content && !isStreamingTurn && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-0.5 text-[11.5px] text-slate-400 opacity-55 transition-opacity group-hover/turn:opacity-100">
+          <button
+            type="button"
+            onClick={() => onCopy(turn.id, turn.content)}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-slate-100"
+          >
+            {isCopied ? (
+              <Check className="h-3 w-3 text-emerald-400" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span>{isCopied ? "已复制" : "复制"}</span>
+          </button>
+          {hasSaveMemory && onSaveMemory && (
+            <button
+              type="button"
+              onClick={() => {
+                const firstLine =
+                  turn.content
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .find((l) => l.length > 0) ?? turn.content;
+                const snippet =
+                  firstLine.length > 260
+                    ? `${firstLine.slice(0, 260)}…`
+                    : firstLine;
+                onSaveMemory(snippet);
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-amber-300"
+              title="将要点加入当前项目持久记忆（后续新线程自动注入）"
+            >
+              <BookmarkPlus className="h-3 w-3" />
+              <span>记住</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onInsertToNote(turn.content)}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-sky-300"
+            title="插入到 DocRun 当前打开的笔记光标处"
+          >
+            <FileText className="h-3 w-3" />
+            <span>插入笔记</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onCreateNote(
+                `AI - ${threadTitle}`,
+                `# ${threadTitle}\n\n${turn.content}\n`
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-emerald-300"
+            title="将此回复直接保存为一篇新的 DocRun Markdown 笔记"
+          >
+            <FilePlus2 className="h-3 w-3" />
+            <span>存为新笔记</span>
+          </button>
+        </div>
+      )}
+    </article>
+  );
+});
+
 export default function WorkbenchChatCanvas({
   project,
   thread,
@@ -352,14 +752,55 @@ export default function WorkbenchChatCanvas({
   onCreateNote,
   onSaveMemory,
   onAddProject,
+  onAddRemoteProject,
 }: WorkbenchChatCanvasProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
-  const [expandedToolGroups, setExpandedToolGroups] = useState<Record<string, boolean>>({});
-  const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [thoughtOverrides, setThoughtOverrides] = useState<
+    Record<string, boolean | undefined>
+  >({});
+  const [expandedToolGroups, setExpandedToolGroups] = useState<
+    Record<string, boolean>
+  >({});
+  const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(
+    null
+  );
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    alt: string;
+  } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const onSaveMemoryRef = useRef(onSaveMemory);
+  onSaveMemoryRef.current = onSaveMemory;
+  const onInsertToNoteRef = useRef(onInsertToNote);
+  onInsertToNoteRef.current = onInsertToNote;
+  const onCreateNoteRef = useRef(onCreateNote);
+  onCreateNoteRef.current = onCreateNote;
+
+  const stableSaveMemory = useCallback((content: string) => {
+    onSaveMemoryRef.current?.(content);
+  }, []);
+  const stableInsertToNote = useCallback((markdown: string) => {
+    onInsertToNoteRef.current(markdown);
+  }, []);
+  const stableCreateNote = useCallback((title: string, content: string) => {
+    onCreateNoteRef.current(title, content);
+  }, []);
+
+  const handleToggleThought = useCallback((turnId: string, nextOpen: boolean) => {
+    setThoughtOverrides((prev) => ({ ...prev, [turnId]: nextOpen }));
+  }, []);
+
+  const handleToggleTools = useCallback((turnId: string) => {
+    setExpandedToolGroups((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
+  }, []);
+
+  const handleOpenLightbox = useCallback(
+    (img: { src: string; alt: string }) => {
+      setLightboxImage(img);
+    },
+    []
+  );
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -405,7 +846,7 @@ export default function WorkbenchChatCanvas({
     return () => window.clearTimeout(timer);
   }, [scrollToTurn, thread?.id]);
 
-  const handleCopy = async (id: string, text: string) => {
+  const handleCopy = useCallback(async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
@@ -413,7 +854,7 @@ export default function WorkbenchChatCanvas({
     } catch {
       // ignore
     }
-  };
+  }, []);
 
   if (!project || !thread) {
     return (
@@ -428,16 +869,28 @@ export default function WorkbenchChatCanvas({
           DocRun AI 工作台
         </h2>
         <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400">
-          独立于笔记库的 Codex 风格本地 Agent 窗口。添加任意本地项目目录即可开启多条并行线程、Git Worktree 分支隔离与实时 Diff 审阅。
+          独立于笔记库的 Codex 风格本地/远程 Agent 窗口。添加本地目录或通过 SSH 连接另一台 Linux 项目，开启多条并行线程、Git Worktree 隔离与实时 Diff 审阅。
         </p>
-        <button
-          type="button"
-          onClick={onAddProject}
-          className="mt-5 inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
-        >
-          <FolderGit2 className="h-4 w-4" />
-          <span>添加本地项目目录开始</span>
-        </button>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={onAddProject}
+            className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+          >
+            <FolderGit2 className="h-4 w-4" />
+            <span>添加本地项目</span>
+          </button>
+          {onAddRemoteProject && (
+            <button
+              type="button"
+              onClick={onAddRemoteProject}
+              className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 shadow-md transition hover:bg-emerald-500/25"
+            >
+              <Server className="h-4 w-4" />
+              <span>连接 SSH 远程 Linux</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -472,6 +925,17 @@ export default function WorkbenchChatCanvas({
           <h2 className="truncate text-xs font-semibold text-slate-100">
             {thread.title}
           </h2>
+          {project.remote && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+              title={`SSH 远程项目：${formatProjectLocation(project)}`}
+            >
+              <Server className="h-2.5 w-2.5 shrink-0" />
+              <span className="max-w-[120px] truncate">
+                {formatRemoteSshLabel(project.remote)}
+              </span>
+            </span>
+          )}
           {thread.forkedFromThreadId && (
             <span
               className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
@@ -647,298 +1111,28 @@ export default function WorkbenchChatCanvas({
               </div>
             </div>
           ) : (
-            turns.map((turn, idx) => {
-              const isUser = turn.role === "user";
-              const isLast = idx === turns.length - 1;
-              const thoughtOpen = Boolean(expandedThoughts[turn.id]);
-
-              if (isUser) {
-                return (
-                  <div
-                    key={turn.id}
-                    data-turn-id={turn.id}
-                    className="docrun-ai-msg-in flex justify-end"
-                  >
-                    <div
-                      className={`max-w-[80%] rounded-[18px] rounded-br-[5px] border border-sky-500/30 bg-sky-500/14 px-4 py-2.5 text-[14px] leading-relaxed text-slate-100 ${
-                        highlightedTurnId === turn.id
-                          ? "docrun-ai-msg-highlight"
-                          : ""
-                      }`}
-                    >
-                      {turn.noteAttached && (
-                        <div className="mb-1.5 inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                          <FileText className="h-3 w-3" />
-                          <span>{turn.noteAttached}</span>
-                        </div>
-                      )}
-                      {turn.images && turn.images.length > 0 && (
-                        <div
-                          className={`flex flex-wrap gap-2 ${
-                            turn.content ? "mb-2" : ""
-                          }`}
-                        >
-                          {turn.images.map((img) => (
-                            <button
-                              key={img.id}
-                              type="button"
-                              onClick={() =>
-                                setLightboxImage({
-                                  src: img.dataUrl,
-                                  alt: img.name,
-                                })
-                              }
-                              className="group/img relative overflow-hidden rounded-xl border border-sky-400/25 bg-slate-950/60 transition hover:border-sky-400/60"
-                              title={`${img.name} · 点击查看大图`}
-                            >
-                              <img
-                                src={img.dataUrl}
-                                alt={img.name}
-                                className="max-h-44 max-w-[220px] cursor-zoom-in object-cover"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {turn.content && (
-                        <div className="whitespace-pre-wrap break-words">
-                          {turn.content}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              }
-
-              const tools = turn.toolCalls ?? [];
-              const toolsOpen = Boolean(expandedToolGroups[turn.id]);
-              const runningTool = tools.find(
-                (tc) =>
-                  tc.status !== "completed" &&
-                  tc.status !== "done" &&
-                  tc.status !== "failed" &&
-                  tc.status !== "error"
-              );
-              const failedCount = tools.filter(
-                (tc) => tc.status === "failed" || tc.status === "error"
-              ).length;
-              const isStreamingTurn = isLast && streaming;
-
-              return (
-                <article
-                  key={turn.id}
-                  data-turn-id={turn.id}
-                  className={`group/turn docrun-ai-msg-in rounded-xl transition ${
-                    highlightedTurnId === turn.id
-                      ? "docrun-ai-msg-highlight p-2 -mx-2"
-                      : ""
-                  }`}
-                >
-                  {/* Editorial Role Anchor */}
-                  <div className="mb-2 flex items-center gap-2 text-xs">
-                    <span
-                      className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[7px] text-[11px] font-bold ring-1 ${
-                        isStreamingTurn
-                          ? "bg-sky-500/20 text-sky-300 ring-sky-400/50"
-                          : "bg-sky-500/12 text-sky-400 ring-sky-500/25"
-                      }`}
-                    >
-                      {isStreamingTurn ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        "A"
-                      )}
-                    </span>
-                    <span className="font-semibold text-slate-200">
-                      {status?.agent_name || "Antigravity"}
-                    </span>
-                    {activeModelLabel && (
-                      <span className="text-[11px] text-slate-500">
-                        · {activeModelLabel}
-                      </span>
-                    )}
-                    {isStreamingTurn && (
-                      <span className="ml-1 inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-medium text-sky-300">
-                        生成中
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Compact Single-Row Hairline Activity Pills (Thought + Collapsed Tool Steps) */}
-                  {(turn.thought || tools.length > 0) && (
-                    <div className="mb-2.5 space-y-1.5">
-                      <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden">
-                        {turn.thought && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedThoughts((prev) => ({
-                                ...prev,
-                                [turn.id]: !prev[turn.id],
-                              }))
-                            }
-                            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
-                              thoughtOpen
-                                ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
-                                : "border-slate-800/80 bg-slate-900/45 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                            }`}
-                          >
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
-                            <span>思考 · {turn.thought.length}字</span>
-                            {thoughtOpen ? (
-                              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                            ) : (
-                              <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
-                            )}
-                          </button>
-                        )}
-
-                        {tools.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedToolGroups((prev) => ({
-                                ...prev,
-                                [turn.id]: !prev[turn.id],
-                              }))
-                            }
-                            className={`inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
-                              runningTool
-                                ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
-                                : toolsOpen
-                                  ? "border-slate-700 bg-slate-900 text-slate-200"
-                                  : "border-slate-800/80 bg-slate-900/45 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                            }`}
-                          >
-                            {runningTool ? (
-                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
-                            ) : failedCount > 0 ? (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-400" />
-                            ) : (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
-                            )}
-                            <span className="min-w-0 truncate">
-                              {runningTool
-                                ? `执行中：${runningTool.title || runningTool.name} (${tools.length}步)`
-                                : `已完成 ${tools.length} 步${summarizeToolCalls(tools)}${
-                                    failedCount > 0 ? ` · ${failedCount} 失败` : ""
-                                  }`}
-                            </span>
-                            {toolsOpen ? (
-                              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                            ) : (
-                              <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
-                            )}
-                          </button>
-                        )}
-                      </div>
-
-                      {turn.thought && thoughtOpen && (
-                        <div className="docrun-ai-expand max-h-56 overflow-y-auto rounded-xl border border-slate-800/75 bg-slate-900/40 px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-slate-400">
-                          {turn.thought}
-                        </div>
-                      )}
-
-                      {tools.length > 0 && toolsOpen && (
-                        <div className="docrun-ai-expand max-h-60 divide-y divide-slate-800/55 overflow-y-auto rounded-xl border border-slate-800/75 bg-slate-900/40">
-                          {tools.map((tc, i) => (
-                            <InlineToolRow key={`${tc.toolCallId}-${i}`} tool={tc} />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Editorial Prose Body — directly on canvas, zero heavy outer wireframe box */}
-                  <div
-                    className={
-                      isStreamingTurn
-                        ? "docrun-stream-bar rounded-lg pt-1.5"
-                        : ""
-                    }
-                  >
-                    {turn.content ? (
-                      <MarkdownMessage
-                        content={turn.content}
-                        isStreaming={isStreamingTurn}
-                      />
-                    ) : isStreamingTurn ? (
-                      <div className="flex items-center gap-2.5 py-1 text-xs text-slate-400">
-                        <span className="docrun-typing-dots" aria-hidden="true">
-                          <span />
-                          <span />
-                          <span />
-                        </span>
-                        <span>Agent 正在思考与组织回复…</span>
-                      </div>
-                    ) : null}
-                  </div>
-
-                  {/* Subtle Ghost Action Bar (no clumsy horizontal divider line; reveals crisply on hover) */}
-                  {turn.content && !isStreamingTurn && (
-                    <div className="mt-2.5 flex flex-wrap items-center gap-0.5 text-[11.5px] text-slate-400 opacity-55 transition-opacity group-hover/turn:opacity-100">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(turn.id, turn.content)}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-slate-100"
-                      >
-                        {copiedId === turn.id ? (
-                          <Check className="h-3 w-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedId === turn.id ? "已复制" : "复制"}</span>
-                      </button>
-                      {onSaveMemory && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const firstLine =
-                              turn.content
-                                .split(/\r?\n/)
-                                .map((l) => l.trim())
-                                .find((l) => l.length > 0) ?? turn.content;
-                            const snippet =
-                              firstLine.length > 260
-                                ? `${firstLine.slice(0, 260)}…`
-                                : firstLine;
-                            onSaveMemory(snippet);
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-amber-300"
-                          title="将要点加入当前项目持久记忆（后续新线程自动注入）"
-                        >
-                          <BookmarkPlus className="h-3 w-3" />
-                          <span>记住</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onInsertToNote(turn.content)}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-sky-300"
-                        title="插入到 DocRun 当前打开的笔记光标处"
-                      >
-                        <FileText className="h-3 w-3" />
-                        <span>插入笔记</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onCreateNote(
-                            `AI - ${thread.title}`,
-                            `# ${thread.title}\n\n${turn.content}\n`
-                          )
-                        }
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition hover:bg-slate-800/70 hover:text-emerald-300"
-                        title="将此回复直接保存为一篇新的 DocRun Markdown 笔记"
-                      >
-                        <FilePlus2 className="h-3 w-3" />
-                        <span>存为新笔记</span>
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
-            })
+            turns.map((turn, idx) => (
+              <ChatTurnItem
+                key={turn.id}
+                turn={turn}
+                isStreamingTurn={idx === turns.length - 1 && streaming}
+                isHighlighted={highlightedTurnId === turn.id}
+                isCopied={copiedId === turn.id}
+                thoughtOverride={thoughtOverrides[turn.id]}
+                toolsOpen={Boolean(expandedToolGroups[turn.id])}
+                agentName={status?.agent_name || "Antigravity"}
+                activeModelLabel={activeModelLabel}
+                threadTitle={thread.title}
+                hasSaveMemory={Boolean(onSaveMemory)}
+                onToggleThought={handleToggleThought}
+                onToggleTools={handleToggleTools}
+                onCopy={handleCopy}
+                onOpenLightbox={handleOpenLightbox}
+                onSaveMemory={onSaveMemory ? stableSaveMemory : undefined}
+                onInsertToNote={stableInsertToNote}
+                onCreateNote={stableCreateNote}
+              />
+            ))
           )}
 
           {/* Inline Interactive Permission Approval Cards */}

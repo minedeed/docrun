@@ -1,5 +1,11 @@
 import type { AcpUsage } from "./ipc/acp";
-import type { AgentProviderKind } from "./ipc/aiWorkbench";
+import type {
+  AgentProviderKind,
+  CliQuotaBucket,
+  CliQuotaGroup,
+  CliQuotaSnapshot,
+  RemoteSshConfig,
+} from "./ipc/aiWorkbench";
 import type { AcpChatTurn, AcpToolCallState } from "./acpHelpers";
 
 export interface AiFolder {
@@ -21,6 +27,8 @@ export interface AiProject {
   id: string;
   name: string;
   path: string;
+  /** Optional SSH remote Linux target; omitted/null means a local workspace directory. */
+  remote?: RemoteSshConfig | null;
   /** Optional containing folder id, or null/undefined for root level. */
   folderId?: string | null;
   /** Persistent per-project memories automatically injected on fresh CLI sessions. */
@@ -29,6 +37,184 @@ export interface AiProject {
   branch?: string | null;
   collapsed?: boolean;
   addedAt: number;
+}
+
+/** Normalize optional SSH remote config into a clean object or null. */
+export function sanitizeRemoteSshConfig(
+  raw: unknown
+): RemoteSshConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const host = typeof r.host === "string" ? r.host.trim() : "";
+  if (!host) return null;
+  const user =
+    typeof r.user === "string" && r.user.trim() ? r.user.trim() : undefined;
+  const port =
+    typeof r.port === "number" &&
+    Number.isInteger(r.port) &&
+    r.port > 0 &&
+    r.port <= 65535
+      ? r.port
+      : undefined;
+  const identityFile =
+    typeof r.identityFile === "string" && r.identityFile.trim()
+      ? r.identityFile.trim()
+      : undefined;
+  const remoteAgyPath =
+    typeof r.remoteAgyPath === "string" && r.remoteAgyPath.trim()
+      ? r.remoteAgyPath.trim()
+      : undefined;
+  return {
+    host,
+    ...(user ? { user } : {}),
+    ...(port ? { port } : {}),
+    ...(identityFile ? { identityFile } : {}),
+    ...(remoteAgyPath ? { remoteAgyPath } : {}),
+  };
+}
+
+export interface PrimaryCliQuotaSummary {
+  group: CliQuotaGroup;
+  fiveHour: CliQuotaBucket | null;
+  weekly: CliQuotaBucket | null;
+  /** Highest used percentage among the active group's windows (0..100). */
+  peakUsedPercent: number;
+  /** Compact inline summary such as `5h 13% · 周 38%`. */
+  compactLabel: string;
+}
+
+/** Pick the quota group matching the active model (falling back to the first group). */
+export function selectPrimaryCliQuota(
+  quota: CliQuotaSnapshot | null | undefined,
+  activeModelName?: string | null
+): PrimaryCliQuotaSummary | null {
+  if (!quota || !quota.available || quota.groups.length === 0) return null;
+  const needle = (activeModelName ?? "").trim().toLowerCase();
+  let matched: CliQuotaGroup | undefined;
+
+  if (needle) {
+    // 1) Exact model mention inside group description (e.g. "Models within this group: Gemini Neon, ...")
+    matched = quota.groups.find((g) =>
+      (g.description ?? "").toLowerCase().includes(needle)
+    );
+    // 2) Family keyword heuristic
+    if (!matched) {
+      const isThirdParty =
+        needle.includes("claude") ||
+        needle.includes("sonnet") ||
+        needle.includes("opus") ||
+        needle.includes("haiku") ||
+        needle.includes("gpt") ||
+        needle.includes("openai");
+      if (isThirdParty) {
+        matched = quota.groups.find((g) =>
+          /claude|gpt/i.test(`${g.name} ${g.description ?? ""}`)
+        );
+      } else {
+        matched = quota.groups.find((g) =>
+          /gemini/i.test(`${g.name} ${g.description ?? ""}`)
+        );
+      }
+    }
+  }
+
+  const group = matched ?? quota.groups[0];
+  const fiveHour =
+    group.buckets.find(
+      (b) => b.window === "5h" || /five\s*hour|5h/i.test(`${b.id} ${b.name}`)
+    ) ?? null;
+  const weekly =
+    group.buckets.find(
+      (b) => b.window === "weekly" || /week/i.test(`${b.id} ${b.name}`)
+    ) ?? null;
+
+  const fallbackBucket = group.buckets[0] ?? null;
+  const peakUsedPercent = Math.max(
+    fiveHour?.usedPercent ?? 0,
+    weekly?.usedPercent ?? 0,
+    fallbackBucket?.usedPercent ?? 0
+  );
+
+  const parts: string[] = [];
+  if (fiveHour) parts.push(`5h ${fiveHour.usedPercent}%`);
+  if (weekly) parts.push(`周 ${weekly.usedPercent}%`);
+  if (parts.length === 0 && fallbackBucket) {
+    parts.push(`${fallbackBucket.usedPercent}%`);
+  }
+
+  return {
+    group,
+    fiveHour,
+    weekly,
+    peakUsedPercent,
+    compactLabel: parts.join(" · "),
+  };
+}
+
+/** Format an ISO-8601 quota reset timestamp into a concise Chinese countdown string. */
+export function formatQuotaResetCountdown(
+  resetTimeIso: string | null | undefined,
+  nowMs = Date.now()
+): string | null {
+  if (!resetTimeIso?.trim()) return null;
+  const targetMs = Date.parse(resetTimeIso);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 60_000) return "即将重置";
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}天${hours}小时后重置` : `${days}天后重置`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}小时${mins}分后重置` : `${hours}小时后重置`;
+  }
+  return `${mins}分钟后重置`;
+}
+
+/** Canonical comparison key for a remote SSH config (empty string for local projects). */
+export function buildRemoteSshKey(
+  remote: RemoteSshConfig | null | undefined
+): string {
+  if (!remote || !remote.host.trim()) return "";
+  return [
+    remote.host.trim(),
+    remote.user?.trim() ?? "",
+    remote.port ? String(remote.port) : "",
+    remote.identityFile?.trim() ?? "",
+    remote.remoteAgyPath?.trim() ?? "",
+  ].join("|");
+}
+
+/** Check whether two optional SSH remote configs point to the exact same remote connection. */
+export function areRemoteSshConfigsEqual(
+  a: RemoteSshConfig | null | undefined,
+  b: RemoteSshConfig | null | undefined
+): boolean {
+  return buildRemoteSshKey(a) === buildRemoteSshKey(b);
+}
+
+/** Short display label for an SSH remote target (e.g. `ubuntu@dev-gpu` or `dev-gpu`). */
+export function formatRemoteSshLabel(
+  remote: RemoteSshConfig | null | undefined
+): string {
+  if (!remote || !remote.host.trim()) return "";
+  const host = remote.host.trim();
+  const base =
+    host.includes("@") || !remote.user?.trim()
+      ? host
+      : `${remote.user.trim()}@${host}`;
+  return remote.port && remote.port !== 22 ? `${base}:${remote.port}` : base;
+}
+
+/** Human-readable full location string for a local or SSH remote project. */
+export function formatProjectLocation(project: Pick<AiProject, "path" | "remote">): string {
+  if (project.remote?.host?.trim()) {
+    return `${formatRemoteSshLabel(project.remote)}:${project.path}`;
+  }
+  return project.path;
 }
 
 export interface AiThreadWorktree {
@@ -553,10 +739,14 @@ export function parsePersistedWorkbenchState(
             (p): p is AiProject =>
               Boolean(p && typeof p.id === "string" && typeof p.path === "string")
           )
-          .map((p) => ({
-            ...p,
-            folderId: p.folderId && folderIds.has(p.folderId) ? p.folderId : null,
-          }))
+          .map((p) => {
+            const remote = sanitizeRemoteSshConfig(p.remote);
+            return {
+              ...p,
+              ...(remote ? { remote } : { remote: null }),
+              folderId: p.folderId && folderIds.has(p.folderId) ? p.folderId : null,
+            };
+          })
       : [];
     const threads = Array.isArray(parsed.threads)
       ? parsed.threads
@@ -721,34 +911,253 @@ export function countProjectsInFolderSubtree(
   return projects.filter((p) => p.folderId && subtreeIds.has(p.folderId)).length;
 }
 
+export interface FolderTreeOption {
+  id: string;
+  name: string;
+  depth: number;
+  pathLabel: string;
+}
+
+/** Build a flat hierarchy-ordered list of folders for parent-folder dropdown pickers. */
+export function buildFolderTreeOptions(
+  folders: AiFolder[]
+): FolderTreeOption[] {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const childrenByParent = new Map<string | null, AiFolder[]>();
+  for (const folder of folders) {
+    const validParent =
+      folder.parentId && folder.parentId !== folder.id && byId.has(folder.parentId)
+        ? folder.parentId
+        : null;
+    const list = childrenByParent.get(validParent) ?? [];
+    list.push(folder);
+    childrenByParent.set(validParent, list);
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN"));
+  }
+
+  const options: FolderTreeOption[] = [];
+  const visited = new Set<string>();
+  const walk = (parentId: string | null, depth: number, prefix: string[]) => {
+    const list = childrenByParent.get(parentId) ?? [];
+    for (const folder of list) {
+      if (visited.has(folder.id)) continue;
+      visited.add(folder.id);
+      const nextPrefix = [...prefix, folder.name];
+      options.push({
+        id: folder.id,
+        name: folder.name,
+        depth,
+        pathLabel: nextPrefix.join(" / "),
+      });
+      walk(folder.id, depth + 1, nextPrefix);
+    }
+  };
+  walk(null, 0, []);
+
+  // Append any cycle-trapped folders defensively so none are silently lost
+  for (const folder of folders) {
+    if (visited.has(folder.id)) continue;
+    visited.add(folder.id);
+    options.push({
+      id: folder.id,
+      name: folder.name,
+      depth: 0,
+      pathLabel: folder.name,
+    });
+  }
+  return options;
+}
+
+/** Format a human-readable location breadcrumb for a target parent folder id. */
+export function getFolderBreadcrumbPath(
+  folders: AiFolder[],
+  folderId: string | null
+): string {
+  if (!folderId) return "根目录";
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const segments: string[] = [];
+  const visited = new Set<string>();
+  let cursor: string | null = folderId;
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const folder = byId.get(cursor);
+    if (!folder) break;
+    segments.unshift(folder.name);
+    cursor = folder.parentId;
+  }
+  return segments.length > 0 ? `根目录 / ${segments.join(" / ")}` : "根目录";
+}
+
+/** Check whether a sibling folder with the same name already exists under `parentId`. */
+export function hasDuplicateSiblingFolder(
+  folders: AiFolder[],
+  parentId: string | null,
+  candidateName: string
+): boolean {
+  const normalized = candidateName.trim().toLowerCase();
+  if (!normalized) return false;
+  return folders.some(
+    (f) =>
+      (f.parentId ?? null) === (parentId ?? null) &&
+      f.name.trim().toLowerCase() === normalized
+  );
+}
+
+const RECENT_ASSISTANT_TURNS_WITH_TOOL_DETAILS = 2;
+const MAX_PERSISTED_THREADS = 120;
+const MAX_PERSISTED_TURNS_PER_THREAD = 120;
+const MAX_RECENT_TOOL_CALLS_WITH_DETAILS = 60;
+
+function compactToolCallForPersistence(
+  tc: AcpToolCallState,
+  keepDetails: boolean
+): AcpToolCallState {
+  if (!keepDetails) {
+    return {
+      toolCallId: tc.toolCallId,
+      name: tc.name,
+      toolKind: tc.toolKind,
+      status: tc.status,
+      title: tc.title,
+      ...(tc.path ? { path: tc.path } : {}),
+    };
+  }
+  return {
+    toolCallId: tc.toolCallId,
+    name: tc.name,
+    toolKind: tc.toolKind,
+    status: tc.status,
+    title: tc.title,
+    ...(tc.path ? { path: tc.path } : {}),
+    ...(tc.rawInput ? { rawInput: tc.rawInput.slice(0, 600) } : {}),
+    ...(tc.outputText ? { outputText: tc.outputText.slice(0, 1000) } : {}),
+    ...(tc.diff
+      ? {
+          diff: {
+            path: tc.diff.path,
+            old_text: tc.diff.old_text?.slice(0, 1200),
+            new_text: tc.diff.new_text?.slice(0, 1200),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Compact a thread for disk persistence or IPC patch so historical tool payloads/diffs
+ * never bloat `ai_workbench_state.json` into multi-megabyte snapshots.
+ * Keeps full conversation text, thoughts (bounded), and detailed tool payloads for the
+ * latest assistant turns, while preserving lightweight tool step summaries on older turns.
+ */
+export function compactThreadForPersistence(thread: AiThread): AiThread {
+  const recentTurns =
+    thread.turns.length > MAX_PERSISTED_TURNS_PER_THREAD
+      ? thread.turns.slice(-MAX_PERSISTED_TURNS_PER_THREAD)
+      : thread.turns;
+
+  // Identify the last N assistant turns that keep bounded tool input/output/diff details
+  const recentAssistantIndices = new Set<number>();
+  for (
+    let i = recentTurns.length - 1;
+    i >= 0 && recentAssistantIndices.size < RECENT_ASSISTANT_TURNS_WITH_TOOL_DETAILS;
+    i -= 1
+  ) {
+    if (recentTurns[i].role === "assistant") {
+      recentAssistantIndices.add(i);
+    }
+  }
+
+  const turns = recentTurns.map((turn, idx) => {
+    const isRecentAssistant = recentAssistantIndices.has(idx);
+    const maxThoughtLen = isRecentAssistant ? 6000 : 2500;
+    const rawTools = turn.toolCalls;
+    let compactedTools: AcpToolCallState[] | undefined;
+    if (rawTools && rawTools.length > 0) {
+      const detailCutoff = isRecentAssistant
+        ? Math.max(0, rawTools.length - MAX_RECENT_TOOL_CALLS_WITH_DETAILS)
+        : rawTools.length;
+      compactedTools = rawTools.map((tc, tcIdx) =>
+        compactToolCallForPersistence(tc, isRecentAssistant && tcIdx >= detailCutoff)
+      );
+    }
+    return {
+      ...turn,
+      thought: turn.thought ? turn.thought.slice(0, maxThoughtLen) : undefined,
+      images: turn.images
+        ?.slice(0, 6)
+        .filter((img) => Boolean(img.dataUrl && img.dataUrl.length <= 800_000)),
+      toolCalls: compactedTools,
+    };
+  });
+
+  return {
+    ...thread,
+    turns,
+  };
+}
+
 /** Trim oversized tool outputs before saving state to disk so load/save stays snappy. */
 export function serializeWorkbenchStateForDisk(
   state: AiWorkbenchPersistedState
 ): string {
-  const prunedThreads = state.threads.slice(0, 120).map((t) => ({
-    ...t,
-    turns: t.turns.slice(-120).map((turn) => ({
-      ...turn,
-      thought: turn.thought ? turn.thought.slice(0, 8000) : undefined,
-      toolCalls: turn.toolCalls?.map((tc) => ({
-        ...tc,
-        rawInput: tc.rawInput?.slice(0, 1500),
-        outputText: tc.outputText?.slice(0, 3000),
-        diff: tc.diff
-          ? {
-              path: tc.diff.path,
-              old_text: tc.diff.old_text?.slice(0, 4000),
-              new_text: tc.diff.new_text?.slice(0, 4000),
-            }
-          : undefined,
-      })),
-    })),
-  }));
+  const prunedThreads = state.threads
+    .slice(0, MAX_PERSISTED_THREADS)
+    .map(compactThreadForPersistence);
 
   return JSON.stringify({
     ...state,
     threads: prunedThreads,
   });
+}
+
+/**
+ * Split streaming Markdown into top-level fence-aware blocks separated by blank lines.
+ * All blocks before the final block are structurally closed, allowing callers to memoize
+ * their parsed HTML and only re-parse the small active trailing block during streaming.
+ */
+export function splitMarkdownIntoStableBlocks(markdown: string): string[] {
+  if (!markdown) return [];
+  const lines = markdown.split("\n");
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+
+    if (fenceChar === null) {
+      const openMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (openMatch) {
+        fenceChar = openMatch[1][0] as "`" | "~";
+        fenceLen = openMatch[1].length;
+      }
+    } else {
+      const closeRe = fenceChar === "`" ? /^`{3,}\s*$/ : /^~{3,}\s*$/;
+      if (closeRe.test(trimmed) && trimmed.trim().length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+
+    if (fenceChar === null && trimmed.length === 0) {
+      if (current.length > 0) {
+        blocks.push(current.join("\n"));
+        current = [];
+      }
+    } else {
+      current.push(line);
+    }
+  }
+
+  if (current.length > 0) {
+    blocks.push(current.join("\n"));
+  }
+
+  return blocks;
 }
 
 export function deriveThreadTitle(prompt: string): string {
@@ -1273,11 +1682,11 @@ export function createForkedBranchThread(
   const clonedTurns: AcpChatTurn[] = source.turns.map((turn, idx) => ({
     ...turn,
     id: `${newId}_t${idx}`,
+    thought: turn.thought ? turn.thought.slice(0, 2500) : undefined,
+    images: turn.images ? turn.images.map((img) => ({ ...img })) : undefined,
+    // Keep lightweight tool step summaries on forked history instead of duplicating megabytes of raw diffs/outputs
     toolCalls: turn.toolCalls
-      ? turn.toolCalls.map((tc) => ({
-          ...tc,
-          diff: tc.diff ? { ...tc.diff } : tc.diff,
-        }))
+      ? turn.toolCalls.map((tc) => compactToolCallForPersistence(tc, false))
       : undefined,
   }));
 
@@ -1290,6 +1699,7 @@ export function createForkedBranchThread(
     provider: source.provider,
     sandbox: source.sandbox,
     autoApprove: source.autoApprove,
+    preferredModeId: source.preferredModeId,
     worktree: null,
     turns: clonedTurns,
     usage: source.usage ? { ...source.usage } : null,
@@ -1531,12 +1941,14 @@ export function buildThreadAutoConnectKey(
   thread: AiThread,
   cwd: string,
   defaultAutoApprove: boolean,
-  customAcpBinary?: string
+  customAcpBinary?: string,
+  remote?: RemoteSshConfig | null
 ): string {
   const effectiveAutoApprove = thread.autoApprove ?? defaultAutoApprove;
   return [
     thread.id,
     cwd,
+    buildRemoteSshKey(remote),
     thread.provider,
     thread.sandbox ? "1" : "0",
     effectiveAutoApprove ? "1" : "0",

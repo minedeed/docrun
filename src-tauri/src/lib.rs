@@ -93,8 +93,17 @@ pub fn run() {
                         let _ = app_handle.emit("docrun://tray-open-ai", serde_json::json!({}));
                     }
                     "tray_show_floats" => {
+                        let standby: std::collections::HashSet<String> = app_handle
+                            .try_state::<AppState>()
+                            .and_then(|st| {
+                                st.floating_pool
+                                    .lock()
+                                    .ok()
+                                    .map(|p| p.standby_labels.iter().cloned().collect())
+                            })
+                            .unwrap_or_default();
                         for (label, w) in app_handle.webview_windows() {
-                            if label.starts_with("ai-float-") {
+                            if label.starts_with("ai-float-") && !standby.contains(&label) {
                                 let _ = w.unminimize();
                                 let _ = w.show();
                                 let _ = w.set_focus();
@@ -126,29 +135,52 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             let _ = tray_builder.build(app)?;
+
+            // Prewarm 1 hidden standby floating window shortly after startup so popping out a chat is <50ms
+            let prewarm_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                if prewarm_handle.get_webview_window("main").is_some() {
+                    let _ = prewarm_standby_floating_window_inner(&prewarm_handle);
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             let label = window.label().to_string();
-            if let Some(win_id) = label.strip_prefix("ai-float-") {
+            if label.starts_with("ai-float-") {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
-                    let _ = window.app_handle().emit(
-                        "ai-workbench://floating-window-closed",
-                        serde_json::json!({ "winId": win_id }),
-                    );
+                    let app = window.app_handle();
+                    let closed_win_id = app
+                        .try_state::<AppState>()
+                        .and_then(|st| {
+                            st.floating_pool
+                                .lock()
+                                .ok()
+                                .and_then(|mut p| p.on_window_destroyed(&label))
+                        })
+                        .or_else(|| {
+                            if label.starts_with("ai-float-standby-") {
+                                None
+                            } else {
+                                label.strip_prefix("ai-float-").map(String::from)
+                            }
+                        });
+                    if let Some(win_id) = closed_win_id {
+                        let _ = app.emit(
+                            "ai-workbench://floating-window-closed",
+                            serde_json::json!({ "winId": win_id }),
+                        );
+                    }
                 }
                 return;
             }
             // Note: clicking the main window close button hides main to the system tray (handled in frontend
             // `onCloseRequested`), keeping independent `ai-float-*` desktop chat windows alive.
-            // If `main` is ever force-destroyed while no floating chat windows exist, exit cleanly.
+            // If `main` is ever force-destroyed while no bound floating chat windows exist, exit cleanly.
             if label == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let app = window.app_handle();
-                let has_floating = app
-                    .webview_windows()
-                    .keys()
-                    .any(|k| k.starts_with("ai-float-"));
-                if !has_floating {
+                if !has_active_bound_floating_windows(app) {
                     quit_docrun_cleanly(app);
                 }
             }
@@ -311,6 +343,8 @@ pub fn run() {
             acp_respond_permission,
             acp_register_docrun_mcp,
             ai_wb_list_providers,
+            ai_wb_cli_quota,
+            ai_wb_list_ssh_hosts,
             ai_wb_inspect_workspace,
             ai_wb_thread_status,
             ai_wb_connect_thread,
@@ -333,6 +367,10 @@ pub fn run() {
             ai_wb_save_state,
             ai_wb_patch_state,
             ai_wb_open_floating_window,
+            ai_wb_reveal_floating_window,
+            ai_wb_prewarm_floating_window,
+            ai_wb_mark_standby_ready,
+            ai_wb_take_floating_bootstrap,
             ai_wb_close_floating_window,
             ai_wb_focus_floating_window,
             ai_wb_show_main_window,
@@ -399,5 +437,36 @@ mod open_files_tests {
             tauri::PhysicalSize::new(2560, 1640),
             tauri::PhysicalSize::new(3456, 1954),
         ));
+    }
+
+    #[test]
+    fn test_floating_pool_standby_binding_and_cleanup() {
+        let mut pool = crate::state::FloatingPoolState::default();
+        pool.standby_labels.push("ai-float-standby-1".to_string());
+        pool.ready_standby_labels
+            .insert("ai-float-standby-1".to_string());
+        assert!(pool.is_standby_label("ai-float-standby-1"));
+
+        // Destroying an unbound standby window must NOT emit a logical floating-window-closed event
+        assert_eq!(pool.on_window_destroyed("ai-float-standby-1"), None);
+        assert!(!pool.is_standby_label("ai-float-standby-1"));
+
+        // Binding a standby window maps win_id <-> standby label cleanly
+        pool.standby_labels.push("ai-float-standby-2".to_string());
+        pool.ready_standby_labels
+            .insert("ai-float-standby-2".to_string());
+        pool.bind_standby("flt_abc", "ai-float-standby-2");
+        assert!(!pool.is_standby_label("ai-float-standby-2"));
+        assert_eq!(
+            pool.resolve_label("flt_abc").as_deref(),
+            Some("ai-float-standby-2")
+        );
+
+        // Destroying a bound standby window resolves back to its logical win_id
+        assert_eq!(
+            pool.on_window_destroyed("ai-float-standby-2").as_deref(),
+            Some("flt_abc")
+        );
+        assert_eq!(pool.resolve_label("flt_abc"), None);
     }
 }

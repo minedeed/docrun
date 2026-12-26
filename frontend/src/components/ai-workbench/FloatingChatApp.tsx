@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import {
@@ -16,34 +16,42 @@ import {
 } from "lucide-react";
 import {
   aiWbCancelThread,
+  aiWbCliQuota,
   aiWbCloseFloatingWindow,
   aiWbConnectThread,
   aiWbDisconnectThread,
   aiWbDockThreadToMain,
   aiWbLoadState,
+  aiWbMarkStandbyReady,
   aiWbOpenFloatingWindow,
   aiWbPatchState,
   aiWbReadContextFile,
   aiWbRespondPermission,
+  aiWbRevealFloatingWindow,
   aiWbSendPrompt,
   aiWbSetAutoApprove,
   aiWbSetConfigOption,
   aiWbSetMode,
   aiWbShowMainWindow,
+  aiWbTakeFloatingBootstrap,
   aiWbThreadStatus,
   emitFloatingDragState,
   onAiWorkbenchEvent,
   onAiWorkbenchStateChanged,
+  onBindFloatingWindow,
   onFloatingDragState,
   openDefaultVault,
   readVaultNote,
   toggleWindowMaximize,
   type AcpEvent,
   type AiPromptImage,
+  type CliQuotaSnapshot,
   type FloatingDragPayload,
+  type RemoteSshConfig,
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import {
+  applyAcpEventBatchToTurns,
   applyAcpEventToTurns,
   mapPendingPermissionSnapshots,
   reconcileActiveTurnSnapshot,
@@ -53,9 +61,12 @@ import {
   type AcpTurnImage,
 } from "../../lib/acpHelpers";
 import {
+  areRemoteSshConfigsEqual,
+  buildRemoteSshKey,
   buildSessionContinuityPreamble,
   buildThreadAutoConnectKey,
   buildWorkbenchPrompt,
+  compactThreadForPersistence,
   createEmptyWorkbenchState,
   dequeueTaskForThread,
   deriveThreadTitle,
@@ -141,12 +152,93 @@ function flattenVaultNotes(
   return out;
 }
 
-export default function FloatingChatApp({ windowId }: { windowId: string }) {
-  const [state, setState] = useState<AiWorkbenchPersistedState>(
-    createEmptyWorkbenchState
+export default function FloatingChatApp({
+  initialWindowId,
+}: {
+  initialWindowId: string | null;
+}) {
+  const [bound, setBound] = useState<{
+    winId: string;
+    bootstrapJson: string | null;
+  } | null>(() =>
+    initialWindowId ? { winId: initialWindowId, bootstrapJson: null } : null
   );
-  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    if (initialWindowId) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void onBindFloatingWindow(({ winId, bootstrapJson }) => {
+      if (cancelled || !winId) return;
+      try {
+        const saved = localStorage.getItem("docrun_app_theme_v1");
+        const theme = isAppTheme(saved)
+          ? saved
+          : isEinkEdition()
+            ? "eink"
+            : "dark";
+        document.documentElement.dataset.theme = theme;
+        syncSystemBarsWithTheme(theme);
+      } catch {
+        // ignore
+      }
+      setBound({ winId, bootstrapJson: bootstrapJson ?? null });
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+      void aiWbMarkStandbyReady().catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [initialWindowId]);
+
+  if (!bound) {
+    return (
+      <div className="h-screen w-screen rounded-2xl bg-slate-950 ring-1 ring-inset ring-slate-800/80" />
+    );
+  }
+
+  return (
+    <FloatingChatAppInner
+      key={bound.winId}
+      windowId={bound.winId}
+      initialBootstrapJson={bound.bootstrapJson}
+    />
+  );
+}
+
+function FloatingChatAppInner({
+  windowId,
+  initialBootstrapJson,
+}: {
+  windowId: string;
+  initialBootstrapJson: string | null;
+}) {
+  const initialParsed = useMemo(
+    () =>
+      initialBootstrapJson
+        ? parsePersistedWorkbenchState(initialBootstrapJson)
+        : null,
+    [initialBootstrapJson]
+  );
+  const [state, setState] = useState<AiWorkbenchPersistedState>(
+    () => initialParsed ?? createEmptyWorkbenchState()
+  );
+  const [hydrated, setHydrated] = useState<boolean>(() => Boolean(initialParsed));
   const [vaultNotes, setVaultNotes] = useState<VaultNoteRef[]>([]);
+  const [cliQuotaByKey, setCliQuotaByKey] = useState<
+    Record<string, CliQuotaSnapshot>
+  >({});
+  const [cliQuotaLoadingKey, setCliQuotaLoadingKey] = useState<string | null>(
+    null
+  );
+  const lastQuotaFetchAtRef = useRef<Record<string, number>>({});
+  const quotaInFlightRef = useRef<Set<string>>(new Set());
   const [runtimeMap, setRuntimeMap] = useState<
     Record<string, ThreadRuntimeState>
   >({});
@@ -178,7 +270,21 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       opts?: { stopReason?: string | null; error?: string | null; force?: boolean; taskId?: string }
     ) => void
   >(() => {});
-  const hydratedRef = useRef(false);
+  const hydratedRef = useRef(Boolean(initialParsed));
+  const revealedRef = useRef(false);
+
+  // Reveal the native floating window right after React commits & flushes the bound chat layout
+  // so Wayland/WebKitGTK never flashes an unpainted black box before the first frame renders.
+  useLayoutEffect(() => {
+    if (!hydrated || revealedRef.current) return;
+    void document.documentElement.offsetHeight;
+    const timer = window.setTimeout(() => {
+      if (revealedRef.current) return;
+      revealedRef.current = true;
+      void aiWbRevealFloatingWindow().catch(() => {});
+    }, 24);
+    return () => window.clearTimeout(timer);
+  }, [hydrated]);
   const activeDragRef = useRef<FloatingDragPayload | null>(null);
   const activeTurnIdByThreadRef = useRef<Record<string, string | null>>({});
   const lastAppliedSeqByThreadRef = useRef<Record<string, number>>({});
@@ -186,6 +292,8 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
   const recentEventsByThreadRef = useRef<
     Record<string, Array<{ seq: number; event: AcpEvent }>>
   >({});
+  const pendingStreamEventsByThreadRef = useRef<Record<string, AcpEvent[]>>({});
+  const streamFlushTimerRef = useRef<number | null>(null);
   const hydratedCliSessionsRef = useRef<Set<string>>(new Set());
   const dragCounterRef = useRef(0);
   const lastMaximizeToggleAtRef = useRef(0);
@@ -290,8 +398,27 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
   }, [windowId]);
 
   useEffect(() => {
-    void reloadStateFromDisk();
-  }, [reloadStateFromDisk]);
+    // Fast path: already hydrated synchronously from standby bind bootstrap payload
+    if (hydratedRef.current) return;
+    let cancelled = false;
+    void (async () => {
+      // Fallback fast path: check Rust in-memory bootstrap cache before touching disk
+      const memRaw = await aiWbTakeFloatingBootstrap(windowId).catch(() => null);
+      if (cancelled) return;
+      if (memRaw) {
+        const parsed = parsePersistedWorkbenchState(memRaw);
+        stateRef.current = parsed;
+        setState(parsed);
+        hydratedRef.current = true;
+        setHydrated(true);
+        return;
+      }
+      await reloadStateFromDisk();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [windowId, reloadStateFromDisk]);
 
   // Listen for cross-window drag broadcasts (makes Wayland/X11 cross-window merge 100% reliable)
   useEffect(() => {
@@ -321,7 +448,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
         );
         await aiWbPatchState({
           floatingChats: nextFloats,
-          ...(curThread ? { upsertThread: curThread } : {}),
+          ...(curThread
+            ? { upsertThread: compactThreadForPersistence(curThread) }
+            : {}),
         }).catch(() => {});
         await getCurrentWindow().destroy().catch(() => {});
       })
@@ -355,18 +484,21 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     };
   }, [windowId]);
 
-  // Load vault notes lazily for @笔记 references inside floating window
+  // Load vault notes lazily after idle so popping out a floating window never stalls on vault FS scan
   useEffect(() => {
     let cancelled = false;
-    void openDefaultVault()
-      .then((v) => {
-        if (!cancelled && v?.entries) {
-          setVaultNotes(flattenVaultNotes(v.entries as never));
-        }
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      void openDefaultVault()
+        .then((v) => {
+          if (!cancelled && v?.entries) {
+            setVaultNotes(flattenVaultNotes(v.entries as never));
+          }
+        })
+        .catch(() => {});
+    }, 2200);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -535,6 +667,33 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     []
   );
 
+  const refreshCliQuota = useCallback(
+    async (remote?: RemoteSshConfig | null, force = false) => {
+      const key = buildRemoteSshKey(remote);
+      const now = Date.now();
+      if (!force && now - (lastQuotaFetchAtRef.current[key] ?? 0) < 20_000) {
+        return;
+      }
+      if (quotaInFlightRef.current.has(key)) return;
+      quotaInFlightRef.current.add(key);
+      lastQuotaFetchAtRef.current[key] = now;
+      setCliQuotaLoadingKey(key);
+      try {
+        const snap = await aiWbCliQuota(
+          stateRef.current.prefs.customAcpBinary,
+          remote ?? null
+        );
+        setCliQuotaByKey((prev) => ({ ...prev, [key]: snap }));
+      } catch {
+        // ignore transient quota lookup errors
+      } finally {
+        quotaInFlightRef.current.delete(key);
+        setCliQuotaLoadingKey((cur) => (cur === key ? null : cur));
+      }
+    },
+    []
+  );
+
   // Query live CLI status (including in-flight streaming progress) for all tabs inside this floating window
   useEffect(() => {
     if (!hydrated) return;
@@ -547,9 +706,88 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     }
   }, [hydrated, tabs.join(","), applyLiveThreadStatus]);
 
-  // Subscribe to global streaming ACP events for tabs owned by this floating window
+  // Subscribe to global streaming ACP events for tabs owned by this floating window (coalesced at ~20fps)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+
+    const flushPendingStreamEvents = (onlyThreadId?: string) => {
+      if (!onlyThreadId && streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      const pendingMap = pendingStreamEventsByThreadRef.current;
+      const targetIds = onlyThreadId
+        ? pendingMap[onlyThreadId]?.length
+          ? [onlyThreadId]
+          : []
+        : Object.keys(pendingMap).filter((id) => pendingMap[id].length > 0);
+      if (targetIds.length === 0) return;
+
+      const batchByThread: Record<string, AcpEvent[]> = {};
+      for (const id of targetIds) {
+        const list = pendingMap[id];
+        if (!list || list.length === 0) continue;
+        batchByThread[id] = list;
+        delete pendingMap[id];
+      }
+
+      // Apply batch synchronously onto `stateRef.current` first so an immediate `prompt_finished`
+      // handler in the same tick always persists the complete tail text instead of stale state.
+      const baseState = stateRef.current;
+      let changed = false;
+      const nextThreads = baseState.threads.map((t) => {
+        const events = batchByThread[t.id];
+        if (!events || events.length === 0) return t;
+        const targetTurnId = resolveStreamingTargetTurnId(
+          t.turns,
+          activeTurnIdByThreadRef.current[t.id]
+        );
+        if (!targetTurnId) return t;
+        if (!activeTurnIdByThreadRef.current[t.id]) {
+          activeTurnIdByThreadRef.current[t.id] = targetTurnId;
+        }
+        const nextTurns = applyAcpEventBatchToTurns(t.turns, targetTurnId, events);
+        if (nextTurns === t.turns) return t;
+        changed = true;
+        return {
+          ...t,
+          turns: nextTurns,
+        };
+      });
+      if (changed) {
+        const nextState = { ...baseState, threads: nextThreads };
+        stateRef.current = nextState;
+        setState(nextState);
+      }
+
+      const curWin = (stateRef.current.floatingChats ?? []).find(
+        (w) => w.id === windowId
+      );
+      setRuntimeMap((prev) => {
+        let next = prev;
+        for (const id of targetIds) {
+          const cur = next[id] ?? { pendingPerms: [] };
+          const shouldMarkUnread = Boolean(curWin && curWin.threadId !== id);
+          if (cur.streaming && (!shouldMarkUnread || cur.unread)) continue;
+          if (next === prev) next = { ...prev };
+          next[id] = {
+            ...cur,
+            streaming: true,
+            unread: shouldMarkUnread ? true : cur.unread,
+          };
+        }
+        return next;
+      });
+    };
+
+    const scheduleStreamFlush = () => {
+      if (streamFlushTimerRef.current !== null) return;
+      streamFlushTimerRef.current = window.setTimeout(() => {
+        streamFlushTimerRef.current = null;
+        flushPendingStreamEvents();
+      }, 48);
+    };
+
     void onAiWorkbenchEvent(({ thread_id: tid, seq = 0, event: ev }) => {
       // Buffer events even while the window is still hydrating so snapshot+replay never drops a chunk
       if (seq > 0) {
@@ -587,6 +825,7 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
           },
         }));
       } else if (ev.kind === "prompt_finished") {
+        flushPendingStreamEvents(tid);
         if (seq > 0) {
           lastAppliedSeqByThreadRef.current[tid] = Math.max(
             lastAppliedSeqByThreadRef.current[tid] ?? 0,
@@ -594,6 +833,12 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
           );
         }
         activeTurnIdByThreadRef.current[tid] = null;
+        setState((prev) => ({
+          ...prev,
+          threads: prev.threads.map((t) =>
+            t.id === tid ? { ...t, updatedAt: Date.now() } : t
+          ),
+        }));
         setRuntimeMap((prev) => ({
           ...prev,
           [tid]: {
@@ -602,13 +847,25 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
             errorMsg: ev.error ?? prev[tid]?.errorMsg ?? null,
           },
         }));
+        const finishedThread = stateRef.current.threads.find(
+          (t) => t.id === tid
+        );
+        const finishedProj = finishedThread
+          ? stateRef.current.projects.find(
+              (p) => p.id === finishedThread.projectId
+            )
+          : undefined;
+        void refreshCliQuota(finishedProj?.remote ?? null, true);
         if (!sendingPromptByThreadRef.current.has(tid)) {
           const latestThread = stateRef.current.threads.find(
             (t) => t.id === tid
           );
           if (latestThread) {
             void aiWbPatchState({
-              upsertThread: { ...latestThread, updatedAt: Date.now() },
+              upsertThread: compactThreadForPersistence({
+                ...latestThread,
+                updatedAt: Date.now(),
+              }),
             }).catch(() => {});
           }
           drainQueuedTaskRef.current(tid, {
@@ -627,40 +884,13 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
         if (seq > 0) {
           lastAppliedSeqByThreadRef.current[tid] = seq;
         }
-        setState((prev) => ({
-          ...prev,
-          threads: prev.threads.map((t) => {
-            if (t.id !== tid) return t;
-            const targetTurnId = resolveStreamingTargetTurnId(
-              t.turns,
-              activeTurnIdByThreadRef.current[tid]
-            );
-            if (!targetTurnId) return t;
-            if (!activeTurnIdByThreadRef.current[tid]) {
-              activeTurnIdByThreadRef.current[tid] = targetTurnId;
-            }
-            return {
-              ...t,
-              turns: applyAcpEventToTurns(t.turns, targetTurnId, ev),
-              updatedAt: Date.now(),
-            };
-          }),
-        }));
-        setRuntimeMap((prev) => {
-          const cur = prev[tid] ?? { pendingPerms: [] };
-          const shouldMarkUnread = currentWin.threadId !== tid;
-          if (cur.streaming && (!shouldMarkUnread || cur.unread)) {
-            return prev;
-          }
-          return {
-            ...prev,
-            [tid]: {
-              ...cur,
-              streaming: true,
-              unread: shouldMarkUnread ? true : cur.unread,
-            },
-          };
-        });
+        const queue = pendingStreamEventsByThreadRef.current[tid];
+        if (queue) {
+          queue.push(ev);
+        } else {
+          pendingStreamEventsByThreadRef.current[tid] = [ev];
+        }
+        scheduleStreamFlush();
       } else if (ev.kind === "permission_request") {
         setRuntimeMap((prev) => {
           const cur = prev[tid] ?? { pendingPerms: [] };
@@ -778,8 +1008,14 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       unlisten = fn;
     });
 
-    return () => unlisten?.();
-  }, [windowId]);
+    return () => {
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      unlisten?.();
+    };
+  }, [windowId, refreshCliQuota]);
 
   // Persist floatingChats atomically via Rust mutex-guarded patch
   const persistFloatingChats = useCallback(
@@ -865,12 +1101,28 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       await aiWbPatchState({ floatingChats: nextFloats }).catch(() => {});
 
       const th = latest.threads.find((t) => t.id === tid);
+      const bootstrapJson = JSON.stringify({
+        version: 1,
+        folders: [],
+        projects: latest.projects,
+        threads: latest.threads
+          .filter(
+            (t) =>
+              t.id === tid || nextFloats.some((fw) => fw.threadId === t.id)
+          )
+          .map(compactThreadForPersistence),
+        activeProjectId: latest.activeProjectId,
+        activeThreadId: tid,
+        prefs: latest.prefs,
+        floatingChats: nextFloats,
+      });
       await aiWbOpenFloatingWindow({
         winId: newWinId,
         title: th?.title ?? "悬浮对话",
         width: 540,
         height: 580,
         alwaysOnTop: false,
+        bootstrapJson,
       }).catch(() => {});
       showToast("已拆分为独立悬浮窗口");
     },
@@ -907,7 +1159,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     setState((prev) => ({ ...prev, floatingChats: nextFloats }));
     await aiWbPatchState({
       floatingChats: nextFloats,
-      ...(latestActive ? { upsertThread: latestActive } : {}),
+      ...(latestActive
+        ? { upsertThread: compactThreadForPersistence(latestActive) }
+        : {}),
     }).catch(() => {});
     await aiWbDockThreadToMain(activeThreadId, windowId).catch(() => {});
     if (!nextFloats.some((w) => w.id === windowId)) {
@@ -926,7 +1180,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     setState((prev) => ({ ...prev, floatingChats: nextFloats }));
     await aiWbPatchState({
       floatingChats: nextFloats,
-      ...(latestActive ? { upsertThread: latestActive } : {}),
+      ...(latestActive
+        ? { upsertThread: compactThreadForPersistence(latestActive) }
+        : {}),
     }).catch(() => {});
     await getCurrentWindow().destroy().catch(() => {});
   }, [activeThreadId, windowId]);
@@ -966,6 +1222,7 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       if (
         existing?.connected &&
         existing.cwd === cwd &&
+        areRemoteSshConfigsEqual(existing.remote, project.remote) &&
         existing.sandbox === thread.sandbox &&
         existing.provider === thread.provider &&
         (effectiveAutoApprove || !existing.auto_approve)
@@ -995,6 +1252,7 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
             customBinary: stateRef.current.prefs.customAcpBinary,
             sandbox: thread.sandbox,
             autoApprove: effectiveAutoApprove,
+            remote: project.remote ?? null,
           });
           if (
             !effectiveAutoApprove &&
@@ -1050,39 +1308,59 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
     [applyLiveThreadStatus]
   );
 
-  // Auto-connect active floating thread on initialization or tab switch
+  // Auto-connect active floating thread on initialization or tab/config change (never on stream chunks)
+  const autoConnectKey = useMemo(() => {
+    if (!hydrated || !activeThread || !activeProject) return "";
+    const cwd = activeThread.worktree?.path ?? activeProject.path;
+    if (!cwd) return "";
+    return buildThreadAutoConnectKey(
+      activeThread,
+      cwd,
+      state.prefs.defaultAutoApprove,
+      state.prefs.customAcpBinary,
+      activeProject.remote
+    );
+  }, [
+    hydrated,
+    activeThread?.id,
+    activeThread?.provider,
+    activeThread?.sandbox,
+    activeThread?.autoApprove,
+    activeThread?.preferredModeId,
+    activeThread?.worktree?.path,
+    activeProject?.path,
+    activeProject?.remote,
+    state.prefs.defaultAutoApprove,
+    state.prefs.customAcpBinary,
+  ]);
+
   useEffect(() => {
-    if (!hydrated || !activeThread || !activeProject) return;
-    if (manuallyDisconnectedRef.current.has(activeThread.id)) return;
+    if (!hydrated || !autoConnectKey) return;
+    const thread = stateRef.current.threads.find((t) => t.id === activeThreadId);
+    const project = thread
+      ? stateRef.current.projects.find((p) => p.id === thread.projectId)
+      : null;
+    if (!thread || !project) return;
+    if (manuallyDisconnectedRef.current.has(thread.id)) return;
     if (
       !isProviderAutoConnectable(
-        activeThread.provider,
-        state.prefs.customAcpBinary
+        thread.provider,
+        stateRef.current.prefs.customAcpBinary
       )
     ) {
       return;
     }
-    const cwd = activeThread.worktree?.path ?? activeProject.path;
-    if (!cwd) return;
+    if (autoConnectAttemptedRef.current.has(autoConnectKey)) return;
+    autoConnectAttemptedRef.current.add(autoConnectKey);
 
-    const key = buildThreadAutoConnectKey(
-      activeThread,
-      cwd,
-      state.prefs.defaultAutoApprove,
-      state.prefs.customAcpBinary
-    );
-    if (autoConnectAttemptedRef.current.has(key)) return;
-    autoConnectAttemptedRef.current.add(key);
+    void ensureThreadConnected(thread, project);
+  }, [hydrated, autoConnectKey, activeThreadId, ensureThreadConnected]);
 
-    void ensureThreadConnected(activeThread, activeProject);
-  }, [
-    hydrated,
-    activeThread,
-    activeProject,
-    state.prefs.defaultAutoApprove,
-    state.prefs.customAcpBinary,
-    ensureThreadConnected,
-  ]);
+  const activeRemoteKey = buildRemoteSshKey(activeProject?.remote);
+  useEffect(() => {
+    if (!hydrated || !activeProject) return;
+    void refreshCliQuota(activeProject.remote ?? null, false);
+  }, [hydrated, activeRemoteKey, activeProject, refreshCliQuota]);
 
   const updateThreadQueuedTasks = useCallback(
     (
@@ -1105,7 +1383,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       };
       stateRef.current = nextState;
       setState(nextState);
-      void aiWbPatchState({ upsertThread: updatedThread }).catch(() => {});
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedThread),
+      }).catch(() => {});
     },
     []
   );
@@ -1220,7 +1500,12 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
           }
         } else if (att.kind === "file") {
           try {
-            const content = await aiWbReadContextFile(cwd, att.relPath);
+            const content = await aiWbReadContextFile(
+              cwd,
+              att.relPath,
+              48 * 1024,
+              project.remote
+            );
             hydratedAtts.push({ ...att, content });
           } catch {
             hydratedAtts.push(att);
@@ -1310,7 +1595,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       };
       stateRef.current = nextStateBeforeSend;
       setState(nextStateBeforeSend);
-      await aiWbPatchState({ upsertThread: updatedBeforeSend }).catch(() => {});
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedBeforeSend),
+      }).catch(() => {});
 
       if (!overrideAttachments) {
         setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
@@ -1339,7 +1626,10 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
         );
         if (latestThread) {
           void aiWbPatchState({
-            upsertThread: { ...latestThread, updatedAt: Date.now() },
+            upsertThread: compactThreadForPersistence({
+              ...latestThread,
+              updatedAt: Date.now(),
+            }),
           }).catch(() => {});
         }
       } catch (err) {
@@ -1349,7 +1639,10 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
         );
         if (latestThread) {
           void aiWbPatchState({
-            upsertThread: { ...latestThread, updatedAt: Date.now() },
+            upsertThread: compactThreadForPersistence({
+              ...latestThread,
+              updatedAt: Date.now(),
+            }),
           }).catch(() => {});
         }
         setRuntimeMap((prev) => ({
@@ -1515,7 +1808,8 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
             updatedThread,
             cwd,
             stateRef.current.prefs.defaultAutoApprove,
-            stateRef.current.prefs.customAcpBinary
+            stateRef.current.prefs.customAcpBinary,
+            activeProject.remote
           )
         );
       }
@@ -1523,7 +1817,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
         ...prev,
         threads: prev.threads.map((t) => (t.id === tid ? updatedThread : t)),
       }));
-      void aiWbPatchState({ upsertThread: updatedThread }).catch(() => {});
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedThread),
+      }).catch(() => {});
 
       const liveStatus = runtimeMap[tid]?.status;
       const modeCfg = liveStatus?.config_options.find(
@@ -1791,11 +2087,13 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
       onDragLeave={onRootDragLeave}
       onDrop={onRootDrop}
       className={`relative flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100 ${
-        windowMaximized ? "rounded-none border-0" : "rounded-2xl border shadow-2xl"
+        windowMaximized ? "rounded-none" : "rounded-2xl"
       } ${
         isDragOver
-          ? "border-sky-400 ring-2 ring-inset ring-sky-400/70"
-          : "border-slate-700/90"
+          ? "ring-2 ring-inset ring-sky-400/80"
+          : windowMaximized
+            ? ""
+            : "ring-1 ring-inset ring-slate-800/80"
       }`}
     >
       {/* Native Frameless Titlebar */}
@@ -2161,8 +2459,19 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
 
               <WorkbenchComposer
                 cwd={cwd}
+                remote={activeProject.remote}
                 status={rt.status ?? null}
                 usage={activeThread.usage ?? null}
+                cliQuota={
+                  cliQuotaByKey[buildRemoteSshKey(activeProject.remote)] ?? null
+                }
+                cliQuotaLoading={
+                  cliQuotaLoadingKey ===
+                  buildRemoteSshKey(activeProject.remote)
+                }
+                onRefreshCliQuota={() =>
+                  void refreshCliQuota(activeProject.remote ?? null, true)
+                }
                 streaming={Boolean(rt.streaming)}
                 connecting={Boolean(rt.connecting)}
                 sandbox={activeThread.sandbox}
@@ -2235,7 +2544,9 @@ export default function FloatingChatApp({ windowId }: { windowId: string }) {
                       t.id === activeThread.id ? updated : t
                     ),
                   }));
-                  void aiWbPatchState({ upsertThread: updated }).catch(() => {});
+                  void aiWbPatchState({
+                    upsertThread: compactThreadForPersistence(updated),
+                  }).catch(() => {});
                   showToast(
                     nextSandbox
                       ? "已启用沙箱（重新连接后生效）"

@@ -16,6 +16,7 @@ import ContextMenu, {
 } from "../ContextMenu";
 import {
   aiWbCancelThread,
+  aiWbCliQuota,
   aiWbCloseFloatingWindow,
   aiWbConnectThread,
   aiWbCreateWorktree,
@@ -44,9 +45,13 @@ import {
   type AgentProviderInfo,
   type AgentProviderKind,
   type AiPromptImage,
+  type CliQuotaSnapshot,
+  type RemoteSshConfig,
   type WorkbenchThreadStatus,
+  type WorkspaceInfo,
 } from "../../lib/ipc";
 import {
+  applyAcpEventBatchToTurns,
   applyAcpEventToTurns,
   mapPendingPermissionSnapshots,
   reconcileActiveTurnSnapshot,
@@ -56,11 +61,14 @@ import {
   type AcpTurnImage,
 } from "../../lib/acpHelpers";
 import {
+  areRemoteSshConfigsEqual,
+  buildRemoteSshKey,
   buildSessionContinuityPreamble,
   buildThreadAutoConnectKey,
   buildWorkbenchPrompt,
   closePaneInTree,
   collectThreadToolCalls,
+  compactThreadForPersistence,
   createEmptyWorkbenchState,
   collapseSplitTreeIfAllEmpty,
   createForkedBranchThread,
@@ -111,6 +119,34 @@ import WorkbenchSidebar from "./WorkbenchSidebar";
 import WorkbenchChatCanvas from "./WorkbenchChatCanvas";
 import WorkbenchComposer, { type VaultNoteRef } from "./WorkbenchComposer";
 import WorkbenchInspector from "./WorkbenchInspector";
+import RemoteProjectModal from "./RemoteProjectModal";
+
+const EMPTY_MEMORIES: AiMemoryItem[] = [];
+
+function buildFloatingBootstrapJson(
+  state: AiWorkbenchPersistedState,
+  floatingChats: PersistedFloatingChat[],
+  targetWin: PersistedFloatingChat
+): string {
+  const tabIds = new Set(getFloatingWindowThreadIds(targetWin));
+  // Include all threads referenced by this window (plus lightweight metadata for other floating windows' active threads so the Merge menu displays titles immediately)
+  for (const fw of floatingChats) {
+    tabIds.add(fw.threadId);
+  }
+  const threads = state.threads
+    .filter((t) => tabIds.has(t.id))
+    .map(compactThreadForPersistence);
+  return JSON.stringify({
+    version: 1,
+    folders: [],
+    projects: state.projects,
+    threads,
+    activeProjectId: state.activeProjectId,
+    activeThreadId: targetWin.threadId,
+    prefs: state.prefs,
+    floatingChats,
+  });
+}
 
 interface AiWorkbenchViewProps {
   visible: boolean;
@@ -155,6 +191,14 @@ export default function AiWorkbenchView({
     createEmptyWorkbenchState
   );
   const [providers, setProviders] = useState<AgentProviderInfo[]>([]);
+  const [cliQuotaByKey, setCliQuotaByKey] = useState<
+    Record<string, CliQuotaSnapshot>
+  >({});
+  const [cliQuotaLoadingKey, setCliQuotaLoadingKey] = useState<string | null>(
+    null
+  );
+  const lastQuotaFetchAtRef = useRef<Record<string, number>>({});
+  const quotaInFlightRef = useRef<Set<string>>(new Set());
   const [runtimeMap, setRuntimeMap] = useState<Record<string, ThreadRuntimeState>>(
     {}
   );
@@ -221,6 +265,8 @@ export default function AiWorkbenchView({
   const recentEventsByThreadRef = useRef<
     Record<string, Array<{ seq: number; event: AcpEvent }>>
   >({});
+  const pendingStreamEventsByThreadRef = useRef<Record<string, AcpEvent[]>>({});
+  const streamFlushTimerRef = useRef<number | null>(null);
   const hydratedCliSessionsRef = useRef<Set<string>>(new Set());
   const runtimeMapRef = useRef(runtimeMap);
   runtimeMapRef.current = runtimeMap;
@@ -274,14 +320,16 @@ export default function AiWorkbenchView({
         inspectorFloatRect,
       };
       const payload = serializeWorkbenchStateForDisk(fullState);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_FALLBACK_KEY, payload);
-      } catch {
-        // ignore
+      if (!desktopSupported) {
+        try {
+          localStorage.setItem(LOCAL_STORAGE_FALLBACK_KEY, payload);
+        } catch {
+          // ignore quota errors
+        }
       }
       await aiWbSaveState(payload).catch(() => {});
     },
-    [inspectorFloating, inspectorFloatRect]
+    [desktopSupported, inspectorFloating, inspectorFloatRect]
   );
 
   // 1) Hydrate persisted projects & thread history from disk
@@ -302,7 +350,19 @@ export default function AiWorkbenchView({
         }
       }
       if (!cancelled) {
-        const parsed = parsePersistedWorkbenchState(raw);
+        let parsed = parsePersistedWorkbenchState(raw);
+        // One-time migration: if an older bloated state file (> 2 MB) was loaded, compact BOTH
+        // in-memory state and on-disk snapshot so RAM & subsequent I/O stay tiny and fast.
+        if (raw && raw.length > 2 * 1024 * 1024) {
+          const compactedThreads = parsed.threads.map(compactThreadForPersistence);
+          parsed = { ...parsed, threads: compactedThreads };
+          if (desktopSupported) {
+            const compacted = serializeWorkbenchStateForDisk(parsed);
+            if (compacted.length < raw.length * 0.85) {
+              void aiWbSaveState(compacted).catch(() => {});
+            }
+          }
+        }
         setState(parsed);
         if (parsed.splitRoot) {
           setSplitRoot(parsed.splitRoot);
@@ -365,7 +425,12 @@ export default function AiWorkbenchView({
     };
   }, [desktopSupported]);
 
-  // 2) Debounced atomic persistence (includes split panes & floating windows!)
+  const hasAnyStreaming = useMemo(
+    () => Object.values(runtimeMap).some((rt) => Boolean(rt?.streaming)),
+    [runtimeMap]
+  );
+
+  // 2) Debounced atomic persistence (deferred while streaming so token pauses never stall the main thread)
   useEffect(() => {
     if (!hydrated) return;
     if (skipNextAutosaveRef.current) {
@@ -374,27 +439,33 @@ export default function AiWorkbenchView({
     }
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
+    const delayMs = hasAnyStreaming ? 10_000 : 650;
     saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
       const fullState: AiWorkbenchPersistedState = {
-        ...state,
-        splitRoot,
-        focusedPaneId,
-        floatingChats,
+        ...stateRef.current,
+        splitRoot: splitRootRef.current,
+        focusedPaneId: focusedPaneIdRef.current,
+        floatingChats: floatingChatsRef.current,
         inspectorFloating,
         inspectorFloatRect,
       };
       const payload = serializeWorkbenchStateForDisk(fullState);
-      try {
-        localStorage.setItem(LOCAL_STORAGE_FALLBACK_KEY, payload);
-      } catch {
-        // ignore quota errors
+      if (!desktopSupported) {
+        try {
+          localStorage.setItem(LOCAL_STORAGE_FALLBACK_KEY, payload);
+        } catch {
+          // ignore quota errors
+        }
       }
       void aiWbSaveState(payload).catch(() => {});
-    }, 350);
+    }, delayMs);
     return () => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
       }
     };
   }, [
@@ -405,6 +476,8 @@ export default function AiWorkbenchView({
     inspectorFloating,
     inspectorFloatRect,
     hydrated,
+    hasAnyStreaming,
+    desktopSupported,
   ]);
 
   // Reconcile backend live session status (streaming progress, active turn snapshot & pending permissions)
@@ -734,6 +807,34 @@ export default function AiWorkbenchView({
     };
   }, [desktopSupported, draggingTab]);
 
+  const refreshCliQuota = useCallback(
+    async (remote?: RemoteSshConfig | null, force = false) => {
+      if (!desktopSupported) return;
+      const key = buildRemoteSshKey(remote);
+      const now = Date.now();
+      if (!force && now - (lastQuotaFetchAtRef.current[key] ?? 0) < 20_000) {
+        return;
+      }
+      if (quotaInFlightRef.current.has(key)) return;
+      quotaInFlightRef.current.add(key);
+      lastQuotaFetchAtRef.current[key] = now;
+      setCliQuotaLoadingKey(key);
+      try {
+        const snap = await aiWbCliQuota(
+          stateRef.current.prefs.customAcpBinary,
+          remote ?? null
+        );
+        setCliQuotaByKey((prev) => ({ ...prev, [key]: snap }));
+      } catch {
+        // ignore transient quota lookup errors
+      } finally {
+        quotaInFlightRef.current.delete(key);
+        setCliQuotaLoadingKey((cur) => (cur === key ? null : cur));
+      }
+    },
+    [desktopSupported]
+  );
+
   // 3) Refresh provider discovery whenever visible or custom binary changes
   useEffect(() => {
     if (!desktopSupported || !visible) return;
@@ -746,10 +847,95 @@ export default function AiWorkbenchView({
     };
   }, [desktopSupported, visible, state.prefs.customAcpBinary]);
 
-  // 4) Subscribe to concurrent multi-thread ACP streaming events
+  // 4) Subscribe to concurrent multi-thread ACP streaming events (coalesced at ~20fps)
   useEffect(() => {
     if (!desktopSupported) return;
     let unlisten: (() => void) | null = null;
+
+    const flushPendingStreamEvents = (onlyThreadId?: string) => {
+      if (!onlyThreadId && streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      const pendingMap = pendingStreamEventsByThreadRef.current;
+      const targetIds = onlyThreadId
+        ? pendingMap[onlyThreadId]?.length
+          ? [onlyThreadId]
+          : []
+        : Object.keys(pendingMap).filter((id) => pendingMap[id].length > 0);
+      if (targetIds.length === 0) return;
+
+      const batchByThread: Record<string, AcpEvent[]> = {};
+      let hasCompletedToolMutation = false;
+      for (const id of targetIds) {
+        const list = pendingMap[id];
+        if (!list || list.length === 0) continue;
+        batchByThread[id] = list;
+        delete pendingMap[id];
+        for (const item of list) {
+          if (
+            item.kind === "tool_call" &&
+            (item.status === "completed" || item.status === "done") &&
+            (item.tool_kind === "edit" || item.tool_kind === "execute" || item.diff)
+          ) {
+            hasCompletedToolMutation = true;
+          }
+        }
+      }
+
+      // Apply batch synchronously onto `stateRef.current` first so an immediate `prompt_finished`
+      // handler in the same tick always observes the complete tail chunks instead of stale state.
+      const baseState = stateRef.current;
+      let changed = false;
+      const nextThreads = baseState.threads.map((t) => {
+        const events = batchByThread[t.id];
+        if (!events || events.length === 0) return t;
+        const targetTurnId = resolveStreamingTargetTurnId(
+          t.turns,
+          activeTurnIdByThreadRef.current[t.id]
+        );
+        if (!targetTurnId) return t;
+        if (!activeTurnIdByThreadRef.current[t.id]) {
+          activeTurnIdByThreadRef.current[t.id] = targetTurnId;
+        }
+        const nextTurns = applyAcpEventBatchToTurns(t.turns, targetTurnId, events);
+        if (nextTurns === t.turns) return t;
+        changed = true;
+        return {
+          ...t,
+          turns: nextTurns,
+        };
+      });
+      if (changed) {
+        const nextState = { ...baseState, threads: nextThreads };
+        stateRef.current = nextState;
+        setState(nextState);
+      }
+
+      setRuntimeMap((prev) => {
+        let next = prev;
+        for (const id of targetIds) {
+          const cur = next[id] ?? { pendingPerms: [] };
+          if (!cur.streaming) {
+            if (next === prev) next = { ...prev };
+            next[id] = { ...cur, streaming: true };
+          }
+        }
+        return next;
+      });
+
+      if (hasCompletedToolMutation) {
+        setDiffRefreshNonce((n) => n + 1);
+      }
+    };
+
+    const scheduleStreamFlush = () => {
+      if (streamFlushTimerRef.current !== null) return;
+      streamFlushTimerRef.current = window.setTimeout(() => {
+        streamFlushTimerRef.current = null;
+        flushPendingStreamEvents();
+      }, 48);
+    };
 
     void onAiWorkbenchEvent(({ thread_id: tid, seq = 0, event: ev }) => {
       if (seq > 0) {
@@ -780,6 +966,7 @@ export default function AiWorkbenchView({
           },
         }));
       } else if (ev.kind === "prompt_finished") {
+        flushPendingStreamEvents(tid);
         if (seq > 0) {
           lastAppliedSeqByThreadRef.current[tid] = Math.max(
             lastAppliedSeqByThreadRef.current[tid] ?? 0,
@@ -787,6 +974,12 @@ export default function AiWorkbenchView({
           );
         }
         activeTurnIdByThreadRef.current[tid] = null;
+        setState((prev) => ({
+          ...prev,
+          threads: prev.threads.map((t) =>
+            t.id === tid ? { ...t, updatedAt: Date.now() } : t
+          ),
+        }));
         setRuntimeMap((prev) => ({
           ...prev,
           [tid]: {
@@ -797,6 +990,15 @@ export default function AiWorkbenchView({
           },
         }));
         setDiffRefreshNonce((n) => n + 1);
+        const finishedThread = stateRef.current.threads.find(
+          (t) => t.id === tid
+        );
+        const finishedProj = finishedThread
+          ? stateRef.current.projects.find(
+              (p) => p.id === finishedThread.projectId
+            )
+          : undefined;
+        void refreshCliQuota(finishedProj?.remote ?? null, true);
         if (!sendingPromptByThreadRef.current.has(tid)) {
           drainQueuedTaskRef.current(tid, {
             stopReason: ev.stop_reason,
@@ -814,43 +1016,13 @@ export default function AiWorkbenchView({
         if (seq > 0) {
           lastAppliedSeqByThreadRef.current[tid] = seq;
         }
-        setState((prev) => ({
-          ...prev,
-          threads: prev.threads.map((t) => {
-            if (t.id !== tid) return t;
-            const targetTurnId = resolveStreamingTargetTurnId(
-              t.turns,
-              activeTurnIdByThreadRef.current[tid]
-            );
-            if (!targetTurnId) return t;
-            if (!activeTurnIdByThreadRef.current[tid]) {
-              activeTurnIdByThreadRef.current[tid] = targetTurnId;
-            }
-            return {
-              ...t,
-              turns: applyAcpEventToTurns(t.turns, targetTurnId, ev),
-              updatedAt: Date.now(),
-            };
-          }),
-        }));
-        setRuntimeMap((prev) => {
-          const cur = prev[tid] ?? { pendingPerms: [] };
-          if (cur.streaming) return prev;
-          return {
-            ...prev,
-            [tid]: {
-              ...cur,
-              streaming: true,
-            },
-          };
-        });
-        if (
-          ev.kind === "tool_call" &&
-          (ev.status === "completed" || ev.status === "done") &&
-          (ev.tool_kind === "edit" || ev.tool_kind === "execute" || ev.diff)
-        ) {
-          setDiffRefreshNonce((n) => n + 1);
+        const queue = pendingStreamEventsByThreadRef.current[tid];
+        if (queue) {
+          queue.push(ev);
+        } else {
+          pendingStreamEventsByThreadRef.current[tid] = [ev];
         }
+        scheduleStreamFlush();
       } else if (ev.kind === "permission_request") {
         setRuntimeMap((prev) => {
           const cur = prev[tid] ?? { pendingPerms: [] };
@@ -964,9 +1136,13 @@ export default function AiWorkbenchView({
     });
 
     return () => {
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
       if (unlisten) unlisten();
     };
-  }, [desktopSupported]);
+  }, [desktopSupported, refreshCliQuota]);
 
   // 5) Resizable outer sidebar/inspector & inner split tree dividers
   useEffect(() => {
@@ -1013,6 +1189,18 @@ export default function AiWorkbenchView({
     [state.projects, state.activeProjectId]
   );
 
+  const activeRemoteKey = buildRemoteSshKey(activeProject?.remote);
+  useEffect(() => {
+    if (!desktopSupported || !visible) return;
+    void refreshCliQuota(activeProject?.remote ?? null, false);
+  }, [
+    desktopSupported,
+    visible,
+    activeRemoteKey,
+    state.prefs.customAcpBinary,
+    refreshCliQuota,
+  ]);
+
   const activeThread = useMemo(
     () => state.threads.find((t) => t.id === state.activeThreadId) ?? null,
     [state.threads, state.activeThreadId]
@@ -1020,10 +1208,25 @@ export default function AiWorkbenchView({
 
   const effectiveCwd = activeThread?.worktree?.path ?? activeProject?.path ?? null;
 
-  const activeToolCalls = useMemo(
-    () => collectThreadToolCalls(activeThread?.turns ?? []),
-    [activeThread?.turns]
-  );
+  const prevActiveToolCallsRef = useRef<{
+    threadId: string | null;
+    list: ReturnType<typeof collectThreadToolCalls>;
+  }>({ threadId: null, list: [] });
+
+  const activeToolCalls = useMemo(() => {
+    const tid = activeThread?.id ?? null;
+    const next = collectThreadToolCalls(activeThread?.turns ?? []);
+    const prev = prevActiveToolCallsRef.current;
+    if (
+      prev.threadId === tid &&
+      prev.list.length === next.length &&
+      next.every((item, idx) => item === prev.list[idx])
+    ) {
+      return prev.list;
+    }
+    prevActiveToolCallsRef.current = { threadId: tid, list: next };
+    return next;
+  }, [activeThread?.id, activeThread?.turns]);
 
   const focusThreadGlobally = useCallback((threadId: string | null) => {
     if (!threadId) return;
@@ -1049,7 +1252,7 @@ export default function AiWorkbenchView({
       if (!normalized) return;
 
       const existing = stateRef.current.projects.find(
-        (p) => p.path === normalized
+        (p) => !p.remote && p.path === normalized
       );
       if (existing) {
         const existingThread = stateRef.current.threads.find(
@@ -1120,6 +1323,145 @@ export default function AiWorkbenchView({
       onShowToast(`已添加项目工作区：${newProject.name}`);
     },
     [desktopSupported, focusedPaneId, onShowToast]
+  );
+
+  const [remoteModalState, setRemoteModalState] = useState<{
+    open: boolean;
+    folderId: string | null;
+    editingProject: AiProject | null;
+  }>({ open: false, folderId: null, editingProject: null });
+
+  const handleOpenAddRemoteProject = useCallback(
+    (folderId: string | null = null) => {
+      if (!desktopSupported) {
+        onShowToast("AI 工作台需要在桌面端 Tauri 应用中使用");
+        return;
+      }
+      setRemoteModalState({ open: true, folderId, editingProject: null });
+    },
+    [desktopSupported, onShowToast]
+  );
+
+  const handleOpenEditRemoteProject = useCallback(
+    (project: AiProject) => {
+      if (!desktopSupported) return;
+      setRemoteModalState({
+        open: true,
+        folderId: project.folderId ?? null,
+        editingProject: project,
+      });
+    },
+    [desktopSupported]
+  );
+
+  const handleConfirmRemoteProject = useCallback(
+    (payload: {
+      name: string;
+      path: string;
+      remote: RemoteSshConfig;
+      info: WorkspaceInfo;
+      folderId: string | null;
+      editingProjectId?: string;
+    }) => {
+      const normalizedPath = payload.path.trim().replace(/\/+$/, "") || "/";
+      if (payload.editingProjectId) {
+        const affectedThreads = stateRef.current.threads.filter(
+          (t) => t.projectId === payload.editingProjectId
+        );
+        for (const t of affectedThreads) {
+          void aiWbDisconnectThread(t.id);
+        }
+        setState((prev) => ({
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === payload.editingProjectId
+              ? {
+                  ...p,
+                  name: payload.name,
+                  path: normalizedPath,
+                  remote: payload.remote,
+                  isGitRepo: payload.info.is_git_repo,
+                  branch: payload.info.branch,
+                }
+              : p
+          ),
+        }));
+        setDiffRefreshNonce((n) => n + 1);
+        onShowToast(`已更新 SSH 远程项目：${payload.name}`);
+        return;
+      }
+
+      const existing = stateRef.current.projects.find(
+        (p) =>
+          p.path === normalizedPath &&
+          areRemoteSshConfigsEqual(p.remote, payload.remote)
+      );
+      if (existing) {
+        const existingThread = stateRef.current.threads.find(
+          (t) => t.projectId === existing.id
+        );
+        setState((prev) => ({
+          ...prev,
+          projects:
+            payload.folderId !== null
+              ? prev.projects.map((p) =>
+                  p.id === existing.id
+                    ? { ...p, folderId: payload.folderId }
+                    : p
+                )
+              : prev.projects,
+          activeProjectId: existing.id,
+          activeThreadId: existingThread?.id ?? prev.activeThreadId,
+        }));
+        if (existingThread) {
+          setSplitRoot((prev) =>
+            setPaneThreadInTree(prev, focusedPaneId, existingThread.id)
+          );
+        }
+        onShowToast(`已切换到远程项目：${existing.name}`);
+        return;
+      }
+
+      const projectId = makeId("proj");
+      const threadId = makeId("thr");
+      const now = Date.now();
+      const newProject: AiProject = {
+        id: projectId,
+        name: payload.name,
+        path: normalizedPath,
+        remote: payload.remote,
+        folderId: payload.folderId,
+        isGitRepo: payload.info.is_git_repo,
+        branch: payload.info.branch,
+        collapsed: false,
+        addedAt: now,
+      };
+      const initialThread: AiThread = {
+        id: threadId,
+        projectId,
+        title: "新对话",
+        provider: stateRef.current.prefs.defaultProvider,
+        sandbox: stateRef.current.prefs.defaultSandbox,
+        autoApprove: stateRef.current.prefs.defaultAutoApprove,
+        worktree: null,
+        turns: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        projects: [newProject, ...prev.projects],
+        threads: [initialThread, ...prev.threads],
+        activeProjectId: projectId,
+        activeThreadId: threadId,
+      }));
+      setSplitRoot((prev) =>
+        setPaneThreadInTree(prev, focusedPaneId, threadId)
+      );
+      onShowToast(`已连接 SSH 远程项目：${newProject.name}`);
+    },
+    [focusedPaneId, onShowToast]
   );
 
   const handleAddProject = useCallback(
@@ -1232,6 +1574,7 @@ export default function AiWorkbenchView({
             repoPath: proj.path,
             threadId,
             branchHint: "task",
+            remote: proj.remote ?? null,
           });
           worktreeInfo = {
             path: wt.worktree_path,
@@ -1445,25 +1788,30 @@ export default function AiWorkbenchView({
         setFocusedPaneId(nextFocusedPaneId);
       }
 
-      // 3) On desktop Tauri, immediately persist state and open/focus an independent native OS window
+      // 3) On desktop Tauri, immediately open/bind the prewarmed floating window with an in-memory
+      //    bootstrap snapshot (<50ms, zero disk wait!) while persisting state asynchronously in parallel.
       if (desktopSupported) {
         const th = stateRef.current.threads.find((t) => t.id === threadId);
-        void flushFullStateNow({
-          nextFloatingChats: nextFloats,
-          nextSplitRoot,
-          nextFocusedPaneId,
-        }).then(() =>
-          aiWbOpenFloatingWindow({
-            winId: targetWin.id,
-            title: th?.title ?? "悬浮对话",
-            width: targetWin.width,
-            height: targetWin.height,
-            alwaysOnTop: false,
-          })
+        const bootstrapJson = buildFloatingBootstrapJson(
+          stateRef.current,
+          nextFloats,
+          targetWin
         );
+        void aiWbOpenFloatingWindow({
+          winId: targetWin.id,
+          title: th?.title ?? "悬浮对话",
+          width: targetWin.width,
+          height: targetWin.height,
+          alwaysOnTop: false,
+          bootstrapJson,
+        }).catch(() => {});
+        void aiWbPatchState({
+          floatingChats: nextFloats,
+          ...(th ? { upsertThread: compactThreadForPersistence(th) } : {}),
+        }).catch(() => {});
       }
     },
-    [desktopSupported, flushFullStateNow, focusThreadGlobally]
+    [desktopSupported, focusThreadGlobally]
   );
 
   const forkThreadInSplit = useCallback(
@@ -1591,6 +1939,7 @@ export default function AiWorkbenchView({
           worktreePath: target.worktree.path,
           deleteBranch: false,
           branchName: target.worktree.branch,
+          remote: proj.remote ?? null,
         }).catch(() => {});
       }
     }
@@ -1717,6 +2066,7 @@ export default function AiWorkbenchView({
       if (
         existing?.connected &&
         existing.cwd === cwd &&
+        areRemoteSshConfigsEqual(existing.remote, project.remote) &&
         existing.sandbox === thread.sandbox &&
         existing.provider === thread.provider &&
         (effectiveAutoApprove || !existing.auto_approve)
@@ -1747,6 +2097,7 @@ export default function AiWorkbenchView({
             customBinary: stateRef.current.prefs.customAcpBinary,
             sandbox: thread.sandbox,
             autoApprove: effectiveAutoApprove,
+            remote: project.remote ?? null,
           });
           if (
             !effectiveAutoApprove &&
@@ -1827,9 +2178,9 @@ export default function AiWorkbenchView({
     }
   }, [hydrated, desktopSupported, visible, visiblePaneThreadIdsKey, applyLiveThreadStatus]);
 
-  // Auto-connect CLI on initialization & whenever switching to a visible thread
-  useEffect(() => {
-    if (!hydrated || !desktopSupported) return;
+  // Auto-connect CLI on initialization & whenever visible thread connection config actually changes
+  const autoConnectSignature = useMemo(() => {
+    if (!hydrated || !desktopSupported) return "";
     const candidateIds: string[] = [];
     for (const leaf of leafPanes) {
       if (leaf.threadId && !candidateIds.includes(leaf.threadId)) {
@@ -1839,35 +2190,25 @@ export default function AiWorkbenchView({
     if (candidateIds.length === 0 && state.activeThreadId) {
       candidateIds.push(state.activeThreadId);
     }
-
+    const keys: string[] = [];
     for (const tid of candidateIds) {
-      if (manuallyDisconnectedRef.current.has(tid)) continue;
       const thread = state.threads.find((t) => t.id === tid);
       if (!thread) continue;
-      if (
-        !isProviderAutoConnectable(
-          thread.provider,
-          state.prefs.customAcpBinary
-        )
-      ) {
-        continue;
-      }
       const project = state.projects.find((p) => p.id === thread.projectId);
       if (!project) continue;
       const cwd = thread.worktree?.path ?? project.path;
       if (!cwd) continue;
-
-      const key = buildThreadAutoConnectKey(
-        thread,
-        cwd,
-        state.prefs.defaultAutoApprove,
-        state.prefs.customAcpBinary
+      keys.push(
+        buildThreadAutoConnectKey(
+          thread,
+          cwd,
+          state.prefs.defaultAutoApprove,
+          state.prefs.customAcpBinary,
+          project.remote
+        )
       );
-      if (autoConnectAttemptedRef.current.has(key)) continue;
-      autoConnectAttemptedRef.current.add(key);
-
-      void ensureThreadConnected(thread, project);
     }
+    return keys.join(";;");
   }, [
     hydrated,
     desktopSupported,
@@ -1877,8 +2218,52 @@ export default function AiWorkbenchView({
     state.projects,
     state.prefs.defaultAutoApprove,
     state.prefs.customAcpBinary,
-    ensureThreadConnected,
   ]);
+
+  useEffect(() => {
+    if (!hydrated || !desktopSupported || !autoConnectSignature) return;
+    const candidateIds: string[] = [];
+    for (const leaf of leafPanes) {
+      if (leaf.threadId && !candidateIds.includes(leaf.threadId)) {
+        candidateIds.push(leaf.threadId);
+      }
+    }
+    if (candidateIds.length === 0 && stateRef.current.activeThreadId) {
+      candidateIds.push(stateRef.current.activeThreadId);
+    }
+
+    for (const tid of candidateIds) {
+      if (manuallyDisconnectedRef.current.has(tid)) continue;
+      const thread = stateRef.current.threads.find((t) => t.id === tid);
+      if (!thread) continue;
+      if (
+        !isProviderAutoConnectable(
+          thread.provider,
+          stateRef.current.prefs.customAcpBinary
+        )
+      ) {
+        continue;
+      }
+      const project = stateRef.current.projects.find(
+        (p) => p.id === thread.projectId
+      );
+      if (!project) continue;
+      const cwd = thread.worktree?.path ?? project.path;
+      if (!cwd) continue;
+
+      const key = buildThreadAutoConnectKey(
+        thread,
+        cwd,
+        stateRef.current.prefs.defaultAutoApprove,
+        stateRef.current.prefs.customAcpBinary,
+        project.remote
+      );
+      if (autoConnectAttemptedRef.current.has(key)) continue;
+      autoConnectAttemptedRef.current.add(key);
+
+      void ensureThreadConnected(thread, project);
+    }
+  }, [hydrated, desktopSupported, autoConnectSignature, ensureThreadConnected]);
 
   const handleConnectThread = useCallback(
     (threadId: string) => {
@@ -2044,7 +2429,8 @@ export default function AiWorkbenchView({
             const content = await aiWbReadContextFile(
               cwd,
               att.relPath,
-              48 * 1024
+              48 * 1024,
+              project.remote
             );
             hydratedAttachments.push({ ...att, content });
           } catch {
@@ -2138,7 +2524,16 @@ export default function AiWorkbenchView({
 
       stateRef.current = nextStateBeforeSend;
       setState(nextStateBeforeSend);
-      await flushFullStateNow({ nextState: nextStateBeforeSend }).catch(() => {});
+      // Persist only the single updated thread asynchronously without blocking CLI dispatch
+      if (desktopSupported) {
+        void aiWbPatchState({
+          upsertThread: compactThreadForPersistence(updatedBeforeSend),
+        }).catch(() => {});
+      } else {
+        void flushFullStateNow({ nextState: nextStateBeforeSend }).catch(
+          () => {}
+        );
+      }
 
       setRuntimeMap((prev) => ({
         ...prev,
@@ -2330,7 +2725,8 @@ export default function AiWorkbenchView({
             nextThread,
             cwd,
             isFullAuto,
-            stateRef.current.prefs.customAcpBinary
+            stateRef.current.prefs.customAcpBinary,
+            project.remote
           )
         );
       }
@@ -2845,13 +3241,22 @@ export default function AiWorkbenchView({
               : undefined
           }
           onAddProject={() => void handleAddProject()}
+          onAddRemoteProject={() => handleOpenAddRemoteProject(null)}
         />
 
         {project && thread && (
           <WorkbenchComposer
             cwd={cwd}
+            remote={project.remote}
             status={rt.status ?? null}
             usage={thread.usage ?? null}
+            cliQuota={cliQuotaByKey[buildRemoteSshKey(project.remote)] ?? null}
+            cliQuotaLoading={
+              cliQuotaLoadingKey === buildRemoteSshKey(project.remote)
+            }
+            onRefreshCliQuota={() =>
+              void refreshCliQuota(project.remote ?? null, true)
+            }
             streaming={Boolean(rt.streaming)}
             connecting={Boolean(rt.connecting)}
             sandbox={thread.sandbox}
@@ -3068,12 +3473,27 @@ export default function AiWorkbenchView({
     return out;
   }, [runtimeMap]);
 
+  const activeModelName = useMemo(() => {
+    if (!activeThread) return null;
+    const st = runtimeMap[activeThread.id]?.status;
+    const modelCfg = st?.config_options.find(
+      (c) => c.category === "model" || c.id === "model"
+    );
+    if (!modelCfg) return null;
+    return (
+      modelCfg.options.find((o) => o.value === modelCfg.current_value)?.name ??
+      modelCfg.current_value ??
+      null
+    );
+  }, [activeThread, runtimeMap]);
+
   const inspectorNode = (
     <WorkbenchInspector
       repoPath={activeProject?.path ?? null}
       cwd={effectiveCwd}
+      remote={activeProject?.remote}
       worktree={activeThread?.worktree}
-      memories={activeProject?.memories ?? []}
+      memories={activeProject?.memories ?? EMPTY_MEMORIES}
       toolCalls={activeToolCalls}
       refreshNonce={diffRefreshNonce}
       onAddMemory={(c) =>
@@ -3133,8 +3553,16 @@ export default function AiWorkbenchView({
           providers={providers}
           defaultProvider={state.prefs.defaultProvider}
           customAcpBinary={state.prefs.customAcpBinary}
+          cliQuota={cliQuotaByKey[activeRemoteKey] ?? null}
+          cliQuotaLoading={cliQuotaLoadingKey === activeRemoteKey}
+          activeModelName={activeModelName}
+          onRefreshCliQuota={() =>
+            void refreshCliQuota(activeProject?.remote ?? null, true)
+          }
           threadRuntime={sidebarRuntimeSummary}
           onAddProject={(fid) => void handleAddProject(fid ?? null)}
+          onAddRemoteProject={(fid) => handleOpenAddRemoteProject(fid ?? null)}
+          onEditRemoteProject={handleOpenEditRemoteProject}
           onCreateFolder={handleCreateFolder}
           onRenameFolder={(fid, name) =>
             setState((prev) => ({
@@ -3178,7 +3606,7 @@ export default function AiWorkbenchView({
           }
           onSelectThread={handleSelectThread}
           onOpenThreadInSplitRight={(_pid, tid) =>
-            openThreadInSplit(focusedPaneId, "horizontal", tid)
+            openThreadInSplit(focusedPaneIdRef.current, "horizontal", tid)
           }
           onOpenThreadFloating={(_pid, tid) => openThreadFloating(tid)}
           onRenameThread={(tid, title) =>
@@ -3541,6 +3969,17 @@ export default function AiWorkbenchView({
 
       {/* Right-Click Context Menu for Split / Float / Close */}
       <ContextMenu menu={paneCtxMenu} onClose={() => setPaneCtxMenu(null)} />
+
+      {/* Add / Edit SSH Remote Linux Project Modal */}
+      <RemoteProjectModal
+        open={remoteModalState.open}
+        folderId={remoteModalState.folderId}
+        initialProject={remoteModalState.editingProject}
+        onClose={() =>
+          setRemoteModalState({ open: false, folderId: null, editingProject: null })
+        }
+        onConfirm={handleConfirmRemoteProject}
+      />
     </div>
   );
 }

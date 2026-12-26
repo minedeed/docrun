@@ -726,7 +726,7 @@ export default function App() {
           const parsed = parsePersistedWorkbenchState(raw);
           const picked = pickStartupPrewarmThread(parsed);
           if (!picked || cancelled) return;
-          const { thread, cwd } = picked;
+          const { thread, project, cwd } = picked;
           const effectiveAutoApprove =
             thread.autoApprove ?? parsed.prefs.defaultAutoApprove;
           const st = await aiWbConnectThread({
@@ -736,6 +736,7 @@ export default function App() {
             customBinary: parsed.prefs.customAcpBinary,
             sandbox: thread.sandbox,
             autoApprove: effectiveAutoApprove,
+            remote: project.remote ?? null,
           });
           if (
             !cancelled &&
