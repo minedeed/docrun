@@ -88,11 +88,10 @@ jobs:
           restore-keys: |
             gradle-android-
 
-      - name: Install frontend dependencies & build web bundle
+      - name: Install frontend dependencies & typecheck
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
-          pnpm build
 
       - name: Decode permanent Android Release Keystore (if configured)
         env:
