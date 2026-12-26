@@ -15,6 +15,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { generateQrMatrix } from "../lib/qrcode";
+import RemoteLinkPanel from "./RemoteLinkPanel";
 import {
   acpRegisterDocrunMcp,
   companionGetStatus,
@@ -32,16 +33,22 @@ interface CompanionModalProps {
   open: boolean;
   onClose: () => void;
   onCompanionChanged: () => void;
+  initialPairUri?: string | null;
+  onConsumeInitialPairUri?: () => void;
+  onOpenRemoteAiWorkbench?: () => void;
 }
 
 export default function CompanionModal({
   open,
   onClose,
   onCompanionChanged,
+  initialPairUri,
+  onConsumeInitialPairUri,
+  onOpenRemoteAiWorkbench,
 }: CompanionModalProps) {
   const isDesktop = isTauriRuntime();
-  const [tab, setTab] = useState<"host" | "client" | "sync">(
-    isDesktop ? "host" : "client"
+  const [tab, setTab] = useState<"remote" | "host" | "client" | "sync">(
+    "remote"
   );
 
   // Desktop Host state
@@ -62,6 +69,9 @@ export default function CompanionModal({
 
   useEffect(() => {
     if (!open) return;
+    if (initialPairUri) {
+      setTab("remote");
+    }
     const saved = getCompanionClientConfig();
     if (saved) {
       setClientUrl(saved.url);
@@ -157,48 +167,60 @@ export default function CompanionModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex flex-col gap-2.5 border-b border-slate-800 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-3.5">
+        <div className="flex flex-col gap-2.5 border-b border-slate-800 px-4 py-3 sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-2">
             <Wifi className="h-4 w-4 shrink-0 text-sky-400" />
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="whitespace-nowrap text-sm font-semibold text-slate-100">
               跨端协同：桌面伴侣与同步
             </h3>
           </div>
-          <div className="grid grid-cols-3 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5 text-[11px] sm:flex">
+          <div className="grid grid-cols-4 gap-0.5 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
             <button
               type="button"
-              onClick={() => setTab("host")}
-              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
-                tab === "host"
-                  ? "bg-sky-500/20 text-sky-300"
+              onClick={() => setTab("remote")}
+              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1.5 transition sm:px-2.5 ${
+                tab === "remote"
+                  ? "bg-sky-500/20 font-medium text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <Laptop className="h-3 w-3" />
-              <span>桌面宿主</span>
+              <Link2 className="h-3 w-3 shrink-0" />
+              <span>5G 联机</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("host")}
+              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1.5 transition sm:px-2.5 ${
+                tab === "host"
+                  ? "bg-sky-500/20 font-medium text-sky-300"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Laptop className="h-3 w-3 shrink-0" />
+              <span>局域网宿主</span>
             </button>
             <button
               type="button"
               onClick={() => setTab("client")}
-              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
+              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1.5 transition sm:px-2.5 ${
                 tab === "client"
-                  ? "bg-sky-500/20 text-sky-300"
+                  ? "bg-sky-500/20 font-medium text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <Smartphone className="h-3 w-3" />
-              <span>移动连接</span>
+              <Smartphone className="h-3 w-3 shrink-0" />
+              <span>局域网连接</span>
             </button>
             <button
               type="button"
               onClick={() => setTab("sync")}
-              className={`flex items-center justify-center gap-1 rounded-md px-2 py-1.5 transition sm:px-2.5 sm:py-1 ${
+              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1.5 transition sm:px-2.5 ${
                 tab === "sync"
-                  ? "bg-sky-500/20 text-sky-300"
+                  ? "bg-sky-500/20 font-medium text-sky-300"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="h-3 w-3 shrink-0" />
               <span>跨端同步</span>
             </button>
           </div>
@@ -206,7 +228,14 @@ export default function CompanionModal({
 
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs text-slate-300 sm:p-5">
-          {tab === "host" ? (
+          {tab === "remote" ? (
+            <RemoteLinkPanel
+              initialPairUri={initialPairUri}
+              onConsumeInitialPairUri={onConsumeInitialPairUri}
+              onOpenRemoteAiWorkbench={onOpenRemoteAiWorkbench}
+              onCloseModal={onClose}
+            />
+          ) : tab === "host" ? (
             <div className="space-y-4">
               <p className="leading-relaxed text-slate-400">
                 开启后，同一 Wi-Fi 下的手机/平板 DocRun 客户端可凭随机令牌安全连回本机，直接复用本机的{" "}

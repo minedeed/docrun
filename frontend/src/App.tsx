@@ -69,6 +69,9 @@ const AiAssistantModal = lazy(() => import("./components/AiAssistantModal"));
 const AiWorkbenchView = lazy(
   () => import("./components/ai-workbench/AiWorkbenchView")
 );
+const MobileRemoteWorkbench = lazy(
+  () => import("./components/ai-workbench/MobileRemoteWorkbench")
+);
 const CalendarStatsModal = lazy(() => import("./components/CalendarStatsModal"));
 const FlashcardsModal = lazy(() => import("./components/FlashcardsModal"));
 const CompanionModal = lazy(() => import("./components/CompanionModal"));
@@ -143,9 +146,18 @@ import {
   listenVaultChanged,
   onAndroidIntent,
   onFloatingDragState,
+  onRemoteLinkClientStatus,
+  onRemoteLinkHostStatus,
+  onRemoteLinkPairRequest,
   onTrayOpenAi,
   openDefaultVault,
+  remoteLinkClientStatus,
+  remoteLinkHostRespondApproval,
+  remoteLinkHostStatus,
   type FloatingDragPayload,
+  type PendingPairApproval,
+  type RemoteClientStatus,
+  type RemoteHostStatus,
   openExternalUrl,
   pickAndImportBookToShelf,
   pickAndOpenVault,
@@ -162,6 +174,7 @@ import {
   rssRefreshFeed,
   rssSubscribe,
   rssUnsubscribe,
+  saveVaultAttachmentFromPath,
   setAndroidImmersiveFullscreen,
   vaultBaiduSync,
   vaultCreateBackup,
@@ -190,6 +203,7 @@ import {
   type SyncConflictPair,
   type TagSummary,
   type UnifiedHighlightItem,
+  type VaultAttachmentMeta,
   type WebDavConfig,
 } from "./lib/ipc";
 import { extractOutline } from "./lib/markdown";
@@ -648,6 +662,14 @@ export default function App() {
   const [modal, setModal] = useState<"shortcuts" | "about" | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [companionOpen, setCompanionOpen] = useState(false);
+  const [pendingPairUri, setPendingPairUri] = useState<string | null>(null);
+  const [remoteHostStatus, setRemoteHostStatus] =
+    useState<RemoteHostStatus | null>(null);
+  const [remoteClientStatus, setRemoteClientStatus] =
+    useState<RemoteClientStatus | null>(null);
+  const [remotePairAlert, setRemotePairAlert] =
+    useState<PendingPairApproval | null>(null);
+  const [remoteWorkbenchOpen, setRemoteWorkbenchOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<
@@ -804,6 +826,93 @@ export default function App() {
 
   // Phone / narrow-tablet layout (< lg) where the bottom tab bar drives navigation.
   const isCompactLayout = useIsCompactLayout();
+  // In compact/mobile layout, the desktop sidebar switcher is hidden because the bottom
+  // nav bar provides dedicated 书架 / RSS tabs, so the 文件 tab must always render the file tree.
+  const effectiveSidebarTab = isCompactLayout ? "files" : sidebarTab;
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+
+  // Detect mobile soft keyboard across Android native IME resize (`adjustResize`),
+  // iOS/browser `visualViewport`, and direct focus inside the Markdown editor.
+  useEffect(() => {
+    if (!isCompactLayout) {
+      setMobileKeyboardOpen(false);
+      return;
+    }
+    let baselineHeight = Math.max(
+      window.innerHeight,
+      window.visualViewport?.height ?? 0
+    );
+    let lastWidth = window.innerWidth;
+
+    const isEditorElementFocused = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      return Boolean(
+        el.closest(".ProseMirror") ||
+          el.closest(".cm-content") ||
+          el.getAttribute("contenteditable") === "true"
+      );
+    };
+
+    const recompute = () => {
+      const curW = window.innerWidth;
+      const curH = window.visualViewport?.height ?? window.innerHeight;
+      if (Math.abs(curW - lastWidth) > 80) {
+        // Orientation changed -> reset baseline
+        lastWidth = curW;
+        baselineHeight = Math.max(window.innerHeight, curH);
+      } else if (curH > baselineHeight) {
+        baselineHeight = curH;
+      }
+      const shrunkByIme =
+        baselineHeight - curH > 130 || window.innerHeight - curH > 120;
+      setMobileKeyboardOpen(shrunkByIme || isEditorElementFocused());
+    };
+
+    const onFocusIn = () => window.setTimeout(recompute, 20);
+    const onFocusOut = () => window.setTimeout(recompute, 80);
+
+    window.addEventListener("resize", recompute);
+    window.visualViewport?.addEventListener("resize", recompute);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    return () => {
+      window.removeEventListener("resize", recompute);
+      window.visualViewport?.removeEventListener("resize", recompute);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    };
+  }, [isCompactLayout]);
+
+  // Subscribe to global 5G Remote Link host/client status & pairing approval requests
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    void remoteLinkHostStatus()
+      .then((st) => {
+        if (active && st) setRemoteHostStatus(st);
+      })
+      .catch(() => {});
+    void remoteLinkClientStatus()
+      .then((st) => {
+        if (active && st) setRemoteClientStatus(st);
+      })
+      .catch(() => {});
+    void onRemoteLinkHostStatus((st) => {
+      if (active) setRemoteHostStatus(st);
+    }).then((u) => unsubs.push(u));
+    void onRemoteLinkClientStatus((st) => {
+      if (active) setRemoteClientStatus(st);
+    }).then((u) => unsubs.push(u));
+    void onRemoteLinkPairRequest((req) => {
+      if (active) setRemotePairAlert(req);
+    }).then((u) => unsubs.push(u));
+    return () => {
+      active = false;
+      for (const u of unsubs) u();
+    };
+  }, []);
 
   // Android system back gesture / button -> close the topmost in-app layer first.
   const backendPlatform = status?.sandbox?.platform;
@@ -816,6 +925,7 @@ export default function App() {
     modal !== null ||
     paletteOpen ||
     companionOpen ||
+    remoteWorkbenchOpen ||
     graphOpen ||
     settingsOpen ||
     templatesOpen ||
@@ -838,6 +948,7 @@ export default function App() {
       setModal(null);
       setPaletteOpen(false);
       setCompanionOpen(false);
+      setRemoteWorkbenchOpen(false);
       setGraphOpen(false);
       setSettingsOpen(false);
       setTemplatesOpen(false);
@@ -1623,6 +1734,28 @@ export default function App() {
   }, [refreshKnowledgeMeta, setVault]);
 
   // Handle Android "Open with DocRun" (ACTION_VIEW) and "Share to DocRun" (ACTION_SEND)
+  const handleOpenPdfAttachment = useCallback(
+    async (meta: VaultAttachmentMeta) => {
+      if (!meta.exists || !meta.abs_path) {
+        showToast("PDF 附件文件不存在");
+        return;
+      }
+      try {
+        setShowReader(true);
+        setMobileTab("books");
+        const book = await ebookImportFile(meta.abs_path);
+        setReaderJumpTarget({
+          importedBook: book,
+          nonce: Date.now(),
+        });
+        showToast(`已在内置阅读器中打开《${book.title}》`);
+      } catch (err) {
+        showToast(`打开 PDF 失败：${String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
   const handleAndroidIncomingIntent = useCallback(
     async (incoming: AndroidIncomingIntent) => {
       try {
@@ -1703,6 +1836,54 @@ export default function App() {
           await loadNote(targetRel);
           setMobileTab("editor");
           showToast(`已保存分享内容到：${safeTitle}`);
+          return;
+        }
+
+        if (incoming.type === "remote_pair" && incoming.url) {
+          setPendingPairUri(incoming.url);
+          setCompanionOpen(true);
+          showToast("检测到远程配对二维码，已打开联机面板");
+          return;
+        }
+
+        if (incoming.type === "share_images" && incoming.items?.length) {
+          const imageLines: string[] = [];
+          for (const item of incoming.items) {
+            const srcPath = item.stdCachePath || item.cachePath;
+            if (!srcPath) continue;
+            const saved = await saveVaultAttachmentFromPath(
+              srcPath,
+              item.fileName
+            );
+            imageLines.push(`![${saved.file_name}](${saved.rel_path})`);
+          }
+          if (imageLines.length === 0) return;
+          const block = imageLines.join("\n\n");
+          const curPath = useDocRunStore.getState().activeNotePath;
+          if (curPath) {
+            const existing = await readVaultNote(curPath).catch(() => "");
+            const sep = existing.endsWith("\n") ? "\n" : "\n\n";
+            const nextMd = `${existing}${sep}${block}\n`;
+            await writeVaultNote(curPath, nextMd);
+            setMarkdown(nextMd);
+            setEditorSeedMarkdown(nextMd);
+            setMobileTab("editor");
+            showToast(`已将 ${imageLines.length} 张分享图片插入当前笔记`);
+            return;
+          }
+          const stamp = new Date()
+            .toISOString()
+            .replace(/[-:T]/g, "")
+            .slice(0, 14);
+          const heading = `图片随手记 ${stamp.slice(0, 8)}`;
+          const targetRel = `imported/图片随手记-${stamp}.md`;
+          const body = `# ${heading}\n\n${block}\n`;
+          await createVaultNote(targetRel, body);
+          const snap = await refreshVault();
+          setVault(snap);
+          await loadNote(targetRel);
+          setMobileTab("editor");
+          showToast(`已保存 ${imageLines.length} 张分享图片到新笔记`);
         }
       } catch (err) {
         setErrorBanner(`处理外部分享/打开失败: ${String(err)}`);
@@ -4167,6 +4348,20 @@ export default function App() {
         }}
         onOpenGraph={() => setGraphOpen(true)}
         onOpenCompanion={() => setCompanionOpen(true)}
+        remoteHostPeerCount={remoteHostStatus?.connected_clients.length ?? 0}
+        remoteClientConnected={Boolean(remoteClientStatus?.connected)}
+        onOpenRemoteAiWorkbench={
+          isMobilePlatform(status?.sandbox?.platform) ||
+          Boolean(remoteClientStatus?.connected)
+            ? () => {
+                if (remoteClientStatus?.connected) {
+                  setRemoteWorkbenchOpen(true);
+                } else {
+                  setCompanionOpen(true);
+                }
+              }
+            : undefined
+        }
         onOpenHighlightsHub={() => setHighlightsHubOpen(true)}
         onOpenWebReader={() => {
           setWorkspaceView("reader");
@@ -4325,9 +4520,10 @@ export default function App() {
             <div className="flex items-center gap-1 lg:justify-between lg:gap-0.5">
               <button
                 type="button"
-                onClick={() =>
-                  setCreatingMode((m) => (m === "note" ? null : "note"))
-                }
+                onClick={() => {
+                  setSidebarTab("files");
+                  setCreatingMode((m) => (m === "note" ? null : "note"));
+                }}
                 className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25 lg:min-h-0 lg:rounded lg:bg-transparent lg:p-1 lg:text-slate-400 lg:ring-0 lg:hover:bg-slate-800 lg:hover:text-slate-100"
                 title="新建 Markdown 笔记"
               >
@@ -4336,9 +4532,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setCreatingMode((m) => (m === "folder" ? null : "folder"))
-                }
+                onClick={() => {
+                  setSidebarTab("files");
+                  setCreatingMode((m) => (m === "folder" ? null : "folder"));
+                }}
                 className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
                 title="新建子文件夹"
               >
@@ -4548,7 +4745,7 @@ export default function App() {
             </button>
           </div>
 
-          {sidebarTab === "rss" ? (
+          {effectiveSidebarTab === "rss" ? (
             <div className="flex min-h-0 flex-1 flex-col">
               {/* Quick Subscribe + Actions */}
               <div className="space-y-1.5 border-b border-slate-800/70 px-2.5 py-2">
@@ -4804,7 +5001,7 @@ export default function App() {
                 </div>
               )}
             </div>
-          ) : sidebarTab === "books" ? (
+          ) : effectiveSidebarTab === "books" ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex items-center justify-between border-b border-slate-800/70 px-2.5 py-2">
                 <button
@@ -5289,6 +5486,7 @@ export default function App() {
                   }}
                   onLookupText={(txt) => setLookupQuery(txt)}
                   onShowToast={showToast}
+                  onOpenPdfAttachment={(meta) => void handleOpenPdfAttachment(meta)}
                   fullscreenReading={fullscreenPane === "editor"}
                   onToggleFullscreenReading={toggleEditorFullscreen}
                 />
@@ -5340,6 +5538,8 @@ export default function App() {
                       onOpenReaderBacklink={handleOpenReaderBacklink}
                       onOpenWikilink={handleOpenWikilink}
                       onOpenNotePath={(p) => void loadSecondaryNote(p)}
+                      onShowToast={showToast}
+                      onOpenPdfAttachment={(meta) => void handleOpenPdfAttachment(meta)}
                     />
                   ) : (
                     <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
@@ -5896,18 +6096,87 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* LAN Desktop Companion & Cross-Platform Sync Modal */}
+      {/* LAN Desktop Companion & 5G Remote Link Modal */}
       {companionOpen && (
         <Suspense fallback={null}>
           <CompanionModal
             open={companionOpen}
             onClose={() => setCompanionOpen(false)}
+            initialPairUri={pendingPairUri}
+            onConsumeInitialPairUri={() => setPendingPairUri(null)}
+            onOpenRemoteAiWorkbench={() => setRemoteWorkbenchOpen(true)}
             onCompanionChanged={() => {
               void fetchAppStatus().then(setStatus);
               void fetchRunners().then(setRunners);
             }}
           />
         </Suspense>
+      )}
+
+      {/* Mobile / Remote Controller AI Workbench */}
+      {remoteWorkbenchOpen && (
+        <Suspense fallback={null}>
+          <MobileRemoteWorkbench
+            visible={remoteWorkbenchOpen}
+            clientStatus={remoteClientStatus}
+            onExit={() => setRemoteWorkbenchOpen(false)}
+            onOpenCompanion={() => setCompanionOpen(true)}
+            onInsertToNote={(md) => {
+              handleAppendToNote(md);
+              showToast("已插入到当前笔记");
+            }}
+            onCreateNote={(title, content) =>
+              void handleCreateNoteFromText(title, content)
+            }
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {/* Desktop Global Security Approval Toast/Modal when a new phone requests pairing */}
+      {remotePairAlert && (
+        <div className="fixed bottom-5 right-5 z-[80] w-[360px] max-w-[calc(100vw-2rem)] rounded-2xl border border-amber-500/60 bg-slate-900/95 p-4 text-slate-100 shadow-2xl backdrop-blur-md">
+          <div className="text-xs font-semibold text-amber-300">
+            📱 新设备请求远程绑定：{remotePairAlert.device_name}
+          </div>
+          <div className="mt-1 text-[11px] leading-relaxed text-slate-300">
+            请核对手机端显示的安全校验码一致后再允许（绑定后该手机可远程操控本机 CLI）：
+          </div>
+          <div className="mt-2 inline-block rounded-lg border border-amber-400/45 bg-slate-950 px-3.5 py-1.5 font-mono text-lg font-bold tracking-[0.28em] text-amber-300">
+            {remotePairAlert.sas_code}
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const reqId = remotePairAlert.request_id;
+                setRemotePairAlert(null);
+                void remoteLinkHostRespondApproval(reqId, true)
+                  .then((st) => {
+                    setRemoteHostStatus(st);
+                    showToast("已允许新设备绑定远程联机");
+                  })
+                  .catch((err) => showToast(`审批失败: ${String(err)}`));
+              }}
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+            >
+              允许绑定
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const reqId = remotePairAlert.request_id;
+                setRemotePairAlert(null);
+                void remoteLinkHostRespondApproval(reqId, false)
+                  .then(setRemoteHostStatus)
+                  .catch(() => {});
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+            >
+              拒绝
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Toolchain Install Guide & Shortcuts / About Modals */}
@@ -5951,7 +6220,9 @@ export default function App() {
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />
 
       {/* Mobile Bottom Tab Bar (< 1024px): Focused on 3 Core Pillars — 笔记 · 书架 · 订阅 */}
-      {!mobileFullscreen && !(mobileImmersiveBook && mobileTab === "books") && (
+      {!mobileFullscreen &&
+        !(mobileImmersiveBook && mobileTab === "books") &&
+        !(mobileKeyboardOpen && mobileTab === "editor") && (
         <nav className="docrun-no-print grid min-h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
           <button
             type="button"

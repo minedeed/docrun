@@ -59,6 +59,18 @@ describe("tiptapJsonToMarkdown (Web Worker DOM-free serializer)", () => {
           ],
         },
         {
+          type: "paragraph",
+          content: [
+            {
+              type: "vaultAttachment",
+              attrs: {
+                href: "assets/%E6%96%B9%E6%A1%88%E8%AF%B4%E6%98%8E-a1b2c3d4.pdf",
+                name: "方案说明.pdf",
+              },
+            },
+          ],
+        },
+        {
           type: "mathBlock",
           attrs: { latex: "\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}" },
         },
@@ -74,6 +86,7 @@ describe("tiptapJsonToMarkdown (Web Worker DOM-free serializer)", () => {
     expect(md).toContain("[[notes/算法|算法笔记]]");
     expect(md).toContain("$O(n \\log n)$");
     expect(md).toContain("![内存布局](assets/C++面试题/img-01.webp)");
+    expect(md).toContain("[📎 方案说明.pdf](assets/方案说明-a1b2c3d4.pdf)");
     expect(md).toContain("$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$");
   });
 

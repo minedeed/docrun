@@ -190,6 +190,33 @@ function createTurndown(): TurndownService {
     },
   });
 
+  // Vault attachment card <a> -> [📎 name](assets/...)
+  td.addRule("tiptapVaultAttachment", {
+    filter: (node) =>
+      node.nodeName === "A" &&
+      (node as HTMLElement).getAttribute("data-vault-attachment") === "true",
+    replacement: (content, node) => {
+      const el = node as HTMLElement;
+      let href = el.getAttribute("href") ?? "";
+      if (href && !/^https?:\/\//i.test(href)) {
+        try {
+          href = decodeURIComponent(href);
+        } catch {
+          // keep original
+        }
+      }
+      const rawName = (
+        el.getAttribute("data-attachment-name") ||
+        content ||
+        href.split("/").pop() ||
+        "附件"
+      )
+        .replace(/^\s*(?:📎|📄|📁)\s*/u, "")
+        .trim();
+      return href ? `[📎 ${rawName}](${href})` : content;
+    },
+  });
+
   // WikiLink <a> -> [[target]] or [[target|alias]]
   td.addRule("tiptapWikilink", {
     filter: (node) => {

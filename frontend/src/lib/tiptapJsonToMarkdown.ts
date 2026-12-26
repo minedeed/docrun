@@ -148,6 +148,17 @@ function serializeInline(nodes?: JSONContent[]): string {
         }
         break;
       }
+      case "vaultAttachment": {
+        const href = safeDecodeRelativePath(String(child.attrs?.href ?? ""));
+        const rawName = String(child.attrs?.name ?? "")
+          .replace(/^\s*(?:📎|📄|📁)\s*/u, "")
+          .trim();
+        const label = rawName || href.split("/").pop() || "附件";
+        if (href) {
+          out += `[📎 ${label}](${href})`;
+        }
+        break;
+      }
       default:
         if (child.content) {
           out += serializeInline(child.content);

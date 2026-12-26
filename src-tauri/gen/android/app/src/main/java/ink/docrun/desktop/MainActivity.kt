@@ -1,9 +1,14 @@
 package ink.docrun.desktop
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -12,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.TextUtils
+import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -29,18 +35,28 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : TauriActivity() {
   companion object {
@@ -92,6 +108,207 @@ class MainActivity : TauriActivity() {
   private var baiduOAuthCaptured: Boolean = false
   @Volatile
   private var volumePagingEnabled: Boolean = BuildConfig.EINK_EDITION
+
+  // Native camera / photo picker / attachment picker / QR scanner state
+  private var pendingMediaRequestId: String? = null
+  private var pendingCameraFile: File? = null
+  private var pendingQrRequestId: String? = null
+
+  private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+    val reqId = pendingQrRequestId
+    pendingQrRequestId = null
+    if (reqId == null) return@registerForActivityResult
+    val contents = result?.contents?.trim()
+    if (contents.isNullOrEmpty()) {
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", true)
+        }
+      )
+    } else {
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", true)
+          put("text", contents)
+        }
+      )
+    }
+  }
+
+  private val cameraPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    val reqId = pendingMediaRequestId
+    if (reqId == null) return@registerForActivityResult
+    if (granted) {
+      launchSystemCamera(reqId)
+    } else {
+      pendingMediaRequestId = null
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", false)
+          put("error", "未授予相机权限，请在系统设置中允许 DocRun 使用相机")
+        }
+      )
+    }
+  }
+
+  private val takePictureLauncher = registerForActivityResult(
+    ActivityResultContracts.TakePicture()
+  ) { success ->
+    val reqId = pendingMediaRequestId
+    val captured = pendingCameraFile
+    pendingMediaRequestId = null
+    pendingCameraFile = null
+    if (reqId == null) return@registerForActivityResult
+
+    if (!success || captured == null || !captured.exists() || captured.length() <= 0L) {
+      captured?.delete()
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", true)
+        }
+      )
+      return@registerForActivityResult
+    }
+
+    Thread {
+      try {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val item = processCapturedImageFile(captured, "照片-$stamp.jpg")
+        captured.delete()
+        if (item == null) {
+          dispatchMediaResult(
+            reqId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "处理拍摄照片失败")
+            }
+          )
+        } else {
+          dispatchMediaResult(
+            reqId,
+            JSONObject().apply {
+              put("ok", true)
+              put("item", item)
+            }
+          )
+        }
+      } catch (e: Throwable) {
+        captured.delete()
+        dispatchMediaResult(
+          reqId,
+          JSONObject().apply {
+            put("ok", false)
+            put("cancelled", false)
+            put("error", "处理拍摄照片异常: ${e.message ?: "unknown"}")
+          }
+        )
+      }
+    }.start()
+  }
+
+  private val pickPhotosLauncher = registerForActivityResult(
+    ActivityResultContracts.PickMultipleVisualMedia(10)
+  ) { uris ->
+    val reqId = pendingMediaRequestId
+    pendingMediaRequestId = null
+    if (reqId == null) return@registerForActivityResult
+    if (uris.isNullOrEmpty()) {
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", true)
+        }
+      )
+      return@registerForActivityResult
+    }
+
+    Thread {
+      val items = JSONArray()
+      for (uri in uris) {
+        val item = processImageUriForAttachment(uri)
+        if (item != null) items.put(item)
+      }
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", items.length() > 0)
+          put("cancelled", false)
+          put("items", items)
+          if (items.length() == 0) {
+            put("error", "未能读取所选图片")
+          }
+        }
+      )
+    }.start()
+  }
+
+  private val pickFilesLauncher = registerForActivityResult(
+    ActivityResultContracts.OpenMultipleDocuments()
+  ) { uris ->
+    val reqId = pendingMediaRequestId
+    pendingMediaRequestId = null
+    if (reqId == null) return@registerForActivityResult
+    if (uris.isNullOrEmpty()) {
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", true)
+        }
+      )
+      return@registerForActivityResult
+    }
+
+    Thread {
+      val items = JSONArray()
+      for (uri in uris) {
+        val fileName = queryDisplayName(uri)
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        if (isImageMimeOrName(fileName, mime)) {
+          val imgItem = processImageUriForAttachment(uri)
+          if (imgItem != null) {
+            items.put(imgItem)
+            continue
+          }
+        }
+        val copied = copyUriToAttachmentCache(uri, fileName)
+        if (copied != null) {
+          val (cacheFile, sizeBytes) = copied
+          items.put(
+            JSONObject().apply {
+              put("fileName", fileName)
+              put("mimeType", mime)
+              put("isImage", false)
+              put("cachePath", cacheFile.absolutePath)
+              put("sizeBytes", sizeBytes)
+            }
+          )
+        }
+      }
+      dispatchMediaResult(
+        reqId,
+        JSONObject().apply {
+          put("ok", items.length() > 0)
+          put("cancelled", false)
+          put("items", items)
+          if (items.length() == 0) {
+            put("error", "未能读取所选附件（文件可能过大或无权限读取）")
+          }
+        }
+      )
+    }.start()
+  }
 
   private val overlayBackCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() {
@@ -242,6 +459,355 @@ class MainActivity : TauriActivity() {
     return mime.contains("epub") || mime.contains("mobipocket") || mime.contains("amazon.ebook") || mime.contains("mobi8") || mime.contains("comicbook") || mime == "application/pdf"
   }
 
+  private fun isImageMimeOrName(fileName: String, mimeType: String?): Boolean {
+    val mime = mimeType?.lowercase() ?: ""
+    if (mime.startsWith("image/")) return true
+    val lower = fileName.lowercase()
+    return lower.endsWith(".jpg") ||
+      lower.endsWith(".jpeg") ||
+      lower.endsWith(".png") ||
+      lower.endsWith(".webp") ||
+      lower.endsWith(".gif") ||
+      lower.endsWith(".bmp") ||
+      lower.endsWith(".heic") ||
+      lower.endsWith(".heif")
+  }
+
+  private fun dispatchMediaResult(requestId: String, payload: JSONObject) {
+    runOnUiThread {
+      dispatchJsCallback("__docrunResolveAndroidMedia", requestId, payload)
+    }
+  }
+
+  private fun hasCameraHardware(): Boolean {
+    return try {
+      packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ||
+        packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA)
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun launchSystemCamera(requestId: String) {
+    try {
+      val dir = File(cacheDir, "camera")
+      if (!dir.exists()) dir.mkdirs()
+      val photoFile = File(dir, "raw_${System.currentTimeMillis()}.jpg")
+      val uri = FileProvider.getUriForFile(
+        this,
+        "${BuildConfig.APPLICATION_ID}.fileprovider",
+        photoFile
+      )
+      pendingCameraFile = photoFile
+      takePictureLauncher.launch(uri)
+    } catch (e: Throwable) {
+      pendingMediaRequestId = null
+      pendingCameraFile = null
+      dispatchMediaResult(
+        requestId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", false)
+          put("error", "无法启动系统相机: ${e.message ?: "unknown"}")
+        }
+      )
+    }
+  }
+
+  /**
+   * Pure-Kotlin JPEG EXIF Orientation reader (IFD0 tag 0x0112) so we never depend on extra
+   * external AARs while reliably correcting portrait camera rotation across Android API 24-36.
+   */
+  private fun readJpegExifOrientation(file: File): Int {
+    return try {
+      val maxHead = minOf(file.length(), 256L * 1024L).toInt()
+      if (maxHead < 12) return 1
+      val data = ByteArray(maxHead)
+      FileInputStream(file).use { input ->
+        var offset = 0
+        while (offset < maxHead) {
+          val n = input.read(data, offset, maxHead - offset)
+          if (n <= 0) break
+          offset += n
+        }
+      }
+      if ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8) {
+        return 1
+      }
+      var pos = 2
+      while (pos + 4 < data.size) {
+        if ((data[pos].toInt() and 0xFF) != 0xFF) break
+        while (pos < data.size && (data[pos].toInt() and 0xFF) == 0xFF) pos++
+        if (pos >= data.size) break
+        val marker = data[pos].toInt() and 0xFF
+        pos++
+        if (marker == 0xDA || marker == 0xD9) break
+        if (pos + 2 > data.size) break
+        val segLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+        if (segLen < 2 || pos + segLen > data.size) break
+        if (marker == 0xE1 && segLen >= 16) {
+          val start = pos + 2
+          if (
+            data[start] == 'E'.code.toByte() &&
+            data[start + 1] == 'x'.code.toByte() &&
+            data[start + 2] == 'i'.code.toByte() &&
+            data[start + 3] == 'f'.code.toByte() &&
+            data[start + 4].toInt() == 0 &&
+            data[start + 5].toInt() == 0
+          ) {
+            val tiff = start + 6
+            val littleEndian = data[tiff] == 'I'.code.toByte() && data[tiff + 1] == 'I'.code.toByte()
+            val bigEndian = data[tiff] == 'M'.code.toByte() && data[tiff + 1] == 'M'.code.toByte()
+            if (!littleEndian && !bigEndian) return 1
+            fun u16(idx: Int): Int {
+              if (idx < 0 || idx + 1 >= data.size) return 0
+              val b0 = data[idx].toInt() and 0xFF
+              val b1 = data[idx + 1].toInt() and 0xFF
+              return if (littleEndian) (b1 shl 8) or b0 else (b0 shl 8) or b1
+            }
+            fun u32(idx: Int): Int {
+              if (idx < 0 || idx + 3 >= data.size) return 0
+              val b0 = data[idx].toInt() and 0xFF
+              val b1 = data[idx + 1].toInt() and 0xFF
+              val b2 = data[idx + 2].toInt() and 0xFF
+              val b3 = data[idx + 3].toInt() and 0xFF
+              return if (littleEndian) {
+                (b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0
+              } else {
+                (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+              }
+            }
+            val ifdOffset = u32(tiff + 4)
+            val ifdStart = tiff + ifdOffset
+            if (ifdStart < tiff || ifdStart + 2 > data.size) return 1
+            val entries = u16(ifdStart)
+            for (i in 0 until entries) {
+              val entry = ifdStart + 2 + i * 12
+              if (entry + 12 > data.size) break
+              val tag = u16(entry)
+              if (tag == 0x0112) {
+                val orientation = u16(entry + 8)
+                return if (orientation in 1..8) orientation else 1
+              }
+            }
+          }
+        }
+        pos += segLen
+      }
+      1
+    } catch (_: Throwable) {
+      1
+    }
+  }
+
+  private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    if (orientation <= 1) return bitmap
+    val matrix = Matrix()
+    when (orientation) {
+      2 -> matrix.setScale(-1f, 1f)
+      3 -> matrix.setRotate(180f)
+      4 -> {
+        matrix.setRotate(180f)
+        matrix.postScale(-1f, 1f)
+      }
+      5 -> {
+        matrix.setRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      6 -> matrix.setRotate(90f)
+      7 -> {
+        matrix.setRotate(-90f)
+        matrix.postScale(-1f, 1f)
+      }
+      8 -> matrix.setRotate(-90f)
+      else -> return bitmap
+    }
+    return try {
+      val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+      if (rotated != bitmap) bitmap.recycle()
+      rotated
+    } catch (_: Throwable) {
+      bitmap
+    }
+  }
+
+  private fun decodeDownsampledBitmap(file: File, maxEdge: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val rawW = bounds.outWidth
+    val rawH = bounds.outHeight
+    if (rawW <= 0 || rawH <= 0) return null
+    var sample = 1
+    while (maxOf(rawW / sample, rawH / sample) > maxEdge * 2) {
+      sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeFile(file.absolutePath, opts)
+  }
+
+  private fun scaleDownBitmap(src: Bitmap, maxEdge: Int): Bitmap {
+    val w = src.width
+    val h = src.height
+    val longest = maxOf(w, h)
+    if (longest <= maxEdge) return src
+    val ratio = maxEdge.toFloat() / longest.toFloat()
+    val nw = maxOf(1, (w * ratio).toInt())
+    val nh = maxOf(1, (h * ratio).toInt())
+    return Bitmap.createScaledBitmap(src, nw, nh, true)
+  }
+
+  private fun processCapturedImageFile(rawFile: File, displayName: String): JSONObject? {
+    val outDir = File(cacheDir, "media_ready")
+    if (!outDir.exists()) outDir.mkdirs()
+    val ts = System.currentTimeMillis()
+    val orientation = readJpegExifOrientation(rawFile)
+
+    // 1) Prepare upright original copy (capped at 4096px max edge for safe OOM-free decode when EXIF rotation needed)
+    val origFile = File(outDir, "orig_$ts.jpg")
+    var origW = 0
+    var origH = 0
+    if (orientation > 1) {
+      val fullDecoded = decodeDownsampledBitmap(rawFile, 4096)
+      if (fullDecoded != null) {
+        val uprightOrig = applyExifOrientation(fullDecoded, orientation)
+        origW = uprightOrig.width
+        origH = uprightOrig.height
+        FileOutputStream(origFile).use { fos ->
+          uprightOrig.compress(Bitmap.CompressFormat.JPEG, 94, fos)
+        }
+        uprightOrig.recycle()
+      } else {
+        rawFile.copyTo(origFile, overwrite = true)
+      }
+    } else {
+      rawFile.copyTo(origFile, overwrite = true)
+      val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(origFile.absolutePath, b)
+      origW = b.outWidth
+      origH = b.outHeight
+    }
+
+    // 2) Prepare standard compressed version (max edge 2048px, JPEG quality 82)
+    val stdDecoded = decodeDownsampledBitmap(rawFile, 2048) ?: return null
+    val uprightStd = applyExifOrientation(stdDecoded, orientation)
+    val scaledStd = scaleDownBitmap(uprightStd, 2048)
+    if (scaledStd != uprightStd) uprightStd.recycle()
+
+    val stdFile = File(outDir, "std_$ts.jpg")
+    FileOutputStream(stdFile).use { fos ->
+      scaledStd.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+    }
+    val stdW = scaledStd.width
+    val stdH = scaledStd.height
+
+    // 3) Lightweight preview data URL (max 960px, JPEG 76) for instant confirmation UI
+    val previewBmp = scaleDownBitmap(scaledStd, 960)
+    val previewBytes = ByteArrayOutputStream().use { baos ->
+      previewBmp.compress(Bitmap.CompressFormat.JPEG, 76, baos)
+      baos.toByteArray()
+    }
+    if (previewBmp != scaledStd) previewBmp.recycle()
+    scaledStd.recycle()
+
+    val previewDataUrl = "data:image/jpeg;base64," + Base64.encodeToString(previewBytes, Base64.NO_WRAP)
+    val finalName = if (displayName.lowercase().endsWith(".jpg") || displayName.lowercase().endsWith(".jpeg")) {
+      displayName
+    } else {
+      val stem = displayName.substringBeforeLast('.').ifBlank { "photo-$ts" }
+      "$stem.jpg"
+    }
+
+    return JSONObject().apply {
+      put("fileName", finalName)
+      put("mimeType", "image/jpeg")
+      put("isImage", true)
+      put("origCachePath", origFile.absolutePath)
+      put("origSizeBytes", origFile.length())
+      put("origWidth", origW)
+      put("origHeight", origH)
+      put("stdCachePath", stdFile.absolutePath)
+      put("stdSizeBytes", stdFile.length())
+      put("stdWidth", stdW)
+      put("stdHeight", stdH)
+      put("cachePath", stdFile.absolutePath)
+      put("sizeBytes", stdFile.length())
+      put("previewDataUrl", previewDataUrl)
+    }
+  }
+
+  private fun copyUriToAttachmentCache(
+    uri: Uri,
+    fileName: String,
+    maxBytes: Long = 200L * 1024L * 1024L
+  ): Pair<File, Long>? {
+    return try {
+      val dir = File(cacheDir, "picked_attachments")
+      if (!dir.exists()) dir.mkdirs()
+      val safe = fileName.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "attachment" }
+      val dest = File(dir, "${System.currentTimeMillis()}_$safe")
+      var total = 0L
+      contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(dest).use { output ->
+          val buf = ByteArray(32 * 1024)
+          while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+              dest.delete()
+              return null
+            }
+            output.write(buf, 0, n)
+          }
+        }
+      } ?: return null
+      Pair(dest, total)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun processImageUriForAttachment(uri: Uri): JSONObject? {
+    val fileName = queryDisplayName(uri)
+    val mime = contentResolver.getType(uri)?.lowercase() ?: ""
+    val lower = fileName.lowercase()
+    val copied = copyUriToAttachmentCache(uri, fileName, 80L * 1024L * 1024L) ?: return null
+    val (tempFile, rawSize) = copied
+
+    // Keep animated GIFs / SVGs untouched so animation/vector fidelity is preserved
+    if (mime == "image/gif" || lower.endsWith(".gif") || mime == "image/svg+xml" || lower.endsWith(".svg")) {
+      return JSONObject().apply {
+        put("fileName", fileName)
+        put("mimeType", if (mime.isNotBlank()) mime else "image/gif")
+        put("isImage", true)
+        put("origCachePath", tempFile.absolutePath)
+        put("origSizeBytes", rawSize)
+        put("stdCachePath", tempFile.absolutePath)
+        put("stdSizeBytes", rawSize)
+        put("cachePath", tempFile.absolutePath)
+        put("sizeBytes", rawSize)
+      }
+    }
+
+    val processed = processCapturedImageFile(tempFile, fileName)
+    tempFile.delete()
+    return processed
+  }
+
+  private fun resolveFileProviderUri(file: File): Uri {
+    val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
+    return try {
+      FileProvider.getUriForFile(this, authority, file)
+    } catch (_: IllegalArgumentException) {
+      val dir = File(cacheDir, "shared_attachments")
+      if (!dir.exists()) dir.mkdirs()
+      val safeName = file.name.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "attachment" }
+      val copy = File(dir, safeName)
+      file.copyTo(copy, overwrite = true)
+      FileProvider.getUriForFile(this, authority, copy)
+    }
+  }
+
   private fun copyUriToEbookCache(uri: Uri, fileName: String, maxBytes: Long = 100L * 1024L * 1024L): String? {
     return try {
       val dir = File(cacheDir, "incoming_ebooks")
@@ -284,6 +850,12 @@ class MainActivity : TauriActivity() {
         }
         return null
       }
+      if (scheme == "docrun" && uri.host?.lowercase() == "pair") {
+        return JSONObject().apply {
+          put("type", "remote_pair")
+          put("url", uri.toString())
+        }
+      }
       if (scheme == "http" || scheme == "https") {
         return JSONObject().apply {
           put("type", "open_url")
@@ -311,6 +883,28 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    if (action == Intent.ACTION_SEND_MULTIPLE) {
+      @Suppress("DEPRECATION")
+      val uris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+      } else {
+        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+      }
+      if (!uris.isNullOrEmpty()) {
+        val items = JSONArray()
+        for (u in uris.take(12)) {
+          val imgItem = processImageUriForAttachment(u)
+          if (imgItem != null) items.put(imgItem)
+        }
+        if (items.length() > 0) {
+          return JSONObject().apply {
+            put("type", "share_images")
+            put("items", items)
+          }
+        }
+      }
+    }
+
     if (action == Intent.ACTION_SEND) {
       @Suppress("DEPRECATION")
       val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -321,6 +915,15 @@ class MainActivity : TauriActivity() {
       if (streamUri != null) {
         val fileName = queryDisplayName(streamUri)
         val mime = intent.type ?: contentResolver.getType(streamUri)
+        if (isImageMimeOrName(fileName, mime)) {
+          val imgItem = processImageUriForAttachment(streamUri)
+          if (imgItem != null) {
+            return JSONObject().apply {
+              put("type", "share_images")
+              put("items", JSONArray().apply { put(imgItem) })
+            }
+          }
+        }
         if (isEbookFile(fileName, mime)) {
           val cachePath = copyUriToEbookCache(streamUri, fileName)
           if (cachePath != null) {
@@ -1051,6 +1654,165 @@ class MainActivity : TauriActivity() {
         } catch (_: Throwable) {
           // Ignore if no browser installed
         }
+      }
+    }
+
+    @JavascriptInterface
+    fun hasCamera(): Boolean {
+      return hasCameraHardware()
+    }
+
+    @JavascriptInterface
+    fun capturePhoto(requestId: String) {
+      runOnUiThread {
+        if (!hasCameraHardware()) {
+          dispatchMediaResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "当前设备未检测到可用摄像头")
+            }
+          )
+          return@runOnUiThread
+        }
+        pendingMediaRequestId = requestId
+        val granted = ContextCompat.checkSelfPermission(
+          this@MainActivity,
+          Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+          launchSystemCamera(requestId)
+        } else {
+          cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun scanQrCode(requestId: String) {
+      runOnUiThread {
+        if (!hasCameraHardware()) {
+          dispatchMediaResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "当前设备未检测到可用摄像头，请改用 6 位配对码连接")
+            }
+          )
+          return@runOnUiThread
+        }
+        pendingQrRequestId = requestId
+        try {
+          val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请将电脑端 DocRun 配对二维码对准取景框")
+            setCameraId(0)
+            setBeepEnabled(false)
+            setBarcodeImageEnabled(false)
+            setOrientationLocked(false)
+          }
+          qrScanLauncher.launch(options)
+        } catch (e: Throwable) {
+          pendingQrRequestId = null
+          dispatchMediaResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "无法启动原生扫码器: ${e.message ?: "unknown"}")
+            }
+          )
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun pickPhotos(requestId: String) {
+      runOnUiThread {
+        pendingMediaRequestId = requestId
+        try {
+          pickPhotosLauncher.launch(
+            PickVisualMediaRequest.Builder()
+              .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              .build()
+          )
+        } catch (e: Throwable) {
+          pendingMediaRequestId = null
+          dispatchMediaResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "无法打开相册: ${e.message ?: "unknown"}")
+            }
+          )
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun pickAttachments(requestId: String) {
+      runOnUiThread {
+        pendingMediaRequestId = requestId
+        try {
+          pickFilesLauncher.launch(arrayOf("*/*"))
+        } catch (e: Throwable) {
+          pendingMediaRequestId = null
+          dispatchMediaResult(
+            requestId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", false)
+              put("error", "无法打开文件选择器: ${e.message ?: "unknown"}")
+            }
+          )
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun openAttachment(absPath: String, mimeType: String, shareOnly: Boolean): Boolean {
+      return try {
+        val file = File(absPath)
+        if (!file.exists()) return false
+        val uri = resolveFileProviderUri(file)
+        val effectiveMime = mimeType.ifBlank { "*/*" }
+        runOnUiThread {
+          try {
+            if (shareOnly) {
+              val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = effectiveMime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              }
+              val chooser = Intent.createChooser(shareIntent, "分享附件").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              startActivity(chooser)
+            } else {
+              val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, effectiveMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              try {
+                startActivity(viewIntent)
+              } catch (_: Throwable) {
+                val chooser = Intent.createChooser(viewIntent, "选择应用打开附件").apply {
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(chooser)
+              }
+            }
+          } catch (_: Throwable) {
+            // Ignore if no handler available
+          }
+        }
+        true
+      } catch (_: Throwable) {
+        false
       }
     }
 

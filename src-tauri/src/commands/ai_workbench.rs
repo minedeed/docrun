@@ -492,6 +492,171 @@ pub async fn ai_wb_read_context_file(
         .map_err(|e| format!("读取上下文文件失败: {e}"))?
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LocalFilePreview {
+    pub path: String,
+    pub file_name: String,
+    pub is_markdown: bool,
+    pub content: String,
+    pub truncated: bool,
+    pub line_start: Option<usize>,
+    pub line_end: Option<usize>,
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn parse_local_href_and_lines(raw_href: &str) -> (String, Option<usize>, Option<usize>) {
+    let trimmed = raw_href.trim();
+    let (without_hash, hash) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+    let (without_query, _) = match without_hash.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (without_hash, None),
+    };
+
+    let (mut line_start, mut line_end) = (None, None);
+    if let Some(frag) = hash {
+        let clean = frag.trim().trim_start_matches(['L', 'l']);
+        if let Some((a, b)) = clean.split_once('-') {
+            line_start = a.trim().trim_start_matches(['L', 'l']).parse::<usize>().ok();
+            line_end = b.trim().trim_start_matches(['L', 'l']).parse::<usize>().ok();
+        } else if let Ok(n) = clean.parse::<usize>() {
+            line_start = Some(n);
+            line_end = Some(n);
+        }
+    }
+
+    let decoded = if let Some(rest) = without_query.strip_prefix("file://") {
+        let path_part = if let Some(after_local) = rest.strip_prefix("localhost") {
+            after_local
+        } else {
+            rest
+        };
+        let dec = percent_decode_path(path_part);
+        // Handle Windows file:///C:/foo -> C:/foo
+        if cfg!(windows) && dec.starts_with('/') && dec.as_bytes().get(2) == Some(&b':') {
+            dec[1..].to_string()
+        } else {
+            dec
+        }
+    } else {
+        percent_decode_path(without_query)
+    };
+
+    (decoded, line_start, line_end)
+}
+
+#[tauri::command]
+pub async fn ai_wb_read_local_file_preview(
+    raw_href: String,
+    cwd: Option<String>,
+    remote: Option<RemoteSshConfig>,
+) -> Result<LocalFilePreview, String> {
+    let (decoded_path, line_start, line_end) = parse_local_href_and_lines(&raw_href);
+    if decoded_path.trim().is_empty() {
+        return Err("无效的文件链接".to_string());
+    }
+
+    const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+    let candidate = PathBuf::from(&decoded_path);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else if let Some(base) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(base).join(&candidate)
+    } else {
+        candidate
+    };
+
+    let file_name = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&decoded_path)
+        .to_string();
+    let ext = resolved
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx" | "mdown");
+
+    #[cfg(desktop)]
+    if let Some(ssh) = remote {
+        if !resolved.exists() {
+            let base = cwd.clone().unwrap_or_default();
+            let text = read_context_file_remote(&ssh, &base, &decoded_path, MAX_PREVIEW_BYTES).await?;
+            let truncated = text.len() >= MAX_PREVIEW_BYTES;
+            return Ok(LocalFilePreview {
+                path: decoded_path,
+                file_name,
+                is_markdown,
+                content: text,
+                truncated,
+                line_start,
+                line_end,
+            });
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = remote;
+
+    tokio::task::spawn_blocking(move || {
+        let canonical = resolved.canonicalize().unwrap_or(resolved);
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("无法访问文件 {}: {e}", canonical.display()))?;
+        if !meta.is_file() {
+            return Err(format!("目标不是普通文件: {}", canonical.display()));
+        }
+        let mut f = std::fs::File::open(&canonical)
+            .map_err(|e| format!("无法打开文件 {}: {e}", canonical.display()))?;
+        use std::io::Read;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PREVIEW_BYTES + 1));
+        f.by_ref()
+            .take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取文件失败: {e}"))?;
+        let truncated = buf.len() > MAX_PREVIEW_BYTES;
+        if truncated {
+            buf.truncate(MAX_PREVIEW_BYTES);
+        }
+        // Reject obvious binary files containing NUL bytes
+        if buf.iter().take(4096).any(|&b| b == 0) {
+            return Err("该文件为二进制文件，暂不支持文本预览".to_string());
+        }
+        let content = String::from_utf8_lossy(&buf).into_owned();
+        Ok(LocalFilePreview {
+            path: canonical.to_string_lossy().into_owned(),
+            file_name,
+            is_markdown,
+            content,
+            truncated,
+            line_start,
+            line_end,
+        })
+    })
+    .await
+    .map_err(|e| format!("预览文件任务失败: {e}"))?
+}
+
 #[cfg(desktop)]
 static STATE_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -632,10 +797,9 @@ fn schedule_replenish_standby_window(app: &AppHandle, delay_ms: u64) {
     });
 }
 
-#[tauri::command]
-pub async fn ai_wb_save_state(
-    app: AppHandle,
-    window: WebviewWindow,
+pub(crate) async fn ai_wb_save_state_inner(
+    app: &AppHandle,
+    source_label: &str,
     json_payload: String,
 ) -> Result<(), String> {
     #[cfg(desktop)]
@@ -650,25 +814,33 @@ pub async fn ai_wb_save_state(
         .await
         .map_err(|e| format!("保存 AI 工作台历史线程异常: {e}"))??;
 
-        if has_active_bound_floating_windows(&app) {
+        if source_label == "remote" || has_active_bound_floating_windows(app) {
             let _ = app.emit(
                 "ai-workbench://state-changed",
-                serde_json::json!({ "sourceLabel": window.label() }),
+                serde_json::json!({ "sourceLabel": source_label }),
             );
         }
         Ok(())
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, window, json_payload);
+        let _ = (app, source_label, json_payload);
         Ok(())
     }
 }
 
 #[tauri::command]
-pub async fn ai_wb_patch_state(
+pub async fn ai_wb_save_state(
     app: AppHandle,
     window: WebviewWindow,
+    json_payload: String,
+) -> Result<(), String> {
+    ai_wb_save_state_inner(&app, window.label(), json_payload).await
+}
+
+pub(crate) async fn ai_wb_patch_state_inner(
+    app: &AppHandle,
+    source_label: &str,
     patch: AiWorkbenchStatePatch,
 ) -> Result<(), String> {
     #[cfg(desktop)]
@@ -729,19 +901,28 @@ pub async fn ai_wb_patch_state(
         .await
         .map_err(|e| format!("合并保存 AI 工作台状态线程异常: {e}"))??;
 
-        if has_active_bound_floating_windows(&app) {
+        if source_label == "remote" || has_active_bound_floating_windows(app) {
             let _ = app.emit(
                 "ai-workbench://state-changed",
-                serde_json::json!({ "sourceLabel": window.label() }),
+                serde_json::json!({ "sourceLabel": source_label }),
             );
         }
         Ok(())
     }
     #[cfg(not(desktop))]
     {
-        let _ = (app, window, patch);
+        let _ = (app, source_label, patch);
         Ok(())
     }
+}
+
+#[tauri::command]
+pub async fn ai_wb_patch_state(
+    app: AppHandle,
+    window: WebviewWindow,
+    patch: AiWorkbenchStatePatch,
+) -> Result<(), String> {
+    ai_wb_patch_state_inner(&app, window.label(), patch).await
 }
 
 #[tauri::command]

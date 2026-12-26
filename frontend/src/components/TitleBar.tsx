@@ -127,6 +127,9 @@ interface TitleBarProps {
   onOpenMacros: () => void;
   onOpenGraph: () => void;
   onOpenCompanion: () => void;
+  remoteHostPeerCount?: number;
+  remoteClientConnected?: boolean;
+  onOpenRemoteAiWorkbench?: () => void;
   onOpenHighlightsHub?: () => void;
   onOpenWebReader?: () => void;
   onOpenFlashcards?: () => void;
@@ -185,6 +188,9 @@ export default function TitleBar({
   onOpenMacros,
   onOpenGraph,
   onOpenCompanion,
+  remoteHostPeerCount = 0,
+  remoteClientConnected = false,
+  onOpenRemoteAiWorkbench,
   onOpenHighlightsHub,
   onOpenWebReader,
   onOpenFlashcards,
@@ -1288,6 +1294,25 @@ export default function TitleBar({
                     同步与关于
                   </div>
                   {[
+                    ...(onOpenRemoteAiWorkbench
+                      ? [
+                          {
+                            label: remoteClientConnected
+                              ? "远程 AI 工作台（已联机）"
+                              : "5G 远程 CLI 工作台",
+                            icon: (
+                              <Terminal
+                                className={`h-4 w-4 ${
+                                  remoteClientConnected
+                                    ? "text-emerald-400"
+                                    : "text-sky-400"
+                                }`}
+                              />
+                            ),
+                            action: onOpenRemoteAiWorkbench,
+                          },
+                        ]
+                      : []),
                     {
                       label: t("menu.companion"),
                       icon: <Wifi className="h-4 w-4 text-emerald-400" />,
@@ -1415,6 +1440,39 @@ export default function TitleBar({
           <Network className="h-3 w-3 shrink-0 text-slate-400 transition group-hover:text-sky-400" />
           <span>{t("bar.graph")}</span>
         </button>
+        )}
+
+        {!compactBar && remoteHostPeerCount > 0 && (
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            onClick={onOpenCompanion}
+            className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/25"
+            title={`当前有 ${remoteHostPeerCount} 台移动设备通过端到端加密远程联机，点击管理或断开`}
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span>手机已联机 ({remoteHostPeerCount})</span>
+          </button>
+        )}
+
+        {compactBar && onOpenRemoteAiWorkbench && (
+          <button
+            type="button"
+            onClick={onOpenRemoteAiWorkbench}
+            className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] transition ${
+              remoteClientConnected
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-800/90 bg-slate-950/60 text-slate-300 hover:border-sky-500/40"
+            }`}
+            title={
+              remoteClientConnected
+                ? "已联机到远程电脑 · 点击打开远程 CLI 工作台"
+                : "5G 远程联机操控电脑端 CLI"
+            }
+          >
+            <Terminal className="h-3 w-3 shrink-0" />
+            <span>{remoteClientConnected ? "CLI 已连" : "CLI"}</span>
+          </button>
         )}
 
         {compactBar && onCloudSync && (

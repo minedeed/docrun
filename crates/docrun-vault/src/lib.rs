@@ -657,6 +657,281 @@ pub fn save_image_asset_base64(
     save_image_asset(vault_root, &bytes, ext)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedAttachmentInfo {
+    pub rel_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub is_image: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultAttachmentMeta {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub is_image: bool,
+    pub exists: bool,
+}
+
+pub fn is_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "bmp" | "ico" | "heic" | "heif"
+    )
+}
+
+pub fn guess_attachment_mime(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "epub" => "application/epub+zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Sanitize a user-provided attachment filename into `(clean_stem, clean_ext)` while preserving
+/// readable Unicode characters (e.g. Chinese document names) and stripping dangerous FS characters.
+pub fn sanitize_attachment_filename(raw_name: &str) -> (String, String) {
+    let base = raw_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    let (raw_stem, raw_ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 => (s, e),
+        _ => (base, ""),
+    };
+
+    let clean_ext: String = raw_ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    let mut clean_stem = String::new();
+    let mut prev_space = false;
+    for ch in raw_stem.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '[' | ']' | '(' | ')' | '#' | '%'
+            )
+        {
+            if !prev_space && !clean_stem.is_empty() {
+                clean_stem.push('_');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !clean_stem.is_empty() {
+                clean_stem.push('-');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        clean_stem.push(ch);
+        if clean_stem.chars().count() >= 48 {
+            break;
+        }
+    }
+
+    let trimmed_stem = clean_stem
+        .trim_matches(|c| c == '.' || c == '-' || c == '_' || c == ' ')
+        .to_string();
+    let final_stem = if trimmed_stem.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed_stem
+    };
+
+    (final_stem, clean_ext)
+}
+
+/// Save an arbitrary attachment (image, PDF, Office doc, archive, audio, etc.) into
+/// `<vault>/assets/<sanitized-stem>-<short-id>.<ext>` and return metadata + POSIX relative path.
+pub fn save_vault_attachment(
+    vault_root: &Path,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<SavedAttachmentInfo, VaultError> {
+    if !vault_root.is_dir() {
+        return Err(VaultError::InvalidRoot(vault_root.display().to_string()));
+    }
+    let (stem, ext) = sanitize_attachment_filename(original_name);
+    let assets_dir = vault_root.join(VAULT_ASSETS_DIR);
+    fs::create_dir_all(&assets_dir)?;
+
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let stored_name = if ext.is_empty() {
+        format!("{stem}-{short_id}")
+    } else {
+        format!("{stem}-{short_id}.{ext}")
+    };
+    let display_name = if ext.is_empty() {
+        stem.clone()
+    } else {
+        format!("{stem}.{ext}")
+    };
+
+    let full = assets_dir.join(&stored_name);
+    fs::write(&full, bytes)?;
+
+    Ok(SavedAttachmentInfo {
+        rel_path: format!("{VAULT_ASSETS_DIR}/{stored_name}"),
+        file_name: display_name,
+        size_bytes: bytes.len() as u64,
+        mime_type: guess_attachment_mime(&ext).to_string(),
+        is_image: is_image_extension(&ext),
+    })
+}
+
+/// Decode base64 attachment bytes and persist them under `<vault>/assets/`.
+pub fn save_vault_attachment_base64(
+    vault_root: &Path,
+    original_name: &str,
+    bytes_base64: &str,
+) -> Result<SavedAttachmentInfo, VaultError> {
+    use base64::Engine as _;
+    let cleaned: String = bytes_base64.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .map_err(|e| VaultError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    save_vault_attachment(vault_root, original_name, &bytes)
+}
+
+/// Copy a local file directly into `<vault>/assets/` without round-tripping through base64.
+pub fn save_vault_attachment_from_path(
+    vault_root: &Path,
+    source_path: &Path,
+    override_name: Option<&str>,
+) -> Result<SavedAttachmentInfo, VaultError> {
+    if !vault_root.is_dir() {
+        return Err(VaultError::InvalidRoot(vault_root.display().to_string()));
+    }
+    if !source_path.is_file() {
+        return Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("附件源文件不存在: {}", source_path.display()),
+        )));
+    }
+    let raw_name = override_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            source_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "attachment".to_string());
+
+    let (stem, ext) = sanitize_attachment_filename(&raw_name);
+    let assets_dir = vault_root.join(VAULT_ASSETS_DIR);
+    fs::create_dir_all(&assets_dir)?;
+
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let stored_name = if ext.is_empty() {
+        format!("{stem}-{short_id}")
+    } else {
+        format!("{stem}-{short_id}.{ext}")
+    };
+    let display_name = if ext.is_empty() {
+        stem.clone()
+    } else {
+        format!("{stem}.{ext}")
+    };
+
+    let dest = assets_dir.join(&stored_name);
+    let size_bytes = fs::copy(source_path, &dest)?;
+
+    Ok(SavedAttachmentInfo {
+        rel_path: format!("{VAULT_ASSETS_DIR}/{stored_name}"),
+        file_name: display_name,
+        size_bytes,
+        mime_type: guess_attachment_mime(&ext).to_string(),
+        is_image: is_image_extension(&ext),
+    })
+}
+
+/// Inspect a vault attachment relative path (`assets/...`) safely and return its size, MIME & canonical path.
+pub fn inspect_vault_attachment(
+    vault_root: &Path,
+    rel_path: &str,
+) -> Result<VaultAttachmentMeta, VaultError> {
+    let full = resolve_vault_path(vault_root, rel_path)?;
+    let norm = normalize_rel_path(Path::new(rel_path))?;
+    let file_name = full
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| norm.clone());
+    let ext = full
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let meta = fs::metadata(&full).ok();
+    let exists = meta.as_ref().is_some_and(|m| m.is_file());
+    let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let abs_path = if exists {
+        full.canonicalize()
+            .unwrap_or(full)
+            .to_string_lossy()
+            .to_string()
+    } else {
+        full.to_string_lossy().to_string()
+    };
+
+    Ok(VaultAttachmentMeta {
+        rel_path: norm,
+        abs_path,
+        file_name,
+        size_bytes,
+        mime_type: guess_attachment_mime(&ext).to_string(),
+        is_image: is_image_extension(&ext),
+        exists,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +999,55 @@ mod tests {
         assert_eq!(trashed, 1);
         assert!(!dir.path().join("guides").exists());
         assert_eq!(list_trash_items(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_save_inspect_attachment_and_orphan_detection() {
+        let dir = TempDir::new().unwrap();
+        let (stem, ext) = sanitize_attachment_filename("../../需求 评审[v1].PDF");
+        assert_eq!(stem, "需求-评审_v1");
+        assert_eq!(ext, "pdf");
+
+        let saved = save_vault_attachment(dir.path(), "方案说明 2026.pdf", b"%PDF-1.7\n").unwrap();
+        assert!(saved.rel_path.starts_with("assets/方案说明-2026-"));
+        assert!(saved.rel_path.ends_with(".pdf"));
+        assert_eq!(saved.mime_type, "application/pdf");
+        assert!(!saved.is_image);
+        assert_eq!(saved.size_bytes, 9);
+
+        let meta = inspect_vault_attachment(dir.path(), &saved.rel_path).unwrap();
+        assert!(meta.exists);
+        assert_eq!(meta.size_bytes, 9);
+        assert_eq!(meta.mime_type, "application/pdf");
+
+        // Copy from external file path
+        let src_tmp = dir.path().join("_external_source.zip");
+        fs::write(&src_tmp, b"PK\x03\x04test").unwrap();
+        let copied =
+            save_vault_attachment_from_path(dir.path(), &src_tmp, Some("资料包.zip")).unwrap();
+        fs::remove_file(&src_tmp).unwrap();
+        assert!(copied.rel_path.starts_with("assets/资料包-"));
+        assert_eq!(copied.mime_type, "application/zip");
+        assert_eq!(copied.size_bytes, 8);
+
+        // Referenced via standard Markdown attachment link -> MUST NOT be flagged as orphan
+        create_note(
+            dir.path(),
+            "Docs",
+            &format!(
+                "# Docs\n\n[📎 {}]({})\n",
+                saved.file_name, saved.rel_path
+            ),
+        )
+        .unwrap();
+        let orphans = find_orphan_assets(dir.path()).unwrap();
+        assert!(
+            !orphans.iter().any(|o| o.rel_path == saved.rel_path),
+            "referenced non-image attachment must not be flagged as orphan"
+        );
+        assert!(
+            orphans.iter().any(|o| o.rel_path == copied.rel_path),
+            "unreferenced attachment should be detected as orphan"
+        );
     }
 }

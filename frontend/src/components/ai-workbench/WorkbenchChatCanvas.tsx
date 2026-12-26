@@ -29,7 +29,13 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import type { WorkbenchThreadStatus } from "../../lib/ipc";
+import {
+  aiWbReadLocalFilePreview,
+  openExternalUrl,
+  type LocalFilePreview,
+  type WorkbenchThreadStatus,
+} from "../../lib/ipc";
+import LocalFilePreviewModal from "./LocalFilePreviewModal";
 import type {
   AcpChatTurn,
   AcpPendingPermission,
@@ -99,6 +105,19 @@ const SHARED_MARKDOWN_RENDERER = (() => {
       `</div>`,
     ].join("");
   };
+  renderer.link = ({ href, title, tokens }) => {
+    const label = renderer.parser.parseInline(tokens);
+    const raw = (href ?? "").trim();
+    const isExternal = /^https?:\/\//i.test(raw);
+    const isMailto = /^mailto:/i.test(raw);
+    const titleAttr = title ? ` title="${escapeHtmlAttr(title)}"` : "";
+    if (isExternal || isMailto) {
+      return `<a href="${escapeHtmlAttr(raw)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
+    }
+    const localTitle =
+      title || "按住 Ctrl+点击 或直接点击以弹窗预览该文件";
+    return `<a href="#local-file" data-local-href="${escapeHtmlAttr(raw)}" title="${escapeHtmlAttr(localTitle)}">${label}</a>`;
+  };
   return renderer;
 })();
 
@@ -114,7 +133,7 @@ function renderSafeMarkdown(md: string): string {
     .replace(/<table(\s|>)/g, '<div class="docrun-ai-table-wrap"><table$1')
     .replace(/<\/table>/g, "</table></div>");
   return DOMPurify.sanitize(wrappedHtml, {
-    ADD_ATTR: ["data-copy-code"],
+    ADD_ATTR: ["data-copy-code", "data-local-href", "target", "rel"],
   });
 }
 
@@ -197,9 +216,11 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
 const MarkdownMessage = memo(function MarkdownMessage({
   content,
   isStreaming = false,
+  onOpenLocalLink,
 }: {
   content: string;
   isStreaming?: boolean;
+  onOpenLocalLink?: (rawHref: string, withCtrl: boolean) => void;
 }) {
   const visibleContent = useThrottledStreamValue(content, isStreaming, 75);
   const streamingBlocks = useMemo(
@@ -211,21 +232,45 @@ const MarkdownMessage = memo(function MarkdownMessage({
     [isStreaming, visibleContent]
   );
 
-  const handleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    const btn = target?.closest<HTMLButtonElement>("button[data-copy-code]");
-    if (!btn) return;
-    const codeEl = btn.closest("div")?.parentElement?.querySelector("pre > code");
-    const raw = codeEl?.textContent ?? "";
-    if (!raw) return;
-    void navigator.clipboard.writeText(raw).then(() => {
-      const prev = btn.textContent;
-      btn.textContent = "已复制";
-      window.setTimeout(() => {
-        btn.textContent = prev || "复制代码";
-      }, 1500);
-    });
-  }, []);
+  const handleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest<HTMLButtonElement>("button[data-copy-code]");
+      if (btn) {
+        const codeEl = btn
+          .closest("div")
+          ?.parentElement?.querySelector("pre > code");
+        const raw = codeEl?.textContent ?? "";
+        if (!raw) return;
+        void navigator.clipboard.writeText(raw).then(() => {
+          const prev = btn.textContent;
+          btn.textContent = "已复制";
+          window.setTimeout(() => {
+            btn.textContent = prev || "复制代码";
+          }, 1500);
+        });
+        return;
+      }
+
+      const anchor = target?.closest<HTMLAnchorElement>("a");
+      if (!anchor) return;
+      const localHref = anchor.getAttribute("data-local-href");
+      if (localHref) {
+        e.preventDefault();
+        onOpenLocalLink?.(localHref, Boolean(e.ctrlKey || e.metaKey));
+        return;
+      }
+      const href = (anchor.getAttribute("href") ?? "").trim();
+      if (/^https?:\/\//i.test(href)) {
+        e.preventDefault();
+        void openExternalUrl(href);
+      } else if (/^file:\/\//i.test(href)) {
+        e.preventDefault();
+        onOpenLocalLink?.(href, Boolean(e.ctrlKey || e.metaKey));
+      }
+    },
+    [onOpenLocalLink]
+  );
 
   return (
     <div onClick={handleClick} className="docrun-ai-prose max-w-none">
@@ -423,6 +468,7 @@ interface ChatTurnItemProps {
   onToggleTools: (turnId: string) => void;
   onCopy: (turnId: string, text: string) => void;
   onOpenLightbox: (img: { src: string; alt: string }) => void;
+  onOpenLocalLink: (rawHref: string, withCtrl: boolean) => void;
   onSaveMemory?: (content: string) => void;
   onInsertToNote: (markdown: string) => void;
   onCreateNote: (title: string, content: string) => void;
@@ -443,6 +489,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
   onToggleTools,
   onCopy,
   onOpenLightbox,
+  onOpenLocalLink,
   onSaveMemory,
   onInsertToNote,
   onCreateNote,
@@ -640,6 +687,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
           <MarkdownMessage
             content={turn.content}
             isStreaming={isStreamingTurn}
+            onOpenLocalLink={onOpenLocalLink}
           />
         ) : isStreamingTurn ? (
           <div className="flex items-center gap-2.5 py-1 text-xs text-slate-400">
@@ -768,6 +816,22 @@ export default function WorkbenchChatCanvas({
     src: string;
     alt: string;
   } | null>(null);
+  const [filePreviewState, setFilePreviewState] = useState<{
+    open: boolean;
+    loading: boolean;
+    rawHref: string;
+    preview: LocalFilePreview | null;
+    error: string | null;
+  }>({
+    open: false,
+    loading: false,
+    rawHref: "",
+    preview: null,
+    error: null,
+  });
+  const effectiveCwdRef = useRef<string | null>(null);
+  const remoteRef = useRef(project?.remote ?? null);
+  remoteRef.current = project?.remote ?? null;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const onSaveMemoryRef = useRef(onSaveMemory);
@@ -802,6 +866,41 @@ export default function WorkbenchChatCanvas({
     []
   );
 
+  const handleOpenLocalLink = useCallback((rawHref: string) => {
+    const clean = rawHref.trim();
+    if (!clean) return;
+    setFilePreviewState({
+      open: true,
+      loading: true,
+      rawHref: clean,
+      preview: null,
+      error: null,
+    });
+    void aiWbReadLocalFilePreview(
+      clean,
+      effectiveCwdRef.current,
+      remoteRef.current
+    )
+      .then((preview) => {
+        setFilePreviewState({
+          open: true,
+          loading: false,
+          rawHref: clean,
+          preview,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        setFilePreviewState({
+          open: true,
+          loading: false,
+          rawHref: clean,
+          preview: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }, []);
+
   useEffect(() => {
     if (!lightboxImage) return;
     const onKey = (e: KeyboardEvent) => {
@@ -813,6 +912,7 @@ export default function WorkbenchChatCanvas({
 
   const turns: AcpChatTurn[] = thread?.turns ?? [];
   const effectiveCwd = thread?.worktree?.path ?? project?.path ?? null;
+  effectiveCwdRef.current = effectiveCwd;
   const activeModelLabel = useMemo(() => {
     const opt = status?.config_options?.find(
       (o) => o.category === "model" || o.id.toLowerCase().includes("model")
@@ -1128,6 +1228,7 @@ export default function WorkbenchChatCanvas({
                 onToggleTools={handleToggleTools}
                 onCopy={handleCopy}
                 onOpenLightbox={handleOpenLightbox}
+                onOpenLocalLink={handleOpenLocalLink}
                 onSaveMemory={onSaveMemory ? stableSaveMemory : undefined}
                 onInsertToNote={stableInsertToNote}
                 onCreateNote={stableCreateNote}
@@ -1225,6 +1326,21 @@ export default function WorkbenchChatCanvas({
           />
         </div>
       )}
+
+      {/* Ctrl+Click / Click Local Markdown & Code File Preview Dialog */}
+      <LocalFilePreviewModal
+        open={filePreviewState.open}
+        loading={filePreviewState.loading}
+        error={filePreviewState.error}
+        preview={filePreviewState.preview}
+        rawHref={filePreviewState.rawHref}
+        onClose={() =>
+          setFilePreviewState((prev) => ({ ...prev, open: false }))
+        }
+        onOpenHref={handleOpenLocalLink}
+        onInsertToNote={stableInsertToNote}
+        onCreateNote={stableCreateNote}
+      />
     </div>
   );
 }

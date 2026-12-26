@@ -239,6 +239,32 @@ export function buildMockSnapshot(): VaultSnapshot {
 
 // --- Android Native In-App Reader WebView Bridge ---
 
+export interface AndroidPickedMediaItem {
+  fileName: string;
+  mimeType: string;
+  isImage: boolean;
+  cachePath: string;
+  sizeBytes: number;
+  origCachePath?: string;
+  origSizeBytes?: number;
+  origWidth?: number;
+  origHeight?: number;
+  stdCachePath?: string;
+  stdSizeBytes?: number;
+  stdWidth?: number;
+  stdHeight?: number;
+  previewDataUrl?: string;
+}
+
+export interface AndroidMediaCallResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  text?: string;
+  item?: AndroidPickedMediaItem;
+  items?: AndroidPickedMediaItem[];
+}
+
 export interface DocRunAndroidNativeBridge {
   isEinkEdition?: () => boolean;
   setVolumePagingEnabled?: (enabled: boolean) => void;
@@ -250,18 +276,35 @@ export interface DocRunAndroidNativeBridge {
   readerOpenWebview?: (url: string) => void;
   readerWebviewFetch?: (requestId: string, url: string) => void;
   readerWebviewCapture?: (requestId: string) => void;
+  hasCamera?: () => boolean;
+  capturePhoto?: (requestId: string) => void;
+  scanQrCode?: (requestId: string) => void;
+  pickPhotos?: (requestId: string) => void;
+  pickAttachments?: (requestId: string) => void;
+  openAttachment?: (
+    absPath: string,
+    mimeType: string,
+    shareOnly: boolean
+  ) => boolean;
 }
 
 export type AndroidIncomingIntent =
   | { type: "open_file"; fileName: string; content: string }
   | { type: "open_ebook"; fileName: string; cachePath: string }
   | { type: "open_url"; url: string; title?: string }
-  | { type: "share_text"; title?: string; text: string };
+  | { type: "share_text"; title?: string; text: string }
+  | { type: "share_images"; items: AndroidPickedMediaItem[] }
+  | { type: "remote_pair"; url: string };
 
 export const pendingAndroidReaderCalls = new Map<
   string,
   (result: WebviewFetchResult) => void
 >();
+const pendingAndroidMediaCalls = new Map<
+  string,
+  (result: AndroidMediaCallResult) => void
+>();
+let androidMediaReqSeq = 0;
 const androidReaderPushListeners = new Set<
   (result: WebviewFetchResult) => void
 >();
@@ -282,6 +325,10 @@ export function getAndroidNativeBridge(): DocRunAndroidNativeBridge | null {
       reqId: string,
       res: WebviewFetchResult
     ) => void;
+    __docrunResolveAndroidMedia?: (
+      reqId: string,
+      res: AndroidMediaCallResult
+    ) => void;
     __docrunPushAndroidReader?: (res: WebviewFetchResult) => void;
     __docrunAndroidIntent?: (intent: AndroidIncomingIntent) => void;
     __docrunBaiduOAuth?: (payload: { url: string }) => void;
@@ -293,6 +340,13 @@ export function getAndroidNativeBridge(): DocRunAndroidNativeBridge | null {
       const resolver = pendingAndroidReaderCalls.get(reqId);
       if (resolver) {
         pendingAndroidReaderCalls.delete(reqId);
+        resolver(res);
+      }
+    };
+    w.__docrunResolveAndroidMedia = (reqId, res) => {
+      const resolver = pendingAndroidMediaCalls.get(reqId);
+      if (resolver) {
+        pendingAndroidMediaCalls.delete(reqId);
         resolver(res);
       }
     };
@@ -377,4 +431,95 @@ export function onAndroidReaderPush(
   return () => {
     androidReaderPushListeners.delete(handler);
   };
+}
+
+export function hasAndroidNativeCamera(): boolean {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge?.hasCamera) return false;
+  try {
+    return Boolean(bridge.hasCamera());
+  } catch {
+    return false;
+  }
+}
+
+function invokeAndroidMediaBridge(
+  invoker: (bridge: DocRunAndroidNativeBridge, reqId: string) => boolean
+): Promise<AndroidMediaCallResult> {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge) {
+    return Promise.resolve({
+      ok: false,
+      cancelled: false,
+      error: "当前环境不支持 Android 原生媒体桥接",
+    });
+  }
+  const reqId = `media_${Date.now()}_${++androidMediaReqSeq}`;
+  return new Promise<AndroidMediaCallResult>((resolve) => {
+    pendingAndroidMediaCalls.set(reqId, resolve);
+    try {
+      const started = invoker(bridge, reqId);
+      if (!started) {
+        pendingAndroidMediaCalls.delete(reqId);
+        resolve({
+          ok: false,
+          cancelled: false,
+          error: "当前版本未启用该原生能力",
+        });
+      }
+    } catch (err) {
+      pendingAndroidMediaCalls.delete(reqId);
+      resolve({
+        ok: false,
+        cancelled: false,
+        error: String(err),
+      });
+    }
+  });
+}
+
+export function androidCapturePhoto(): Promise<AndroidMediaCallResult> {
+  return invokeAndroidMediaBridge((bridge, reqId) => {
+    if (!bridge.capturePhoto) return false;
+    bridge.capturePhoto(reqId);
+    return true;
+  });
+}
+
+export function androidScanQrCode(): Promise<AndroidMediaCallResult> {
+  return invokeAndroidMediaBridge((bridge, reqId) => {
+    if (!bridge.scanQrCode) return false;
+    bridge.scanQrCode(reqId);
+    return true;
+  });
+}
+
+export function androidPickPhotos(): Promise<AndroidMediaCallResult> {
+  return invokeAndroidMediaBridge((bridge, reqId) => {
+    if (!bridge.pickPhotos) return false;
+    bridge.pickPhotos(reqId);
+    return true;
+  });
+}
+
+export function androidPickAttachments(): Promise<AndroidMediaCallResult> {
+  return invokeAndroidMediaBridge((bridge, reqId) => {
+    if (!bridge.pickAttachments) return false;
+    bridge.pickAttachments(reqId);
+    return true;
+  });
+}
+
+export function androidOpenAttachment(
+  absPath: string,
+  mimeType: string,
+  shareOnly = false
+): boolean {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge?.openAttachment) return false;
+  try {
+    return Boolean(bridge.openAttachment(absPath, mimeType, shareOnly));
+  } catch {
+    return false;
+  }
 }

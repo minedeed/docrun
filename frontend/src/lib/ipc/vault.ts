@@ -3,8 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { NoteEntry, VaultSnapshot } from "./sharedTypes";
 import {
+  androidOpenAttachment,
   buildMockSnapshot,
   companionApiFetch,
+  getAndroidNativeBridge,
   getCompanionClientConfig,
   isTauriRuntime,
   MOCK_NOTES,
@@ -551,6 +553,147 @@ export async function saveVaultImage(
     bytes: Array.from(bytes),
     ext,
   });
+}
+
+export interface SavedAttachmentInfo {
+  rel_path: string;
+  file_name: string;
+  size_bytes: number;
+  mime_type: string;
+  is_image: boolean;
+}
+
+export interface VaultAttachmentMeta {
+  rel_path: string;
+  abs_path: string;
+  file_name: string;
+  size_bytes: number;
+  mime_type: string;
+  is_image: boolean;
+  exists: boolean;
+}
+
+export async function saveVaultAttachment(
+  fileName: string,
+  bytes: Uint8Array
+): Promise<SavedAttachmentInfo> {
+  if (!isTauriRuntime()) {
+    const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
+    const isImg = [
+      "png",
+      "jpg",
+      "jpeg",
+      "gif",
+      "webp",
+      "avif",
+      "svg",
+      "bmp",
+    ].includes(ext);
+    return {
+      rel_path: `assets/${fileName}`,
+      file_name: fileName,
+      size_bytes: bytes.byteLength,
+      mime_type: isImg
+        ? `image/${ext === "jpg" ? "jpeg" : ext}`
+        : "application/octet-stream",
+      is_image: isImg,
+    };
+  }
+  return invoke<SavedAttachmentInfo>("vault_save_attachment", {
+    fileName,
+    bytesBase64: uint8ToBase64(bytes),
+  });
+}
+
+export async function saveVaultAttachmentBase64(
+  fileName: string,
+  bytesBase64: string
+): Promise<SavedAttachmentInfo> {
+  if (!isTauriRuntime()) {
+    const approxBytes = Math.floor((bytesBase64.length * 3) / 4);
+    const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
+    const isImg = [
+      "png",
+      "jpg",
+      "jpeg",
+      "gif",
+      "webp",
+      "avif",
+      "svg",
+      "bmp",
+    ].includes(ext);
+    return {
+      rel_path: `assets/${fileName}`,
+      file_name: fileName,
+      size_bytes: approxBytes,
+      mime_type: isImg
+        ? `image/${ext === "jpg" ? "jpeg" : ext}`
+        : "application/octet-stream",
+      is_image: isImg,
+    };
+  }
+  return invoke<SavedAttachmentInfo>("vault_save_attachment", {
+    fileName,
+    bytesBase64,
+  });
+}
+
+export async function saveVaultAttachmentFromPath(
+  sourcePath: string,
+  overrideName?: string
+): Promise<SavedAttachmentInfo> {
+  return invoke<SavedAttachmentInfo>("vault_save_attachment_from_path", {
+    sourcePath,
+    overrideName: overrideName ?? null,
+  });
+}
+
+export async function inspectVaultAttachment(
+  relPath: string
+): Promise<VaultAttachmentMeta | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<VaultAttachmentMeta>("vault_inspect_attachment", {
+      relPath,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function openVaultAttachment(
+  relPath: string,
+  options?: { revealInFolder?: boolean; shareOnly?: boolean }
+): Promise<VaultAttachmentMeta> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前预览模式不支持打开本地附件");
+  }
+  const meta = await invoke<VaultAttachmentMeta>("vault_open_attachment", {
+    relPath,
+    revealInFolder: Boolean(options?.revealInFolder),
+  });
+  if (getAndroidNativeBridge()?.openAttachment) {
+    const ok = androidOpenAttachment(
+      meta.abs_path,
+      meta.mime_type,
+      Boolean(options?.shareOnly)
+    );
+    if (!ok) {
+      throw new Error("未能调起系统应用处理该附件");
+    }
+  }
+  return meta;
+}
+
+export async function pickDesktopAttachments(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await openDialog({
+    multiple: true,
+    directory: false,
+    title: "选择要添加到笔记的附件",
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
 }
 
 export async function loadVaultAssetBlobUrl(

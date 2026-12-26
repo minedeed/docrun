@@ -1,0 +1,21 @@
+name = "docrun-relay"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+# Mounted under https://docrun.ink/relay/* (more specific route takes precedence over root worker)
+routes = [
+  { pattern = "docrun.ink/relay/*", zone_name = "docrun.ink" }
+]
+
+[[durable_objects.bindings]]
+name = "PAIRING_DIR"
+class_name = "PairingDirectoryDO"
+
+[[durable_objects.bindings]]
+name = "HOST_ROOM"
+class_name = "HostRoomDO"
+
+# Required on Cloudflare Workers Free plan (SQLite-backed Durable Objects)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairingDirectoryDO", "HostRoomDO"]

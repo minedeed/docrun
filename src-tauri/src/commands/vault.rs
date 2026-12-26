@@ -4,14 +4,16 @@ use docrun_vault::{
     clean_orphan_assets, compute_vault_activity_stats, create_folder, create_note,
     create_vault_backup, delete_folder, delete_vault_backup, empty_trash, ensure_starter_vault,
     find_orphan_assets, get_note_backlinks, get_vault_graph, git_vault_init, git_vault_set_remote,
-    git_vault_status, git_vault_sync, index_single_note, list_note_history, list_sync_conflicts,
-    list_trash_items, list_vault_backups, list_vault_tags, move_to_trash, open_vault,
-    purge_trash_item, read_note, read_note_revision, rebuild_vault_index, remove_note_from_index,
-    rename_folder, rename_note, resolve_vault_path, resolve_wikilink, restore_trash_item,
-    restore_vault_backup, rewrite_wikilinks_on_rename, save_image_asset, search_vault,
+    git_vault_status, git_vault_sync, index_single_note, inspect_vault_attachment,
+    list_note_history, list_sync_conflicts, list_trash_items, list_vault_backups, list_vault_tags,
+    move_to_trash, open_vault, purge_trash_item, read_note, read_note_revision,
+    rebuild_vault_index, remove_note_from_index, rename_folder, rename_note, resolve_vault_path,
+    resolve_wikilink, restore_trash_item, restore_vault_backup, rewrite_wikilinks_on_rename,
+    save_image_asset, save_vault_attachment_base64, save_vault_attachment_from_path, search_vault,
     vault_find_replace, BacklinkItem, BackupSnapshot, GitSyncResult, GitVaultStatus, NoteEntry,
-    NoteRevision, OrphanAssetInfo, OrphanCleanResult, SearchHit, SyncConflictPair, TagSummary,
-    TrashItem, VaultActivityStats, VaultGraph, VaultReplaceReport, VaultSnapshot,
+    NoteRevision, OrphanAssetInfo, OrphanCleanResult, SavedAttachmentInfo, SearchHit,
+    SyncConflictPair, TagSummary, TrashItem, VaultActivityStats, VaultAttachmentMeta, VaultGraph,
+    VaultReplaceReport, VaultSnapshot,
 };
 use tauri::ipc::Response;
 use tauri::{AppHandle, State};
@@ -489,6 +491,129 @@ pub fn vault_save_image(
 ) -> Result<String, String> {
     let root = active_vault_root(&state)?;
     save_image_asset(&root, &bytes, &ext).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn vault_save_attachment(
+    state: State<'_, AppState>,
+    file_name: String,
+    bytes_base64: String,
+) -> Result<SavedAttachmentInfo, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || {
+        save_vault_attachment_base64(&root, &file_name, &bytes_base64).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("vault_save_attachment task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_save_attachment_from_path(
+    state: State<'_, AppState>,
+    source_path: String,
+    override_name: Option<String>,
+) -> Result<SavedAttachmentInfo, String> {
+    let root = active_vault_root(&state)?;
+    mark_internal_write(&state);
+    tokio::task::spawn_blocking(move || {
+        save_vault_attachment_from_path(
+            &root,
+            &PathBuf::from(source_path),
+            override_name.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("vault_save_attachment_from_path task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_inspect_attachment(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<VaultAttachmentMeta, String> {
+    let root = active_vault_root(&state)?;
+    tokio::task::spawn_blocking(move || {
+        inspect_vault_attachment(&root, &rel_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("vault_inspect_attachment task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vault_open_attachment(
+    state: State<'_, AppState>,
+    rel_path: String,
+    reveal_in_folder: Option<bool>,
+) -> Result<VaultAttachmentMeta, String> {
+    let root = active_vault_root(&state)?;
+    let meta = tokio::task::spawn_blocking(move || {
+        inspect_vault_attachment(&root, &rel_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("vault_open_attachment task failed: {e}"))??;
+
+    if !meta.exists {
+        return Err(format!("附件文件不存在: {}", meta.rel_path));
+    }
+
+    #[cfg(desktop)]
+    {
+        let reveal = reveal_in_folder.unwrap_or(false);
+        let abs = meta.abs_path.clone();
+        let target_path = PathBuf::from(&abs);
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            if reveal {
+                cmd.arg("-R").arg(&target_path);
+            } else {
+                cmd.arg(&target_path);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("打开附件失败: {e}"))?;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if reveal {
+                std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", target_path.display()))
+                    .spawn()
+                    .map_err(|e| format!("在资源管理器中显示失败: {e}"))?;
+            } else {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &abs])
+                    .spawn()
+                    .map_err(|e| format!("打开附件失败: {e}"))?;
+            }
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let open_target = if reveal {
+                target_path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or(target_path)
+            } else {
+                target_path
+            };
+            std::process::Command::new("xdg-open")
+                .arg(&open_target)
+                .spawn()
+                .map_err(|e| format!("打开附件失败: {e}"))?;
+        }
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = reveal_in_folder;
+    }
+
+    Ok(meta)
 }
 
 #[tauri::command]

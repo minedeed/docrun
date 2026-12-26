@@ -23,6 +23,7 @@ import {
   ArrowDownAZ,
   Bold,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clipboard,
@@ -43,6 +44,7 @@ import {
   List,
   ListOrdered,
   Minus,
+  Paperclip,
   PlayCircle,
   Quote,
   Redo2,
@@ -59,11 +61,33 @@ import {
   X,
 } from "lucide-react";
 import {
+  androidCapturePhoto,
+  androidPickAttachments,
+  androidPickPhotos,
+  hasAndroidNativeCamera,
+  isMobilePlatform,
+  isTauriRuntime,
+  largeFileInspect,
   onAndroidHardwarePageTurn,
   openExternalUrl,
-  saveVaultImage,
+  pickDesktopAttachments,
+  saveVaultAttachment,
+  saveVaultAttachmentBase64,
+  saveVaultAttachmentFromPath,
+  type AndroidPickedMediaItem,
   type BacklinkItem,
+  type SavedAttachmentInfo,
+  type VaultAttachmentMeta,
 } from "../lib/ipc";
+import { getAndroidNativeBridge } from "../lib/ipc/transport";
+import {
+  LARGE_ATTACHMENT_WARN_BYTES,
+  buildAttachmentMarkdown,
+  isImageFileName,
+  prepareBrowserImageForConfirm,
+  type PhotoConfirmCandidate,
+} from "../lib/attachments";
+import { useIsCompactLayout } from "../lib/useCompactLayout";
 import {
   clearDoubleTapArtifacts,
   createDoubleTapTracker,
@@ -118,6 +142,13 @@ import {
   TocBlockNode,
 } from "./ExtendedMarkdownNodes";
 import { FrontmatterNode } from "./FrontmatterNode";
+import AttachmentPickerModal, {
+  type LargeFileWarningItem,
+} from "./AttachmentPickerModal";
+import {
+  VaultAttachment,
+  setVaultAttachmentActionHandlers,
+} from "./VaultAttachmentNode";
 import { MathBlock, MathInline } from "./MathNodes";
 import { RunnableCodeBlock } from "./RunnableCodeBlock";
 import { notifyEditorTyping, VaultImage } from "./VaultImageNode";
@@ -357,6 +388,15 @@ const SLASH_ITEMS: SlashCommandItem[] = [
     run: (ed) => ed.chain().focus().toggleBlockquote().run(),
   },
   {
+    id: "attachment",
+    label: "插入图片 / 文件附件",
+    hint: "拍照 / 相册 / PDF / ZIP",
+    keywords: "attachment file image photo camera 附件 文件 图片 拍照 照片",
+    run: () => {
+      window.dispatchEvent(new CustomEvent("docrun://open-editor-attachment"));
+    },
+  },
+  {
     id: "details",
     label: "折叠块 (Details)",
     hint: "<details>",
@@ -441,6 +481,7 @@ interface MarkdownEditorProps {
   onAskAi?: (prompt: string) => void;
   onLookupText?: (text: string) => void;
   onShowToast?: (msg: string) => void;
+  onOpenPdfAttachment?: (meta: VaultAttachmentMeta) => void;
   fullscreenReading?: boolean;
   onToggleFullscreenReading?: () => void;
 }
@@ -468,9 +509,11 @@ const MarkdownEditor = memo(function MarkdownEditor({
   onAskAi,
   onLookupText,
   onShowToast,
+  onOpenPdfAttachment,
   fullscreenReading = false,
   onToggleFullscreenReading,
 }: MarkdownEditorProps) {
+  const isCompactLayout = useIsCompactLayout();
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onMarkDirtyRef = useRef(onMarkDirty);
@@ -479,6 +522,49 @@ const MarkdownEditor = memo(function MarkdownEditor({
   onBacklinkRef.current = onOpenReaderBacklink;
   const onWikilinkRef = useRef(onOpenWikilink);
   onWikilinkRef.current = onOpenWikilink;
+  const onShowToastRef = useRef(onShowToast);
+  onShowToastRef.current = onShowToast;
+  const onOpenPdfAttachmentRef = useRef(onOpenPdfAttachment);
+  onOpenPdfAttachmentRef.current = onOpenPdfAttachment;
+
+  // Attachment & camera picker state (shared across WYSIWYG & Source modes)
+  type PendingAttachmentJob =
+    | { kind: "browser-files"; files: File[] }
+    | { kind: "android-items"; items: AndroidPickedMediaItem[] }
+    | { kind: "desktop-paths"; paths: Array<{ path: string; name: string; sizeBytes: number }> };
+
+  const [attachModalMode, setAttachModalMode] = useState<
+    "closed" | "picker" | "photo-confirm" | "large-warning"
+  >("closed");
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [photoCandidate, setPhotoCandidate] =
+    useState<PhotoConfirmCandidate | null>(null);
+  const [largeWarningItems, setLargeWarningItems] = useState<
+    LargeFileWarningItem[]
+  >([]);
+  const pendingLargeJobRef = useRef<PendingAttachmentJob | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const openAttachmentPickerRef = useRef<() => void>(() => {});
+  const processDroppedOrPastedFilesRef = useRef<(files: File[]) => void>(
+    () => {}
+  );
+
+  const canTakePhoto = useMemo(() => {
+    const androidBridge = getAndroidNativeBridge();
+    if (androidBridge) {
+      return hasAndroidNativeCamera();
+    }
+    return isMobilePlatform() || isCompactLayout;
+  }, [isCompactLayout]);
+
+  useEffect(() => {
+    setVaultAttachmentActionHandlers({
+      onToast: (msg) => onShowToastRef.current?.(msg),
+      onOpenPdfInReader: (meta) => onOpenPdfAttachmentRef.current?.(meta),
+    });
+  }, []);
 
   const lastEmittedMdRef = useRef(markdown);
   const loadedNoteKeyRef = useRef(noteKey);
@@ -585,6 +671,7 @@ const MarkdownEditor = memo(function MarkdownEditor({
         autolink: true,
         protocols: ["http", "https", "mailto", "wikilink"],
       }),
+      VaultAttachment,
       VaultImage,
       FastEmptyPlaceholder,
     ],
@@ -626,30 +713,30 @@ const MarkdownEditor = memo(function MarkdownEditor({
         }
         return false;
       },
-      handlePaste: (view, event) => {
+      handlePaste: (_view, event) => {
         const items = event.clipboardData?.items;
         if (!items) return false;
+        const pastedFiles: File[] = [];
         for (const item of Array.from(items)) {
-          if (item.type.startsWith("image/")) {
-            const file = item.getAsFile();
-            if (!file) continue;
-            event.preventDefault();
-            const ext = item.type.split("/")[1]?.replace("+xml", "") || "png";
-            void file.arrayBuffer().then(async (buf) => {
-              const relPath = await saveVaultImage(new Uint8Array(buf), ext);
-              const { schema } = view.state;
-              const imgNode = schema.nodes.image?.create({
-                src: relPath,
-                alt: "image",
-              });
-              if (imgNode) {
-                view.dispatch(view.state.tr.replaceSelectionWith(imgNode));
-              }
-            });
-            return true;
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) pastedFiles.push(f);
           }
         }
+        if (pastedFiles.length > 0) {
+          event.preventDefault();
+          processDroppedOrPastedFilesRef.current(pastedFiles);
+          return true;
+        }
         return false;
+      },
+      handleDrop: (_view, event, _slice, moved) => {
+        if (moved) return false;
+        const droppedFiles = Array.from(event.dataTransfer?.files ?? []);
+        if (droppedFiles.length === 0) return false;
+        event.preventDefault();
+        processDroppedOrPastedFilesRef.current(droppedFiles);
+        return true;
       },
     },
     onUpdate: ({ editor: ed }) => {
@@ -2235,6 +2322,479 @@ const MarkdownEditor = memo(function MarkdownEditor({
     ]
   );
 
+  const insertSavedAttachments = useCallback(
+    (items: Array<{ saved: SavedAttachmentInfo; caption?: string }>) => {
+      if (items.length === 0) return;
+      if (mode === "source") {
+        const lines = items.map(({ saved, caption }) =>
+          saved.is_image
+            ? `![${caption || saved.file_name}](${saved.rel_path})`
+            : buildAttachmentMarkdown(saved.file_name, saved.rel_path)
+        );
+        const block = `${lines.join("\n")}\n`;
+        if (sourceCmRef.current) {
+          sourceCmRef.current.insertAtCursor(block);
+        } else {
+          onChangeRef.current(`${markdown}\n${block}`);
+        }
+        return;
+      }
+
+      if (!editor || editor.isDestroyed) return;
+      const nodes: Array<Record<string, unknown>> = [];
+      items.forEach(({ saved, caption }, idx) => {
+        if (saved.is_image) {
+          nodes.push({
+            type: "image",
+            attrs: {
+              src: saved.rel_path,
+              alt: caption || saved.file_name,
+            },
+          });
+        } else {
+          nodes.push({
+            type: "vaultAttachment",
+            attrs: {
+              href: saved.rel_path,
+              name: saved.file_name,
+            },
+          });
+        }
+        if (idx < items.length - 1) {
+          nodes.push({ type: "text", text: " " });
+        }
+      });
+      editor.chain().focus().insertContent(nodes).run();
+    },
+    [editor, markdown, mode]
+  );
+
+  const commitBrowserFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      setAttachBusy(true);
+      try {
+        const savedList: Array<{ saved: SavedAttachmentInfo }> = [];
+        for (const f of files) {
+          const buf = await f.arrayBuffer();
+          const saved = await saveVaultAttachment(
+            f.name || `attachment-${Date.now()}`,
+            new Uint8Array(buf)
+          );
+          savedList.push({ saved });
+        }
+        insertSavedAttachments(savedList);
+        onShowToastRef.current?.(
+          savedList.length === 1
+            ? `已插入：${savedList[0].saved.file_name}`
+            : `已插入 ${savedList.length} 个附件`
+        );
+      } catch (err) {
+        onShowToastRef.current?.(`保存附件失败：${String(err)}`);
+      } finally {
+        setAttachBusy(false);
+        setAttachModalMode("closed");
+        pendingLargeJobRef.current = null;
+      }
+    },
+    [insertSavedAttachments]
+  );
+
+  const commitAndroidMediaItems = useCallback(
+    async (items: AndroidPickedMediaItem[]) => {
+      if (items.length === 0) return;
+      setAttachBusy(true);
+      try {
+        const savedList: Array<{ saved: SavedAttachmentInfo }> = [];
+        for (const it of items) {
+          const srcPath = it.isImage
+            ? it.stdCachePath || it.cachePath
+            : it.cachePath;
+          const saved = await saveVaultAttachmentFromPath(srcPath, it.fileName);
+          savedList.push({ saved });
+        }
+        insertSavedAttachments(savedList);
+        onShowToastRef.current?.(
+          savedList.length === 1
+            ? `已插入：${savedList[0].saved.file_name}`
+            : `已插入 ${savedList.length} 个附件`
+        );
+      } catch (err) {
+        onShowToastRef.current?.(`保存附件失败：${String(err)}`);
+      } finally {
+        setAttachBusy(false);
+        setAttachModalMode("closed");
+        pendingLargeJobRef.current = null;
+      }
+    },
+    [insertSavedAttachments]
+  );
+
+  const commitDesktopPathItems = useCallback(
+    async (
+      paths: Array<{ path: string; name: string; sizeBytes: number }>
+    ) => {
+      if (paths.length === 0) return;
+      setAttachBusy(true);
+      try {
+        const savedList: Array<{ saved: SavedAttachmentInfo }> = [];
+        for (const p of paths) {
+          const saved = await saveVaultAttachmentFromPath(p.path, p.name);
+          savedList.push({ saved });
+        }
+        insertSavedAttachments(savedList);
+        onShowToastRef.current?.(
+          savedList.length === 1
+            ? `已插入：${savedList[0].saved.file_name}`
+            : `已插入 ${savedList.length} 个附件`
+        );
+      } catch (err) {
+        onShowToastRef.current?.(`保存附件失败：${String(err)}`);
+      } finally {
+        setAttachBusy(false);
+        setAttachModalMode("closed");
+        pendingLargeJobRef.current = null;
+      }
+    },
+    [insertSavedAttachments]
+  );
+
+  const handleBrowserFilesWithWarning = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      const oversized = files
+        .filter((f) => !isImageFileName(f.name) && f.size > LARGE_ATTACHMENT_WARN_BYTES)
+        .map((f) => ({ fileName: f.name, sizeBytes: f.size }));
+      if (oversized.length > 0) {
+        pendingLargeJobRef.current = { kind: "browser-files", files };
+        setLargeWarningItems(oversized);
+        setAttachModalMode("large-warning");
+        return;
+      }
+      void commitBrowserFiles(files);
+    },
+    [commitBrowserFiles]
+  );
+
+  processDroppedOrPastedFilesRef.current = handleBrowserFilesWithWarning;
+
+  const openAttachmentPicker = useCallback(() => {
+    setAttachModalMode("picker");
+  }, []);
+  openAttachmentPickerRef.current = openAttachmentPicker;
+
+  useEffect(() => {
+    const onOpenEvt = () => openAttachmentPickerRef.current();
+    window.addEventListener("docrun://open-editor-attachment", onOpenEvt);
+    return () =>
+      window.removeEventListener("docrun://open-editor-attachment", onOpenEvt);
+  }, []);
+
+  const toPhotoCandidateFromAndroid = (
+    item: AndroidPickedMediaItem,
+    source: "camera" | "gallery"
+  ): PhotoConfirmCandidate => ({
+    fileName: item.fileName,
+    mimeType: item.mimeType || "image/jpeg",
+    previewDataUrl: item.previewDataUrl || "",
+    stdCachePath: item.stdCachePath || item.cachePath,
+    origCachePath: item.origCachePath || item.cachePath,
+    stdSizeBytes: item.stdSizeBytes ?? item.sizeBytes,
+    origSizeBytes: item.origSizeBytes ?? item.sizeBytes,
+    stdWidth: item.stdWidth,
+    stdHeight: item.stdHeight,
+    origWidth: item.origWidth,
+    origHeight: item.origHeight,
+    source,
+  });
+
+  const handleChooseCamera = useCallback(async () => {
+    const androidBridge = getAndroidNativeBridge();
+    if (androidBridge?.capturePhoto) {
+      setAttachBusy(true);
+      try {
+        const res = await androidCapturePhoto();
+        if (res.cancelled) {
+          setAttachModalMode("closed");
+          return;
+        }
+        if (!res.ok || !res.item) {
+          onShowToastRef.current?.(res.error || "拍照失败");
+          setAttachModalMode("closed");
+          return;
+        }
+        setPhotoCandidate(toPhotoCandidateFromAndroid(res.item, "camera"));
+        setAttachModalMode("photo-confirm");
+      } finally {
+        setAttachBusy(false);
+      }
+      return;
+    }
+    setAttachModalMode("closed");
+    cameraInputRef.current?.click();
+  }, []);
+
+  const handleChooseGallery = useCallback(async () => {
+    const androidBridge = getAndroidNativeBridge();
+    if (androidBridge?.pickPhotos) {
+      setAttachBusy(true);
+      try {
+        const res = await androidPickPhotos();
+        if (res.cancelled) {
+          setAttachModalMode("closed");
+          return;
+        }
+        const items = res.items ?? (res.item ? [res.item] : []);
+        if (!res.ok || items.length === 0) {
+          onShowToastRef.current?.(res.error || "未选择图片");
+          setAttachModalMode("closed");
+          return;
+        }
+        if (items.length === 1 && items[0].previewDataUrl) {
+          setPhotoCandidate(toPhotoCandidateFromAndroid(items[0], "gallery"));
+          setAttachModalMode("photo-confirm");
+          return;
+        }
+        await commitAndroidMediaItems(items);
+      } finally {
+        setAttachBusy(false);
+      }
+      return;
+    }
+    setAttachModalMode("closed");
+    galleryInputRef.current?.click();
+  }, [commitAndroidMediaItems]);
+
+  const handleChooseFiles = useCallback(async () => {
+    const androidBridge = getAndroidNativeBridge();
+    if (androidBridge?.pickAttachments) {
+      setAttachBusy(true);
+      try {
+        const res = await androidPickAttachments();
+        if (res.cancelled) {
+          setAttachModalMode("closed");
+          return;
+        }
+        const items = res.items ?? (res.item ? [res.item] : []);
+        if (!res.ok || items.length === 0) {
+          onShowToastRef.current?.(res.error || "未选择附件");
+          setAttachModalMode("closed");
+          return;
+        }
+        const oversized = items
+          .filter(
+            (it) => !it.isImage && it.sizeBytes > LARGE_ATTACHMENT_WARN_BYTES
+          )
+          .map((it) => ({ fileName: it.fileName, sizeBytes: it.sizeBytes }));
+        if (oversized.length > 0) {
+          pendingLargeJobRef.current = { kind: "android-items", items };
+          setLargeWarningItems(oversized);
+          setAttachModalMode("large-warning");
+          return;
+        }
+        await commitAndroidMediaItems(items);
+      } finally {
+        setAttachBusy(false);
+      }
+      return;
+    }
+
+    if (isTauriRuntime() && !isMobilePlatform()) {
+      setAttachBusy(true);
+      try {
+        const picked = await pickDesktopAttachments();
+        if (picked.length === 0) {
+          setAttachModalMode("closed");
+          return;
+        }
+        const entries: Array<{ path: string; name: string; sizeBytes: number }> = [];
+        for (const p of picked) {
+          const name = p.split(/[\\/]/).pop() || "attachment";
+          let sizeBytes = 0;
+          try {
+            const info = await largeFileInspect(p);
+            sizeBytes = info.byte_size;
+          } catch {
+            // Keep 0 if inspect fails
+          }
+          entries.push({ path: p, name, sizeBytes });
+        }
+        const oversized = entries
+          .filter(
+            (e) =>
+              !isImageFileName(e.name) && e.sizeBytes > LARGE_ATTACHMENT_WARN_BYTES
+          )
+          .map((e) => ({ fileName: e.name, sizeBytes: e.sizeBytes }));
+        if (oversized.length > 0) {
+          pendingLargeJobRef.current = { kind: "desktop-paths", paths: entries };
+          setLargeWarningItems(oversized);
+          setAttachModalMode("large-warning");
+          return;
+        }
+        await commitDesktopPathItems(entries);
+      } finally {
+        setAttachBusy(false);
+      }
+      return;
+    }
+
+    setAttachModalMode("closed");
+    fileInputRef.current?.click();
+  }, [commitAndroidMediaItems, commitDesktopPathItems]);
+
+  const handleConfirmPhoto = useCallback(
+    async (opts: {
+      mode: "standard" | "original" | "document";
+      caption: string;
+      enhancedBase64?: string;
+    }) => {
+      if (!photoCandidate) return;
+      setAttachBusy(true);
+      try {
+        let saved: SavedAttachmentInfo;
+        if (opts.mode === "document" && opts.enhancedBase64) {
+          saved = await saveVaultAttachmentBase64(
+            photoCandidate.fileName,
+            opts.enhancedBase64
+          );
+        } else if (opts.mode === "original") {
+          if (photoCandidate.origCachePath) {
+            saved = await saveVaultAttachmentFromPath(
+              photoCandidate.origCachePath,
+              photoCandidate.fileName
+            );
+          } else if (photoCandidate.origBase64) {
+            saved = await saveVaultAttachmentBase64(
+              photoCandidate.fileName,
+              photoCandidate.origBase64
+            );
+          } else {
+            throw new Error("未找到原图数据");
+          }
+        } else {
+          if (photoCandidate.stdCachePath) {
+            saved = await saveVaultAttachmentFromPath(
+              photoCandidate.stdCachePath,
+              photoCandidate.fileName
+            );
+          } else if (photoCandidate.stdBase64) {
+            saved = await saveVaultAttachmentBase64(
+              photoCandidate.fileName,
+              photoCandidate.stdBase64
+            );
+          } else {
+            throw new Error("未找到压缩图片数据");
+          }
+        }
+        insertSavedAttachments([{ saved, caption: opts.caption }]);
+        onShowToastRef.current?.(`已插入图片：${opts.caption || saved.file_name}`);
+        setPhotoCandidate(null);
+        setAttachModalMode("closed");
+      } catch (err) {
+        onShowToastRef.current?.(`插入图片失败：${String(err)}`);
+      } finally {
+        setAttachBusy(false);
+      }
+    },
+    [photoCandidate, insertSavedAttachments]
+  );
+
+  const handleConfirmLargeFiles = useCallback(async () => {
+    const job = pendingLargeJobRef.current;
+    if (!job) {
+      setAttachModalMode("closed");
+      return;
+    }
+    if (job.kind === "browser-files") {
+      await commitBrowserFiles(job.files);
+    } else if (job.kind === "android-items") {
+      await commitAndroidMediaItems(job.items);
+    } else if (job.kind === "desktop-paths") {
+      await commitDesktopPathItems(job.paths);
+    }
+  }, [commitAndroidMediaItems, commitBrowserFiles, commitDesktopPathItems]);
+
+  const dismissSoftKeyboard = useCallback(() => {
+    editor?.commands.blur();
+    const active = document.activeElement as HTMLElement | null;
+    if (active && typeof active.blur === "function") {
+      active.blur();
+    }
+  }, [editor]);
+
+  const attachmentOverlayNodes = (
+    <>
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          void prepareBrowserImageForConfirm(file, "camera").then((cand) => {
+            setPhotoCandidate(cand);
+            setAttachModalMode("photo-confirm");
+          });
+        }}
+      />
+      <input
+        ref={galleryInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          if (files.length === 0) return;
+          if (files.length === 1 && !/\.gif$/i.test(files[0].name)) {
+            void prepareBrowserImageForConfirm(files[0], "gallery").then(
+              (cand) => {
+                setPhotoCandidate(cand);
+                setAttachModalMode("photo-confirm");
+              }
+            );
+            return;
+          }
+          void commitBrowserFiles(files);
+        }}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          handleBrowserFilesWithWarning(files);
+        }}
+      />
+      <AttachmentPickerModal
+        mode={attachModalMode}
+        canTakePhoto={canTakePhoto}
+        isCompact={isCompactLayout}
+        busy={attachBusy}
+        photoCandidate={photoCandidate}
+        largeWarningItems={largeWarningItems}
+        onClose={() => {
+          setAttachModalMode("closed");
+          setPhotoCandidate(null);
+          pendingLargeJobRef.current = null;
+        }}
+        onChooseCamera={() => void handleChooseCamera()}
+        onChooseGallery={() => void handleChooseGallery()}
+        onChooseFiles={() => void handleChooseFiles()}
+        onRetakePhoto={() => void handleChooseCamera()}
+        onConfirmPhoto={(opts) => void handleConfirmPhoto(opts)}
+        onConfirmLargeFiles={() => void handleConfirmLargeFiles()}
+      />
+    </>
+  );
+
   const findBarNode = findOpen ? (
     <div className="docrun-no-print space-y-1.5 border-b border-slate-800/80 bg-slate-900/95 px-2.5 py-2 text-xs sm:px-4">
       <div className="flex flex-wrap items-center gap-1.5">
@@ -2366,11 +2926,20 @@ const MarkdownEditor = memo(function MarkdownEditor({
           openSourceContextMenu({ clientX: x, clientY: y })
         )}
       >
-        {!fullscreenReading && (
+        {!fullscreenReading && !isCompactLayout && (
           <div className="flex items-center justify-between border-b border-slate-800/70 bg-slate-950 px-3 py-1.5 text-xs text-slate-400 sm:px-4">
             <span>纯源码编辑模式</span>
             <div className="flex items-center gap-2">
               {isEinkTheme && <EinkNavModeToggle compact />}
+              <button
+                type="button"
+                onClick={openAttachmentPicker}
+                className="inline-flex items-center gap-1 rounded border border-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
+                title="插入图片或文件附件"
+              >
+                <Paperclip className="h-3 w-3" />
+                <span>附件</span>
+              </button>
               <button
                 type="button"
                 onClick={handleToggleFind}
@@ -2488,22 +3057,83 @@ const MarkdownEditor = memo(function MarkdownEditor({
             </button>
           </div>
         )}
+        {!fullscreenReading && isCompactLayout && (
+          <div className="docrun-no-print flex shrink-0 items-center gap-1 border-t border-slate-800/80 bg-slate-950 px-2 py-1.5 text-slate-300">
+            <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={openAttachmentPicker}
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 text-xs font-medium text-sky-300"
+                title="插入图片、拍照或文件附件"
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+                <span>附件</span>
+              </button>
+              {[
+                { label: "#", snippet: "# " },
+                { label: "B", snippet: "**文本**" },
+                { label: "待办", snippet: "- [ ] " },
+                { label: "代码", snippet: "`代码`" },
+                { label: ">", snippet: "> " },
+              ].map((btn) => (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => sourceCmRef.current?.insertAtCursor(btn.snippet)}
+                  className="inline-flex h-8 shrink-0 items-center rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 font-mono text-xs text-slate-300 active:bg-slate-800"
+                >
+                  {btn.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={handleToggleFind}
+                className={`inline-flex h-8 shrink-0 items-center justify-center rounded-lg px-2.5 ${
+                  findOpen ? "bg-sky-500/20 text-sky-300" : "text-slate-400"
+                }`}
+                title="查找与替换"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              {isEinkTheme && (
+                <span className="inline-flex shrink-0">
+                  <EinkNavModeToggle compact />
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={dismissSoftKeyboard}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/70 text-slate-400 active:bg-slate-800"
+              title="收起键盘"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </button>
+          </div>
+        )}
         <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
+        {attachmentOverlayNodes}
       </div>
     );
   }
 
   return (
     <div ref={containerRef} className="relative flex h-full flex-col">
-      {/* Compact WYSIWYG Formatting Bar (isolated so drag-selecting causes 0 editor re-renders) */}
-      {!fullscreenReading && editor && (
+      {/* Desktop WYSIWYG Formatting Bar at TOP (mobile moves it to the BOTTOM near thumbs & keyboard) */}
+      {!fullscreenReading && !isCompactLayout && editor && (
         <EditorToolbar
           editor={editor}
+          placement="top"
           notebookContextMode={notebookContextMode}
           setNotebookContextMode={setNotebookContextMode}
           triggerRunAll={triggerRunAll}
           findOpen={findOpen}
           onToggleFind={handleToggleFind}
+          onOpenAttachmentPicker={openAttachmentPicker}
+          onDismissKeyboard={dismissSoftKeyboard}
         />
       )}
 
@@ -2655,6 +3285,21 @@ const MarkdownEditor = memo(function MarkdownEditor({
         </div>
       )}
 
+      {/* Mobile WYSIWYG Formatting Bar anchored at BOTTOM right above the soft keyboard */}
+      {!fullscreenReading && isCompactLayout && editor && (
+        <EditorToolbar
+          editor={editor}
+          placement="bottom"
+          notebookContextMode={notebookContextMode}
+          setNotebookContextMode={setNotebookContextMode}
+          triggerRunAll={triggerRunAll}
+          findOpen={findOpen}
+          onToggleFind={handleToggleFind}
+          onOpenAttachmentPicker={openAttachmentPicker}
+          onDismissKeyboard={dismissSoftKeyboard}
+        />
+      )}
+
       {/* Floating Slash `/` Command Menu (Viewport-clamped for mobile) */}
       {slash?.open && filteredSlashItems.length > 0 && (
         <div
@@ -2748,17 +3393,22 @@ const MarkdownEditor = memo(function MarkdownEditor({
         </div>
       )}
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
+      {attachmentOverlayNodes}
     </div>
   );
 });
 
 function ToolbarBtn({
   active,
+  disabled = false,
+  compact = false,
   onClick,
   title,
   children,
 }: {
   active: boolean;
+  disabled?: boolean;
+  compact?: boolean;
   onClick: () => void;
   title: string;
   children: React.ReactNode;
@@ -2766,12 +3416,17 @@ function ToolbarBtn({
   return (
     <button
       type="button"
+      disabled={disabled}
+      onPointerDown={(e) => e.preventDefault()}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       title={title}
-      className={`rounded-md p-1.5 transition ${
+      className={`inline-flex shrink-0 items-center justify-center rounded-lg transition disabled:opacity-35 ${
+        compact ? "h-9 min-w-[36px] px-2" : "p-1.5"
+      } ${
         active
           ? "bg-sky-500/20 text-sky-300"
-          : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          : "text-slate-400 hover:bg-slate-800 hover:text-slate-100 active:bg-slate-800"
       }`}
     >
       {children}
@@ -2781,22 +3436,29 @@ function ToolbarBtn({
 
 const EditorToolbar = memo(function EditorToolbar({
   editor,
+  placement,
   notebookContextMode,
   setNotebookContextMode,
   triggerRunAll,
   findOpen,
   onToggleFind,
+  onOpenAttachmentPicker,
+  onDismissKeyboard,
 }: {
   editor: Editor;
+  placement: "top" | "bottom";
   notebookContextMode: boolean;
   setNotebookContextMode: (v: boolean) => void;
   triggerRunAll: () => void;
   findOpen: boolean;
   onToggleFind: () => void;
+  onOpenAttachmentPicker: () => void;
+  onDismissKeyboard: () => void;
 }) {
   const [, setTick] = useState(0);
   const appTheme = useDocRunStore((s) => s.appTheme);
   const isEinkTheme = appTheme === "eink" || isEinkEdition();
+  const isBottom = placement === "bottom";
 
   // Update toolbar active indicators lazily (debounced 140ms, never during pointer drag-selection)
   useEffect(() => {
@@ -2832,8 +3494,193 @@ const EditorToolbar = memo(function EditorToolbar({
     };
   }, [editor]);
 
+  if (isBottom) {
+    const iconCls = "h-4 w-4";
+    return (
+      <div className="docrun-no-print flex shrink-0 items-center gap-1 border-t border-slate-800/80 bg-slate-950 px-2 py-1.5 text-slate-300">
+        <button
+          type="button"
+          onPointerDown={(e) => e.preventDefault()}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onOpenAttachmentPicker}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 text-xs font-medium text-sky-300 active:bg-sky-500/25"
+          title="插入拍照、图片或文件附件"
+        >
+          <Paperclip className="h-4 w-4" />
+          <span>附件</span>
+        </button>
+
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto">
+          <ToolbarBtn
+            compact
+            active={false}
+            disabled={!editor.can().undo()}
+            onClick={() => editor.chain().focus().undo().run()}
+            title="撤销"
+          >
+            <Undo2 className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={false}
+            disabled={!editor.can().redo()}
+            onClick={() => editor.chain().focus().redo().run()}
+            title="重做"
+          >
+            <Redo2 className={iconCls} />
+          </ToolbarBtn>
+
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-slate-800" />
+
+          <ToolbarBtn
+            compact
+            active={editor.isActive("heading", { level: 1 })}
+            onClick={() =>
+              editor.chain().focus().toggleHeading({ level: 1 }).run()
+            }
+            title="一级标题"
+          >
+            <Heading1 className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("heading", { level: 2 })}
+            onClick={() =>
+              editor.chain().focus().toggleHeading({ level: 2 }).run()
+            }
+            title="二级标题"
+          >
+            <Heading2 className={iconCls} />
+          </ToolbarBtn>
+
+          <ToolbarBtn
+            compact
+            active={editor.isActive("bold")}
+            onClick={() => editor.chain().focus().toggleBold().run()}
+            title="加粗"
+          >
+            <Bold className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("italic")}
+            onClick={() => editor.chain().focus().toggleItalic().run()}
+            title="斜体"
+          >
+            <Italic className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("highlight")}
+            onClick={() => editor.chain().focus().toggleMark("highlight").run()}
+            title="高亮文本"
+          >
+            <Highlighter className={iconCls} />
+          </ToolbarBtn>
+
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-slate-800" />
+
+          <ToolbarBtn
+            compact
+            active={editor.isActive("taskList")}
+            onClick={() => editor.chain().focus().toggleTaskList().run()}
+            title="任务列表"
+          >
+            <CheckSquare className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("bulletList")}
+            onClick={() => editor.chain().focus().toggleBulletList().run()}
+            title="无序列表"
+          >
+            <List className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("orderedList")}
+            onClick={() => editor.chain().focus().toggleOrderedList().run()}
+            title="有序列表"
+          >
+            <ListOrdered className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("blockquote")}
+            onClick={() => editor.chain().focus().toggleBlockquote().run()}
+            title="引用块"
+          >
+            <Quote className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("code")}
+            onClick={() => editor.chain().focus().toggleCode().run()}
+            title="行内代码"
+          >
+            <Code className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={editor.isActive("codeBlock")}
+            onClick={() =>
+              editor.chain().focus().setCodeBlock({ language: "python" }).run()
+            }
+            title="代码块"
+          >
+            <Code2 className={iconCls} />
+          </ToolbarBtn>
+          <ToolbarBtn
+            compact
+            active={false}
+            onClick={() => editor.chain().focus().setHorizontalRule().run()}
+            title="分割线"
+          >
+            <Minus className={iconCls} />
+          </ToolbarBtn>
+
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-slate-800" />
+
+          <ToolbarBtn
+            compact
+            active={findOpen}
+            onClick={onToggleFind}
+            title="文档内查找与替换"
+          >
+            <Search className={iconCls} />
+          </ToolbarBtn>
+
+          {isEinkTheme && (
+            <span className="ml-1 inline-flex shrink-0">
+              <EinkNavModeToggle compact />
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onDismissKeyboard}
+          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/70 text-slate-400 active:bg-slate-800"
+          title="收起键盘"
+        >
+          <ChevronDown className="h-4 w-4" />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="docrun-no-print flex flex-nowrap items-center gap-0.5 overflow-x-auto border-b border-slate-800/70 bg-slate-950 px-2.5 py-1 text-slate-400 lg:flex-wrap lg:px-3 lg:py-1.5">
+      <ToolbarBtn
+        active={false}
+        onClick={onOpenAttachmentPicker}
+        title="插入图片或文件附件（支持拖拽文件到正文）"
+      >
+        <Paperclip className="h-3.5 w-3.5" />
+      </ToolbarBtn>
+
+      <span className="mx-1 h-4 w-px bg-slate-800" />
+
       <ToolbarBtn
         active={editor.isActive("heading", { level: 1 })}
         onClick={() =>

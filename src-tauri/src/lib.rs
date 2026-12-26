@@ -5,6 +5,7 @@ pub mod baidu_pan;
 pub mod commands;
 pub mod companion;
 pub mod mcp;
+pub mod remote_link;
 pub mod s3_backup;
 pub mod secure_store;
 pub mod state;
@@ -21,6 +22,7 @@ use commands::acp::*;
 use commands::ai::*;
 use commands::ai_workbench::*;
 use commands::reader::*;
+use commands::remote_link::*;
 use commands::runner::*;
 use commands::sync::*;
 use commands::system::*;
@@ -250,6 +252,10 @@ pub fn run() {
             export_write_file,
             open_external_url,
             vault_save_image,
+            vault_save_attachment,
+            vault_save_attachment_from_path,
+            vault_inspect_attachment,
+            vault_open_attachment,
             vault_read_asset_bytes,
             reader_fetch_url,
             reader_open_webview,
@@ -363,6 +369,7 @@ pub fn run() {
             ai_wb_git_revert_file,
             ai_wb_list_project_files,
             ai_wb_read_context_file,
+            ai_wb_read_local_file_preview,
             ai_wb_load_state,
             ai_wb_save_state,
             ai_wb_patch_state,
@@ -375,7 +382,24 @@ pub fn run() {
             ai_wb_focus_floating_window,
             ai_wb_show_main_window,
             ai_wb_dock_thread_to_main,
-            ai_wb_read_clipboard_images
+            ai_wb_read_clipboard_images,
+            remote_link_get_prefs,
+            remote_link_save_prefs,
+            remote_link_set_device_name,
+            remote_link_host_status,
+            remote_link_host_start,
+            remote_link_host_stop,
+            remote_link_host_create_pairing,
+            remote_link_host_respond_approval,
+            remote_link_host_disconnect_peer,
+            remote_link_host_revoke_peer,
+            remote_link_client_status,
+            remote_link_client_pair,
+            remote_link_client_connect,
+            remote_link_client_disconnect,
+            remote_link_client_remove_host,
+            remote_link_client_refresh_online,
+            remote_link_client_rpc
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

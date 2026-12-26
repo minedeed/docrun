@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isMobilePlatform, isTauriRuntime } from "./transport";
+import { isRemoteLinkClientConnected, remoteLinkClientRpc } from "./remoteLink";
 import type {
   AcpConfigOption,
   AcpEvent,
@@ -181,15 +182,47 @@ export interface ProjectFileEntry {
   ext: string;
 }
 
+export interface LocalFilePreview {
+  path: string;
+  file_name: string;
+  is_markdown: boolean;
+  content: string;
+  truncated: boolean;
+  line_start?: number | null;
+  line_end?: number | null;
+}
+
 export function isAiWorkbenchDesktopSupported(): boolean {
   return isTauriRuntime() && !isMobilePlatform();
+}
+
+export function isAiWorkbenchRemoteSupported(): boolean {
+  return isTauriRuntime() && isRemoteLinkClientConnected();
+}
+
+export function isAiWorkbenchAvailable(): boolean {
+  return isAiWorkbenchDesktopSupported() || isAiWorkbenchRemoteSupported();
+}
+
+async function callAiWb<T>(
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutSecs = 45
+): Promise<T> {
+  if (isAiWorkbenchDesktopSupported()) {
+    return invoke<T>(method, params);
+  }
+  if (isAiWorkbenchRemoteSupported()) {
+    return remoteLinkClientRpc<T>(method, params, timeoutSecs);
+  }
+  throw new Error("AI 工作台模式需要桌面端本机 CLI 或先联机到远程电脑");
 }
 
 export async function aiWbListProviders(
   customBinary?: string
 ): Promise<AgentProviderInfo[]> {
-  if (!isAiWorkbenchDesktopSupported()) return [];
-  return invoke<AgentProviderInfo[]>("ai_wb_list_providers", {
+  if (!isAiWorkbenchAvailable()) return [];
+  return callAiWb<AgentProviderInfo[]>("ai_wb_list_providers", {
     customBinary: customBinary?.trim() ? customBinary.trim() : null,
   });
 }
@@ -198,31 +231,31 @@ export async function aiWbCliQuota(
   customBinary?: string,
   remote?: RemoteSshConfig | null
 ): Promise<CliQuotaSnapshot> {
-  if (!isAiWorkbenchDesktopSupported()) {
+  if (!isAiWorkbenchAvailable()) {
     return {
       available: false,
       sourceLabel: "桌面端",
       fetchedAt: 0,
       groups: [],
-      error: "AI 工作台模式仅支持桌面端",
+      error: "AI 工作台模式仅支持桌面端或已联机主机",
     };
   }
-  return invoke<CliQuotaSnapshot>("ai_wb_cli_quota", {
+  return callAiWb<CliQuotaSnapshot>("ai_wb_cli_quota", {
     customBinary: customBinary?.trim() ? customBinary.trim() : null,
     remote: remote ?? null,
   });
 }
 
 export async function aiWbListSshHosts(): Promise<SshHostEntry[]> {
-  if (!isAiWorkbenchDesktopSupported()) return [];
-  return invoke<SshHostEntry[]>("ai_wb_list_ssh_hosts");
+  if (!isAiWorkbenchAvailable()) return [];
+  return callAiWb<SshHostEntry[]>("ai_wb_list_ssh_hosts");
 }
 
 export async function aiWbInspectWorkspace(
   path: string,
   remote?: RemoteSshConfig | null
 ): Promise<WorkspaceInfo> {
-  if (!isAiWorkbenchDesktopSupported()) {
+  if (!isAiWorkbenchAvailable()) {
     return {
       path,
       name: path.split(/[\\/]/).filter(Boolean).pop() || path,
@@ -232,10 +265,10 @@ export async function aiWbInspectWorkspace(
       branch: null,
       dirty_count: 0,
       remote_agy_path: null,
-      error: "AI 工作台模式仅支持桌面端",
+      error: "AI 工作台模式仅支持桌面端或已联机主机",
     };
   }
-  return invoke<WorkspaceInfo>("ai_wb_inspect_workspace", {
+  return callAiWb<WorkspaceInfo>("ai_wb_inspect_workspace", {
     path,
     remote: remote ?? null,
   });
@@ -245,7 +278,7 @@ export async function aiWbThreadStatus(
   threadId: string,
   provider?: AgentProviderKind
 ): Promise<WorkbenchThreadStatus> {
-  if (!isAiWorkbenchDesktopSupported()) {
+  if (!isAiWorkbenchAvailable()) {
     return {
       thread_id: threadId,
       provider: provider ?? "antigravity",
@@ -269,7 +302,7 @@ export async function aiWbThreadStatus(
       pending_permissions: [],
     };
   }
-  return invoke<WorkbenchThreadStatus>("ai_wb_thread_status", {
+  return callAiWb<WorkbenchThreadStatus>("ai_wb_thread_status", {
     threadId,
     provider: provider ?? "antigravity",
   });
@@ -284,23 +317,24 @@ export async function aiWbConnectThread(opts: {
   autoApprove?: boolean;
   remote?: RemoteSshConfig | null;
 }): Promise<WorkbenchThreadStatus> {
-  if (!isAiWorkbenchDesktopSupported()) {
-    throw new Error("AI 工作台模式需要桌面端本机 CLI 环境");
-  }
-  return invoke<WorkbenchThreadStatus>("ai_wb_connect_thread", {
-    threadId: opts.threadId,
-    provider: opts.provider,
-    cwd: opts.cwd,
-    customBinary: opts.customBinary?.trim() ? opts.customBinary.trim() : null,
-    sandbox: opts.sandbox ?? false,
-    autoApprove: opts.autoApprove ?? true,
-    remote: opts.remote ?? null,
-  });
+  return callAiWb<WorkbenchThreadStatus>(
+    "ai_wb_connect_thread",
+    {
+      threadId: opts.threadId,
+      provider: opts.provider,
+      cwd: opts.cwd,
+      customBinary: opts.customBinary?.trim() ? opts.customBinary.trim() : null,
+      sandbox: opts.sandbox ?? false,
+      autoApprove: opts.autoApprove ?? true,
+      remote: opts.remote ?? null,
+    },
+    90
+  );
 }
 
 export async function aiWbDisconnectThread(threadId: string): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_disconnect_thread", { threadId });
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_disconnect_thread", { threadId });
 }
 
 export interface AiPromptImage {
@@ -326,20 +360,21 @@ export async function aiWbSendPrompt(
   images?: AiPromptImage[],
   turnId?: string | null
 ): Promise<AcpPromptResult> {
-  if (!isAiWorkbenchDesktopSupported()) {
-    throw new Error("AI 工作台模式仅支持桌面端");
-  }
-  return invoke<AcpPromptResult>("ai_wb_send_prompt", {
-    threadId,
-    prompt,
-    images: images && images.length > 0 ? images : null,
-    turnId: turnId?.trim() ? turnId.trim() : null,
-  });
+  return callAiWb<AcpPromptResult>(
+    "ai_wb_send_prompt",
+    {
+      threadId,
+      prompt,
+      images: images && images.length > 0 ? images : null,
+      turnId: turnId?.trim() ? turnId.trim() : null,
+    },
+    300
+  );
 }
 
 export async function aiWbCancelThread(threadId: string): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_cancel_thread", { threadId });
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_cancel_thread", { threadId });
 }
 
 export async function aiWbSetConfigOption(
@@ -347,8 +382,8 @@ export async function aiWbSetConfigOption(
   configId: string,
   value: string
 ): Promise<AcpConfigOption[]> {
-  if (!isAiWorkbenchDesktopSupported()) return [];
-  return invoke<AcpConfigOption[]>("ai_wb_set_config_option", {
+  if (!isAiWorkbenchAvailable()) return [];
+  return callAiWb<AcpConfigOption[]>("ai_wb_set_config_option", {
     threadId,
     configId,
     value,
@@ -359,8 +394,8 @@ export async function aiWbSetMode(
   threadId: string,
   modeId: string
 ): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_set_mode", { threadId, modeId });
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_set_mode", { threadId, modeId });
 }
 
 export async function aiWbRespondPermission(
@@ -368,8 +403,8 @@ export async function aiWbRespondPermission(
   requestId: string,
   optionId?: string | null
 ): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_respond_permission", {
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_respond_permission", {
     threadId,
     requestId,
     optionId: optionId ?? null,
@@ -381,8 +416,8 @@ export async function aiWbSetAutoApprove(
   threadId: string,
   enabled: boolean
 ): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_set_auto_approve", {
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_set_auto_approve", {
     threadId,
     enabled,
   });
@@ -447,7 +482,7 @@ export async function aiWbGitChanges(
   cwd: string,
   remote?: RemoteSshConfig | null
 ): Promise<GitChangesSnapshot> {
-  if (!isAiWorkbenchDesktopSupported()) {
+  if (!isAiWorkbenchAvailable()) {
     return {
       is_git_repo: false,
       branch: null,
@@ -456,7 +491,7 @@ export async function aiWbGitChanges(
       total_deletions: 0,
     };
   }
-  return invoke<GitChangesSnapshot>("ai_wb_git_changes", {
+  return callAiWb<GitChangesSnapshot>("ai_wb_git_changes", {
     cwd,
     remote: remote ?? null,
   });
@@ -468,8 +503,8 @@ export async function aiWbGitFileDiff(
   untracked = false,
   remote?: RemoteSshConfig | null
 ): Promise<string> {
-  if (!isAiWorkbenchDesktopSupported()) return "";
-  return invoke<string>("ai_wb_git_file_diff", {
+  if (!isAiWorkbenchAvailable()) return "";
+  return callAiWb<string>("ai_wb_git_file_diff", {
     cwd,
     relPath,
     untracked,
@@ -483,8 +518,8 @@ export async function aiWbGitRevertFile(
   untracked = false,
   remote?: RemoteSshConfig | null
 ): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_git_revert_file", {
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_git_revert_file", {
     cwd,
     relPath,
     untracked,
@@ -498,8 +533,8 @@ export async function aiWbListProjectFiles(
   limit = 40,
   remote?: RemoteSshConfig | null
 ): Promise<ProjectFileEntry[]> {
-  if (!isAiWorkbenchDesktopSupported()) return [];
-  return invoke<ProjectFileEntry[]>("ai_wb_list_project_files", {
+  if (!isAiWorkbenchAvailable()) return [];
+  return callAiWb<ProjectFileEntry[]>("ai_wb_list_project_files", {
     cwd,
     query,
     limit,
@@ -513,10 +548,7 @@ export async function aiWbReadContextFile(
   maxBytes = 48 * 1024,
   remote?: RemoteSshConfig | null
 ): Promise<string> {
-  if (!isAiWorkbenchDesktopSupported()) {
-    throw new Error("读取项目上下文文件仅支持桌面端");
-  }
-  return invoke<string>("ai_wb_read_context_file", {
+  return callAiWb<string>("ai_wb_read_context_file", {
     cwd,
     relPath,
     maxBytes,
@@ -524,14 +556,26 @@ export async function aiWbReadContextFile(
   });
 }
 
+export async function aiWbReadLocalFilePreview(
+  rawHref: string,
+  cwd?: string | null,
+  remote?: RemoteSshConfig | null
+): Promise<LocalFilePreview> {
+  return callAiWb<LocalFilePreview>("ai_wb_read_local_file_preview", {
+    rawHref,
+    cwd: cwd?.trim() ? cwd.trim() : null,
+    remote: remote ?? null,
+  });
+}
+
 export async function aiWbLoadState(): Promise<string | null> {
-  if (!isAiWorkbenchDesktopSupported()) return null;
-  return invoke<string | null>("ai_wb_load_state");
+  if (!isAiWorkbenchAvailable()) return null;
+  return callAiWb<string | null>("ai_wb_load_state");
 }
 
 export async function aiWbSaveState(jsonPayload: string): Promise<void> {
-  if (!isAiWorkbenchDesktopSupported()) return;
-  await invoke<void>("ai_wb_save_state", { jsonPayload });
+  if (!isAiWorkbenchAvailable()) return;
+  await callAiWb<unknown>("ai_wb_save_state", { jsonPayload });
 }
 
 export interface AiWorkbenchStatePatch {
@@ -545,8 +589,8 @@ export interface AiWorkbenchStatePatch {
 export async function aiWbPatchState(
   patch: AiWorkbenchStatePatch
 ): Promise<void> {
-  if (!isAiWorkbenchDesktopSupported()) return;
-  await invoke<void>("ai_wb_patch_state", { patch });
+  if (!isAiWorkbenchAvailable()) return;
+  await callAiWb<unknown>("ai_wb_patch_state", { patch });
 }
 
 export async function aiWbOpenFloatingWindow(opts: {
@@ -638,7 +682,7 @@ export async function aiWbDockThreadToMain(
 export async function onAiWorkbenchEvent(
   handler: (ev: AiWorkbenchEvent) => void
 ): Promise<UnlistenFn> {
-  if (!isAiWorkbenchDesktopSupported()) {
+  if (!isTauriRuntime()) {
     return () => {};
   }
   return listen<AiWorkbenchEvent>(AI_WORKBENCH_EVENT_NAME, (event) => {
@@ -649,7 +693,7 @@ export async function onAiWorkbenchEvent(
 export async function onAiWorkbenchStateChanged(
   handler: (payload: { sourceLabel: string }) => void
 ): Promise<UnlistenFn> {
-  if (!isAiWorkbenchDesktopSupported()) return () => {};
+  if (!isTauriRuntime()) return () => {};
   return listen<{ sourceLabel: string }>(
     "ai-workbench://state-changed",
     (event) => handler(event.payload)

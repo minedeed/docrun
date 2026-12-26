@@ -4,6 +4,8 @@ export {
   type CompanionStatus,
   type CompanionClientConfig,
   type AndroidIncomingIntent,
+  type AndroidPickedMediaItem,
+  type AndroidMediaCallResult,
   isTauriRuntime,
   isMobilePlatform,
   getCompanionClientConfig,
@@ -17,7 +19,14 @@ export {
   consumeAndroidPendingIntent,
   onAndroidIntent,
   onAndroidReaderPush,
+  hasAndroidNativeCamera,
+  androidCapturePhoto,
+  androidScanQrCode,
+  androidPickPhotos,
+  androidPickAttachments,
+  androidOpenAttachment,
 } from "./ipc/transport";
+export * from "./ipc/remoteLink";
 export * from "./ipc/vault";
 export * from "./ipc/sync";
 export * from "./ipc/runner";

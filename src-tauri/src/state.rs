@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp::AcpManager;
 use crate::ai_workbench::AiWorkbenchManager;
 use crate::companion::CompanionHandle;
+use crate::remote_link::RemoteLinkManager;
 
 pub(crate) enum SaveJob {
     Write {
@@ -207,6 +208,7 @@ pub struct AppState {
     pub(crate) active_ai: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(crate) acp: AcpManager,
     pub(crate) ai_workbench: AiWorkbenchManager,
+    pub(crate) remote_link: RemoteLinkManager,
     pub(crate) floating_pool: Mutex<FloatingPoolState>,
     pub(crate) current_vault: Arc<Mutex<Option<PathBuf>>>,
     pub(crate) companion: Mutex<Option<CompanionHandle>>,
@@ -237,6 +239,7 @@ impl Default for AppState {
             active_ai: Arc::new(Mutex::new(HashMap::new())),
             acp: AcpManager::default(),
             ai_workbench: AiWorkbenchManager::default(),
+            remote_link: RemoteLinkManager::default(),
             floating_pool: Mutex::new(FloatingPoolState::default()),
             current_vault: Arc::new(Mutex::new(None)),
             companion: Mutex::new(None),
