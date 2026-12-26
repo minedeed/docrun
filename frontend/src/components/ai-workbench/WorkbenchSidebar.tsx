@@ -422,7 +422,7 @@ export default function WorkbenchSidebar({
     setDropTarget(null);
   };
 
-  const renderProjectNode = (project: AiProject, depth: number) => {
+  const renderProjectNode = (project: AiProject) => {
     const projectThreads = threads
       .filter((t) => t.projectId === project.id)
       .sort((a, b) => {
@@ -434,11 +434,7 @@ export default function WorkbenchSidebar({
     const isSelectedProject = activeProjectId === project.id;
 
     return (
-      <div
-        key={project.id}
-        className="space-y-0.5"
-        style={{ paddingLeft: depth > 0 ? "10px" : undefined }}
-      >
+      <div key={project.id} className="space-y-0.5">
         {/* Project Header Row (draggable into any folder, right-click for actions) */}
         <div
           draggable
@@ -536,8 +532,11 @@ export default function WorkbenchSidebar({
             }
           }
 
+          const MAX_BRANCH_INDENT_DEPTH = 3;
+
           const renderThreadTreeNode = (
             thread: AiThread,
+            branchDepth: number,
             visited: Set<string>
           ): React.ReactNode => {
             if (visited.has(thread.id)) return null;
@@ -562,7 +561,7 @@ export default function WorkbenchSidebar({
                   onContextMenu={(e) =>
                     openThreadContextMenu(e, project, thread)
                   }
-                  className={`group relative flex cursor-pointer items-start gap-1.5 rounded-lg border px-2 py-1.5 transition ${
+                  className={`group relative flex cursor-pointer items-start gap-1.5 rounded-lg border px-1.5 py-1.5 transition ${
                     isActive
                       ? "border-sky-500/45 bg-sky-500/15 text-slate-100"
                       : "border-transparent text-slate-300 hover:border-slate-800 hover:bg-slate-800/50"
@@ -579,7 +578,7 @@ export default function WorkbenchSidebar({
                           [thread.id]: !prev[thread.id],
                         }));
                       }}
-                      className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded text-slate-500 transition hover:bg-slate-700/70 hover:text-slate-200"
+                      className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded text-slate-500 transition hover:bg-slate-700/70 hover:text-slate-200"
                       title={
                         isExpanded
                           ? "收起子分支目录"
@@ -595,7 +594,7 @@ export default function WorkbenchSidebar({
                   ) : null}
 
                   {/* Status Indicator */}
-                  <div className="mt-1 flex h-3 w-3 shrink-0 items-center justify-center">
+                  <div className="mt-1 flex h-2.5 w-2.5 shrink-0 items-center justify-center">
                     {pendingPerms > 0 ? (
                       <ShieldAlert
                         className="h-3 w-3 animate-pulse text-amber-400"
@@ -635,7 +634,7 @@ export default function WorkbenchSidebar({
                         className="w-full rounded border border-sky-500/60 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
                       />
                     ) : (
-                      <div className="flex items-center gap-1">
+                      <div className="flex min-w-0 items-center gap-1">
                         {thread.pinned && (
                           <Pin className="h-2.5 w-2.5 shrink-0 text-amber-400" />
                         )}
@@ -645,28 +644,44 @@ export default function WorkbenchSidebar({
                             aria-label="窗口拆分分支"
                           />
                         )}
-                        <span className="truncate text-xs font-medium">
+                        {branchDepth > MAX_BRANCH_INDENT_DEPTH && (
+                          <span
+                            className="shrink-0 whitespace-nowrap rounded bg-sky-500/12 px-1 font-mono text-[9px] leading-tight text-sky-400"
+                            title={`第 ${branchDepth} 级拆分分支`}
+                          >
+                            L{branchDepth}
+                          </span>
+                        )}
+                        <span
+                          className="min-w-0 truncate text-xs font-medium"
+                          title={thread.title}
+                        >
                           {thread.title}
                         </span>
                       </div>
                     )}
 
-                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] leading-tight text-slate-500">
                       {thread.worktree ? (
-                        <span
-                          className="inline-flex max-w-[120px] items-center gap-0.5 truncate rounded bg-emerald-500/15 px-1 font-mono text-[9.5px] text-emerald-300"
-                          title={`Worktree 分支：${thread.worktree.branch}`}
-                        >
-                          <GitBranch className="h-2.5 w-2.5 shrink-0" />
-                          <span className="truncate">
-                            {thread.worktree.branch.replace(/^docrun\//, "")}
+                        <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                          <span
+                            className="inline-flex min-w-0 max-w-[112px] items-center gap-0.5 truncate rounded bg-emerald-500/15 px-1 font-mono text-[9.5px] text-emerald-300"
+                            title={`Worktree 分支：${thread.worktree.branch}`}
+                          >
+                            <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">
+                              {thread.worktree.branch.replace(/^docrun\//, "")}
+                            </span>
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap">
+                            · {thread.turns.length} 条
                           </span>
                         </span>
                       ) : (
-                        <span>本地</span>
+                        <span className="shrink-0 whitespace-nowrap">
+                          本地 · {thread.turns.length} 条
+                        </span>
                       )}
-                      <span>·</span>
-                      <span>{thread.turns.length} 条</span>
                       {hasBranches && (
                         <button
                           type="button"
@@ -677,26 +692,26 @@ export default function WorkbenchSidebar({
                               [thread.id]: !prev[thread.id],
                             }));
                           }}
-                          className="inline-flex items-center gap-0.5 rounded bg-sky-500/12 px-1 text-[9.5px] font-medium text-sky-300 transition hover:bg-sky-500/20"
+                          className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded bg-sky-500/12 px-1 py-0.5 text-[9.5px] leading-none font-medium text-sky-300 transition hover:bg-sky-500/20"
                           title="点击展开/收起拆分出的分支窗口"
                         >
-                          <GitBranch className="h-2.5 w-2.5" />
+                          <GitBranch className="h-2.5 w-2.5 shrink-0" />
                           <span>{childBranches.length} 分支</span>
                         </button>
                       )}
                       {pendingPerms > 0 && (
-                        <span className="rounded bg-amber-500/20 px-1 font-medium text-amber-300">
+                        <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/20 px-1 py-0.5 text-[9.5px] leading-none font-medium text-amber-300">
                           待审批 {pendingPerms}
                         </span>
                       )}
                     </div>
                   </div>
 
-                  {/* Hover Actions */}
+                  {/* Hover Actions (floating overlay so hidden controls never steal row width) */}
                   {editingThreadId !== thread.id && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100"
+                      className="pointer-events-none absolute top-1 right-1 z-10 flex items-center gap-0.5 rounded-md border border-slate-700/70 bg-slate-900/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                     >
                       <button
                         type="button"
@@ -733,11 +748,17 @@ export default function WorkbenchSidebar({
                   )}
                 </div>
 
-                {/* Recursively Nested Child Split Branches */}
+                {/* Recursively Nested Child Split Branches (capped visual indentation) */}
                 {hasBranches && isExpanded && (
-                  <div className="docrun-ai-expand ml-3.5 space-y-0.5 border-l border-slate-800/75 pl-2 pt-0.5">
+                  <div
+                    className={
+                      branchDepth < MAX_BRANCH_INDENT_DEPTH
+                        ? "docrun-ai-expand ml-1.5 space-y-0.5 border-l border-slate-800/75 pl-1.5 pt-0.5"
+                        : "docrun-ai-expand space-y-0.5 pt-0.5"
+                    }
+                  >
                     {childBranches.map((child) =>
-                      renderThreadTreeNode(child, nextVisited)
+                      renderThreadTreeNode(child, branchDepth + 1, nextVisited)
                     )}
                   </div>
                 )}
@@ -746,7 +767,7 @@ export default function WorkbenchSidebar({
           };
 
           return (
-            <div className="ml-2.5 space-y-0.5 border-l border-slate-800/70 pl-2">
+            <div className="ml-1.5 space-y-0.5 border-l border-slate-800/70 pl-1.5">
               {projectThreads.length === 0 ? (
                 <button
                   type="button"
@@ -757,7 +778,7 @@ export default function WorkbenchSidebar({
                   <span>新建第一条对话线程…</span>
                 </button>
               ) : (
-                rootThreads.map((t) => renderThreadTreeNode(t, new Set()))
+                rootThreads.map((t) => renderThreadTreeNode(t, 0, new Set()))
               )}
             </div>
           );
@@ -779,11 +800,7 @@ export default function WorkbenchSidebar({
     const isDropHere = dropTarget === folder.id;
 
     return (
-      <div
-        key={folder.id}
-        className="space-y-1"
-        style={{ paddingLeft: depth > 0 ? "10px" : undefined }}
-      >
+      <div key={folder.id} className="space-y-1">
         <div
           draggable
           onContextMenu={(e) => openFolderContextMenu(e, folder)}
@@ -811,7 +828,7 @@ export default function WorkbenchSidebar({
             e.stopPropagation();
             handleDropOnTarget(folder.id);
           }}
-          className={`group flex items-center gap-1 rounded-lg px-1.5 py-1 transition ${
+          className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-1 transition ${
             isDropHere
               ? "bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/70"
               : "text-slate-300 hover:bg-slate-800/50"
@@ -862,7 +879,10 @@ export default function WorkbenchSidebar({
           </button>
 
           {editingFolderId !== folder.id && (
-            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="pointer-events-none absolute top-1/2 right-1 z-10 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-slate-700/70 bg-slate-900/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+            >
               <button
                 type="button"
                 onClick={() => {
@@ -938,11 +958,17 @@ export default function WorkbenchSidebar({
           </div>
         )}
 
-        {/* Children (nested folders + projects) */}
+        {/* Children (nested folders + projects, capped visual indentation) */}
         {!folder.collapsed && (
-          <div className="ml-2.5 space-y-1 border-l border-slate-800/70 pl-1.5">
+          <div
+            className={
+              depth < 3
+                ? "ml-1.5 space-y-1 border-l border-slate-800/70 pl-1.5"
+                : "space-y-1"
+            }
+          >
             {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
-            {childProjects.map((cp) => renderProjectNode(cp, depth + 1))}
+            {childProjects.map((cp) => renderProjectNode(cp))}
             {childFolders.length === 0 &&
               childProjects.length === 0 &&
               creatingUnderParent !== folder.id && (
@@ -1084,7 +1110,7 @@ export default function WorkbenchSidebar({
         ) : (
           <div className="space-y-1.5">
             {rootFolders.map((folder) => renderFolderNode(folder, 0))}
-            {rootProjects.map((project) => renderProjectNode(project, 0))}
+            {rootProjects.map((project) => renderProjectNode(project))}
           </div>
         )}
       </div>

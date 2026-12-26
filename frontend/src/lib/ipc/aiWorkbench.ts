@@ -6,7 +6,9 @@ import type {
   AcpEvent,
   AcpModeInfo,
   AcpModelInfo,
+  AcpPermissionOption,
   AcpPromptResult,
+  AcpToolDiff,
 } from "./acp";
 
 export const AI_WORKBENCH_EVENT_NAME = "ai-workbench://event";
@@ -27,10 +29,44 @@ export interface AgentProviderInfo {
   description: string;
 }
 
+export interface ActiveToolCallSnapshot {
+  tool_call_id: string;
+  name: string;
+  tool_kind: string;
+  status: string;
+  title: string;
+  path?: string;
+  raw_input?: string;
+  output_text?: string;
+  diff?: AcpToolDiff;
+}
+
+export interface ActiveTurnSnapshot {
+  turn_id?: string | null;
+  streaming: boolean;
+  seq: number;
+  content: string;
+  thought: string;
+  tool_calls: ActiveToolCallSnapshot[];
+}
+
+export interface PendingPermissionSnapshot {
+  request_id: string;
+  session_id: string;
+  tool_call_id?: string | null;
+  title: string;
+  tool_kind: string;
+  tool_name: string;
+  raw_input?: string;
+  options: AcpPermissionOption[];
+}
+
 export interface WorkbenchThreadStatus {
   thread_id: string;
   provider: AgentProviderKind;
   connected: boolean;
+  streaming?: boolean;
+  has_sent_prompt?: boolean;
   session_id: string | null;
   binary_path: string | null;
   agent_name: string | null;
@@ -44,10 +80,13 @@ export interface WorkbenchThreadStatus {
   current_mode_id: string | null;
   models: AcpModelInfo[];
   current_model_id: string | null;
+  active_turn?: ActiveTurnSnapshot | null;
+  pending_permissions?: PendingPermissionSnapshot[];
 }
 
 export interface AiWorkbenchEvent {
   thread_id: string;
+  seq?: number;
   event: AcpEvent;
 }
 
@@ -135,6 +174,8 @@ export async function aiWbThreadStatus(
       thread_id: threadId,
       provider: provider ?? "antigravity",
       connected: false,
+      streaming: false,
+      has_sent_prompt: false,
       session_id: null,
       binary_path: null,
       agent_name: null,
@@ -148,6 +189,8 @@ export async function aiWbThreadStatus(
       current_mode_id: null,
       models: [],
       current_model_id: null,
+      active_turn: null,
+      pending_permissions: [],
     };
   }
   return invoke<WorkbenchThreadStatus>("ai_wb_thread_status", {
@@ -182,14 +225,38 @@ export async function aiWbDisconnectThread(threadId: string): Promise<boolean> {
   return invoke<boolean>("ai_wb_disconnect_thread", { threadId });
 }
 
+export interface AiPromptImage {
+  data: string;
+  mimeType: string;
+}
+
+export interface ClipboardImagePayload {
+  data: string;
+  mimeType: string;
+  name: string;
+}
+
+/** Read image(s) directly from the OS native clipboard (Wayland/X11/macOS/Windows fallback). */
+export async function aiWbReadClipboardImages(): Promise<ClipboardImagePayload[]> {
+  if (!isAiWorkbenchDesktopSupported()) return [];
+  return invoke<ClipboardImagePayload[]>("ai_wb_read_clipboard_images");
+}
+
 export async function aiWbSendPrompt(
   threadId: string,
-  prompt: string
+  prompt: string,
+  images?: AiPromptImage[],
+  turnId?: string | null
 ): Promise<AcpPromptResult> {
   if (!isAiWorkbenchDesktopSupported()) {
     throw new Error("AI 工作台模式仅支持桌面端");
   }
-  return invoke<AcpPromptResult>("ai_wb_send_prompt", { threadId, prompt });
+  return invoke<AcpPromptResult>("ai_wb_send_prompt", {
+    threadId,
+    prompt,
+    images: images && images.length > 0 ? images : null,
+    turnId: turnId?.trim() ? turnId.trim() : null,
+  });
 }
 
 export async function aiWbCancelThread(threadId: string): Promise<boolean> {

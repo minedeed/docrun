@@ -107,6 +107,15 @@ export type AcpEvent =
     }
   | { kind: "mode_updated"; session_id: string; mode_id: string }
   | { kind: "session_info_updated"; session_id: string; title: string }
+  | { kind: "prompt_started"; session_id: string; turn_id?: string | null }
+  | {
+      kind: "prompt_finished";
+      session_id: string;
+      turn_id?: string | null;
+      stop_reason: string;
+      error?: string | null;
+    }
+  | { kind: "permission_resolved"; request_id: string }
   | { kind: "status_changed"; connected: boolean; reason?: string }
   | { kind: "error"; message: string };
 

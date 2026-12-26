@@ -107,6 +107,7 @@ import {
 } from "./lib/touch";
 import {
   parsePersistedWorkbenchState,
+  pickStartupPrewarmThread,
   removeThreadFromFloatingWindow,
 } from "./lib/aiWorkbenchHelpers";
 import {
@@ -116,9 +117,12 @@ import {
 } from "./lib/exporter";
 import {
   aiWbCloseFloatingWindow,
+  aiWbConnectThread,
   aiWbDockThreadToMain,
   aiWbLoadState,
   aiWbPatchState,
+  aiWbSetConfigOption,
+  aiWbSetMode,
   appCheckUpdate,
   consumeAndroidPendingIntent,
   createVaultNote,
@@ -132,6 +136,7 @@ import {
   fetchRunners,
   flushVaultSaves,
   getLaunchOpenFiles,
+  isAiWorkbenchDesktopSupported,
   isMobilePlatform,
   isTauriRuntime,
   listenOpenFiles,
@@ -707,6 +712,65 @@ export default function App() {
       localStorage.setItem("docrun_ai_workbench_mode_v1", aiWorkbenchMode ? "1" : "0");
     }
   }, [aiWorkbenchMode]);
+
+  // Pre-warm the primary AI Workbench CLI session silently on desktop initialization
+  // when starting in Notes mode, so switching to AI Workbench is immediately ready.
+  useEffect(() => {
+    if (aiWorkbenchMode || !isAiWorkbenchDesktopSupported()) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const raw = await aiWbLoadState();
+          if (cancelled || !raw) return;
+          const parsed = parsePersistedWorkbenchState(raw);
+          const picked = pickStartupPrewarmThread(parsed);
+          if (!picked || cancelled) return;
+          const { thread, cwd } = picked;
+          const effectiveAutoApprove =
+            thread.autoApprove ?? parsed.prefs.defaultAutoApprove;
+          const st = await aiWbConnectThread({
+            threadId: thread.id,
+            provider: thread.provider,
+            cwd,
+            customBinary: parsed.prefs.customAcpBinary,
+            sandbox: thread.sandbox,
+            autoApprove: effectiveAutoApprove,
+          });
+          if (
+            !cancelled &&
+            !effectiveAutoApprove &&
+            thread.preferredModeId &&
+            thread.preferredModeId !== "default" &&
+            thread.preferredModeId !== st.current_mode_id
+          ) {
+            const modeCfg = st.config_options.find(
+              (c) => c.category === "mode" || c.id === "mode"
+            );
+            if (modeCfg) {
+              await aiWbSetConfigOption(
+                thread.id,
+                modeCfg.id,
+                thread.preferredModeId
+              ).catch(() => {});
+            } else {
+              await aiWbSetMode(thread.id, thread.preferredModeId).catch(
+                () => {}
+              );
+            }
+          }
+        } catch {
+          // Silent background pre-warm: never disturb Notes mode if CLI isn't installed
+        }
+      })();
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // Only run once on desktop app startup
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const toggleAiWorkbenchMode = useCallback(() => {
     setAiWorkbenchMounted(true);

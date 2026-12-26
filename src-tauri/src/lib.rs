@@ -336,7 +336,8 @@ pub fn run() {
             ai_wb_close_floating_window,
             ai_wb_focus_floating_window,
             ai_wb_show_main_window,
-            ai_wb_dock_thread_to_main
+            ai_wb_dock_thread_to_main,
+            ai_wb_read_clipboard_images
         ])
         .build(tauri::generate_context!())
         .expect("error while building DocRun");

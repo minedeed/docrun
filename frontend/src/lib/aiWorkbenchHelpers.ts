@@ -37,6 +37,13 @@ export interface AiThreadWorktree {
   baseBranch?: string | null;
 }
 
+export interface QueuedWorkbenchTask {
+  id: string;
+  prompt: string;
+  attachments: AiContextAttachment[];
+  createdAt: number;
+}
+
 export interface AiThread {
   id: string;
   projectId: string;
@@ -48,8 +55,12 @@ export interface AiThread {
   sandbox: boolean;
   /** Full-auto mode: skip/auto-approve all tool permission requests without interrupting. */
   autoApprove?: boolean;
+  /** Preferred ACP execution mode when full-auto is disabled (e.g. "default", "accept-edits", "plan"). */
+  preferredModeId?: string;
   worktree?: AiThreadWorktree | null;
   turns: AcpChatTurn[];
+  /** Follow-up tasks queued while the agent is busy, auto-dispatched in FIFO order. */
+  queuedTasks?: QueuedWorkbenchTask[];
   usage?: AcpUsage | null;
   createdAt: number;
   updatedAt: number;
@@ -73,6 +84,7 @@ export interface PersistedFloatingRect {
   height: number;
   zIndex: number;
   minimized?: boolean;
+  maximized?: boolean;
 }
 
 export interface PersistedFloatingChat extends PersistedFloatingRect {
@@ -100,10 +112,225 @@ export interface AiWorkbenchPersistedState {
 
 export interface AiContextAttachment {
   id: string;
-  kind: "file" | "vault_note";
+  kind: "file" | "vault_note" | "image";
   label: string;
   relPath: string;
   content?: string;
+  base64Data?: string;
+  mimeType?: string;
+  dataUrl?: string;
+  previewDataUrl?: string;
+  sizeBytes?: number;
+}
+
+export const FULL_AUTO_MODE_VALUE = "__full_auto__";
+
+export const WORKBENCH_MODE_LABELS: Record<string, string> = {
+  [FULL_AUTO_MODE_VALUE]: "⚡ 全自动",
+  default: "标准询问",
+  "accept-edits": "自动改文件",
+  auto: "智能自动",
+  plan: "仅规划 (Plan)",
+};
+
+export interface UnifiedPermissionOption {
+  value: string;
+  label: string;
+}
+
+const DEFAULT_ACP_MODES: Array<{ id: string; name: string }> = [
+  { id: "default", name: "Default" },
+  { id: "accept-edits", name: "Accept Edits" },
+  { id: "auto", name: "Auto" },
+  { id: "plan", name: "Plan" },
+];
+
+/** Merge DocRun full-auto toggle with ACP execution modes into a single compact dropdown list. */
+export function buildUnifiedPermissionOptions(
+  acpModes: Array<{ id: string; name: string }> | null | undefined
+): UnifiedPermissionOption[] {
+  const source = acpModes && acpModes.length > 0 ? acpModes : DEFAULT_ACP_MODES;
+  const out: UnifiedPermissionOption[] = [
+    { value: FULL_AUTO_MODE_VALUE, label: WORKBENCH_MODE_LABELS[FULL_AUTO_MODE_VALUE] },
+  ];
+  const seen = new Set<string>([FULL_AUTO_MODE_VALUE]);
+  for (const m of source) {
+    if (!m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push({
+      value: m.id,
+      label: WORKBENCH_MODE_LABELS[m.id] ?? m.name ?? m.id,
+    });
+  }
+  return out;
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+
+export function isLikelyImageFile(file: { type?: string; name?: string }): boolean {
+  if (file.type && file.type.toLowerCase().startsWith("image/")) {
+    return true;
+  }
+  return Boolean(file.name && IMAGE_EXT_RE.test(file.name.trim()));
+}
+
+export function isImageFileUriText(raw: string): boolean {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  if (lines.length === 0) return false;
+  return lines.every((line) => {
+    const cleaned = line.replace(/^file:\/\/(?:localhost)?/i, "");
+    const decoded = (() => {
+      try {
+        return decodeURIComponent(cleaned);
+      } catch {
+        return cleaned;
+      }
+    })();
+    return (
+      (line.startsWith("file://") ||
+        decoded.startsWith("/") ||
+        /^[a-zA-Z]:[\\/]/.test(decoded)) &&
+      IMAGE_EXT_RE.test(decoded)
+    );
+  });
+}
+
+export function extractBase64FromDataUrl(
+  dataUrl: string
+): { mimeType: string; base64Data: string } | null {
+  const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/i);
+  if (!m) return null;
+  return { mimeType: m[1].toLowerCase(), base64Data: m[2].trim() };
+}
+
+export function base64ClipboardImageToFile(payload: {
+  data: string;
+  mimeType: string;
+  name: string;
+}): File | null {
+  try {
+    const clean = payload.data.trim();
+    if (!clean) return null;
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const mime = payload.mimeType?.startsWith("image/")
+      ? payload.mimeType
+      : "image/png";
+    const name = payload.name?.trim() || "clipboard.png";
+    return new File([bytes], name, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_IMAGE_SEND_DIM = 1920;
+const MAX_IMAGE_PREVIEW_DIM = 480;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("解析图片失败"));
+    img.src = src;
+  });
+}
+
+function resizeImageToDataUrl(
+  img: HTMLImageElement,
+  maxDim: number,
+  mimeType: string,
+  quality: number
+): string {
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const scale = Math.min(1, maxDim / Math.max(1, w, h));
+  const targetW = Math.max(1, Math.round(w * scale));
+  const targetH = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas context unavailable");
+  }
+  ctx.drawImage(img, 0, 0, targetW, targetH);
+  return canvas.toDataURL(mimeType, quality);
+}
+
+/** Normalize, resize if huge, and generate a lightweight preview thumbnail for a workbench image attachment. */
+export async function processImageFileForWorkbench(
+  file: File
+): Promise<AiContextAttachment> {
+  if (file.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error(`图片「${file.name}」超过 16MB 限制`);
+  }
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const parsedRaw = extractBase64FromDataUrl(rawDataUrl);
+  if (!parsedRaw) {
+    throw new Error(`无法解析图片「${file.name}」`);
+  }
+
+  let finalDataUrl = rawDataUrl;
+  let previewDataUrl = rawDataUrl;
+  try {
+    if (typeof Image !== "undefined" && typeof document !== "undefined") {
+      const img = await loadHtmlImage(rawDataUrl);
+      const maxSide = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
+      const targetMime =
+        parsedRaw.mimeType === "image/png" || parsedRaw.mimeType === "image/webp"
+          ? parsedRaw.mimeType
+          : "image/jpeg";
+      if (maxSide > MAX_IMAGE_SEND_DIM || file.size > 2.5 * 1024 * 1024) {
+        finalDataUrl = resizeImageToDataUrl(img, MAX_IMAGE_SEND_DIM, targetMime, 0.88);
+      }
+      previewDataUrl = resizeImageToDataUrl(
+        img,
+        MAX_IMAGE_PREVIEW_DIM,
+        "image/jpeg",
+        0.78
+      );
+    }
+  } catch {
+    // Fallback to raw data URL if Image decode is unavailable (e.g. jsdom / unusual codec)
+  }
+
+  const finalParsed = extractBase64FromDataUrl(finalDataUrl) ?? parsedRaw;
+  const extFromMime =
+    finalParsed.mimeType.split("/")[1]?.replace("jpeg", "jpg") || "png";
+  const cleanName =
+    file.name && file.name.trim()
+      ? file.name.trim()
+      : `粘贴图片_${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}.${extFromMime}`;
+  const id = `img:${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const approxBytes = Math.round((finalParsed.base64Data.length * 3) / 4);
+
+  return {
+    id,
+    kind: "image",
+    label: cleanName,
+    relPath: cleanName,
+    base64Data: finalParsed.base64Data,
+    mimeType: finalParsed.mimeType,
+    dataUrl: finalDataUrl,
+    previewDataUrl,
+    sizeBytes: approxBytes,
+  };
 }
 
 export interface WorkbenchSlashCommand {
@@ -263,7 +490,44 @@ function sanitizeFloatingRect(raw: unknown): PersistedFloatingRect | null {
     height: Math.max(300, Math.round(r.height)),
     zIndex: typeof r.zIndex === "number" && Number.isFinite(r.zIndex) ? r.zIndex : 60,
     minimized: Boolean(r.minimized),
+    maximized: Boolean(r.maximized),
   };
+}
+
+function sanitizeQueuedTasks(raw: unknown): QueuedWorkbenchTask[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: QueuedWorkbenchTask[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || typeof rec.prompt !== "string") continue;
+    const attachments: AiContextAttachment[] = Array.isArray(rec.attachments)
+      ? rec.attachments.filter(
+          (a): a is AiContextAttachment =>
+            Boolean(
+              a &&
+                typeof a === "object" &&
+                typeof (a as AiContextAttachment).id === "string" &&
+                typeof (a as AiContextAttachment).kind === "string" &&
+                typeof (a as AiContextAttachment).label === "string" &&
+                typeof (a as AiContextAttachment).relPath === "string"
+            )
+        )
+      : [];
+    if (!rec.prompt.trim() && !attachments.some((a) => a.kind === "image" && Boolean(a.base64Data))) {
+      continue;
+    }
+    out.push({
+      id: rec.id,
+      prompt: rec.prompt,
+      attachments,
+      createdAt:
+        typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)
+          ? rec.createdAt
+          : Date.now(),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function parsePersistedWorkbenchState(
@@ -295,15 +559,20 @@ export function parsePersistedWorkbenchState(
           }))
       : [];
     const threads = Array.isArray(parsed.threads)
-      ? parsed.threads.filter(
-          (t): t is AiThread =>
-            Boolean(
-              t &&
-                typeof t.id === "string" &&
-                typeof t.projectId === "string" &&
-                Array.isArray(t.turns)
-            )
-        )
+      ? parsed.threads
+          .filter(
+            (t): t is AiThread =>
+              Boolean(
+                t &&
+                  typeof t.id === "string" &&
+                  typeof t.projectId === "string" &&
+                  Array.isArray(t.turns)
+              )
+          )
+          .map((t) => ({
+            ...t,
+            queuedTasks: sanitizeQueuedTasks(t.queuedTasks),
+          }))
       : [];
     const prefs: AiWorkbenchPrefs = {
       ...DEFAULT_WORKBENCH_PREFS,
@@ -316,11 +585,12 @@ export function parsePersistedWorkbenchState(
         ? parsed.activeThreadId
         : threads[0]?.id ?? null;
 
-    const splitRoot = sanitizeSplitNode(
+    const rawSplitRoot = sanitizeSplitNode(
       parsed.splitRoot,
       validThreadIds,
       activeThreadId
     );
+    const splitRoot = rawSplitRoot ? collapseSplitTreeIfAllEmpty(rawSplitRoot) : null;
     const leafIds = splitRoot ? new Set(listLeafPanes(splitRoot).map((l) => l.id)) : null;
     const focusedPaneId =
       typeof parsed.focusedPaneId === "string" && leafIds?.has(parsed.focusedPaneId)
@@ -551,7 +821,11 @@ export function buildWorkbenchPrompt(
     blocks.push(sessionPreamble.trim());
   }
 
+  const hasImages = attachments.some((a) => a.kind === "image");
   for (const att of attachments) {
+    if (att.kind === "image") {
+      continue;
+    }
     if (att.kind === "vault_note") {
       blocks.push(
         [
@@ -573,8 +847,10 @@ export function buildWorkbenchPrompt(
     }
   }
 
-  if (blocks.length === 0) return trimmed;
-  return [...blocks, "", "[用户指令]", trimmed].join("\n");
+  const effectivePrompt =
+    trimmed || (hasImages ? "请查看并分析附带的图片。" : "");
+  if (blocks.length === 0) return effectivePrompt;
+  return [...blocks, "", "[用户指令]", effectivePrompt].join("\n");
 }
 
 /** Detect an active `@query` or `/command` trigger right before the caret. */
@@ -771,6 +1047,161 @@ export function setPaneThreadInTree(
     first: setPaneThreadInTree(node.first, targetPaneId, threadId),
     second: setPaneThreadInTree(node.second, targetPaneId, threadId),
   };
+}
+
+/**
+ * When every chat pane in the main workbench has been popped out (or emptied),
+ * discard the previous split layout and collapse back to a single full pane.
+ * If at least one pane still displays a thread, preserve the split layout.
+ */
+export function collapseSplitTreeIfAllEmpty(
+  node: WorkbenchSplitNode
+): WorkbenchSplitNode {
+  if (node.type === "leaf") return node;
+  const leaves = listLeafPanes(node);
+  if (leaves.some((leaf) => Boolean(leaf.threadId))) {
+    return node;
+  }
+  return {
+    type: "leaf",
+    id: "pane_main",
+    threadId: null,
+  };
+}
+
+export interface WorkbenchLeafLayout {
+  id: string;
+  threadId: string | null;
+  width: number;
+  height: number;
+}
+
+export function listLeafPaneLayouts(
+  node: WorkbenchSplitNode,
+  width = 1,
+  height = 1
+): WorkbenchLeafLayout[] {
+  if (node.type === "leaf") {
+    return [{ id: node.id, threadId: node.threadId, width, height }];
+  }
+  const ratio = Math.max(0.2, Math.min(0.8, node.ratio));
+  if (node.direction === "horizontal") {
+    return [
+      ...listLeafPaneLayouts(node.first, width * ratio, height),
+      ...listLeafPaneLayouts(node.second, width * (1 - ratio), height),
+    ];
+  }
+  return [
+    ...listLeafPaneLayouts(node.first, width, height * ratio),
+    ...listLeafPaneLayouts(node.second, width, height * (1 - ratio)),
+  ];
+}
+
+/**
+ * Dock a thread back into the main workbench split tree.
+ * If all panes in the main workbench were popped out/empty, collapse first so
+ * the docked thread occupies the full single pane instead of a leftover split slot.
+ * When splitting an occupied layout, always pick the largest-area pane and split
+ * along its longer axis so repeated docking forms balanced grids (1x1 -> 2x1 -> 2x2)
+ * instead of degenerate 1x4 strips.
+ */
+export function dockThreadIntoSplitTree(
+  node: WorkbenchSplitNode,
+  _focusedPaneId: string,
+  threadId: string,
+  splitId: string,
+  newPaneId: string
+): { root: WorkbenchSplitNode; focusedPaneId: string } {
+  const normalized = collapseSplitTreeIfAllEmpty(node);
+  const leaves = listLeafPaneLayouts(normalized);
+  const existing = leaves.find((l) => l.threadId === threadId);
+  if (existing) {
+    return { root: normalized, focusedPaneId: existing.id };
+  }
+  const emptyLeaf = leaves.find((l) => !l.threadId);
+  if (emptyLeaf) {
+    return {
+      root: setPaneThreadInTree(normalized, emptyLeaf.id, threadId),
+      focusedPaneId: emptyLeaf.id,
+    };
+  }
+  let best = leaves[0];
+  let bestArea = best.width * best.height;
+  for (let i = 1; i < leaves.length; i += 1) {
+    const candidate = leaves[i];
+    const area = candidate.width * candidate.height;
+    if (area > bestArea + 1e-6) {
+      best = candidate;
+      bestArea = area;
+    }
+  }
+  const direction: WorkbenchSplitDirection =
+    best.width + 1e-6 >= best.height ? "horizontal" : "vertical";
+  return {
+    root: splitPaneInTree(
+      normalized,
+      best.id,
+      direction,
+      splitId,
+      newPaneId,
+      threadId
+    ),
+    focusedPaneId: newPaneId,
+  };
+}
+
+export function enqueueTaskForThread(
+  tasks: QueuedWorkbenchTask[] | undefined,
+  task: QueuedWorkbenchTask
+): QueuedWorkbenchTask[] {
+  return [...(tasks ?? []), task];
+}
+
+export function dequeueTaskForThread(
+  tasks: QueuedWorkbenchTask[] | undefined
+): { next: QueuedWorkbenchTask | null; rest: QueuedWorkbenchTask[] } {
+  if (!tasks || tasks.length === 0) {
+    return { next: null, rest: [] };
+  }
+  const [next, ...rest] = tasks;
+  return { next, rest };
+}
+
+export function removeQueuedTaskById(
+  tasks: QueuedWorkbenchTask[] | undefined,
+  taskId: string | null | undefined
+): QueuedWorkbenchTask[] | undefined {
+  if (!tasks || tasks.length === 0) return undefined;
+  if (!taskId) return tasks;
+  const filtered = tasks.filter((t) => t.id !== taskId);
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+export function moveQueuedTaskUp(
+  tasks: QueuedWorkbenchTask[] | undefined,
+  taskId: string
+): QueuedWorkbenchTask[] {
+  if (!tasks || tasks.length <= 1) return tasks ?? [];
+  const idx = tasks.findIndex((t) => t.id === taskId);
+  if (idx <= 0) return tasks;
+  const copy = [...tasks];
+  const [picked] = copy.splice(idx, 1);
+  copy.splice(idx - 1, 0, picked);
+  return copy;
+}
+
+export function shouldAutoContinueQueuedTasks(
+  stopReason: string | null | undefined,
+  error: string | null | undefined,
+  wasManuallyStopped: boolean
+): boolean {
+  if (wasManuallyStopped) return false;
+  if (error && error.trim().length > 0) return false;
+  const normalized = (stopReason ?? "").trim().toLowerCase();
+  if (normalized === "cancelled" || normalized === "canceled" || normalized === "error") {
+    return false;
+  }
+  return true;
 }
 
 export function updateSplitRatioInTree(
@@ -1081,4 +1512,163 @@ export function removeThreadsFromAllFloatingWindows(
     });
   }
   return out;
+}
+
+/** Whether a provider has a live local CLI adapter ready to auto-connect on initialization. */
+export function isProviderAutoConnectable(
+  provider: AgentProviderKind,
+  customAcpBinary?: string
+): boolean {
+  if (provider === "antigravity") return true;
+  if (provider === "custom_acp") {
+    return Boolean(customAcpBinary?.trim());
+  }
+  return false;
+}
+
+/** Stable deduplication key for auto-connect attempts on a given thread configuration. */
+export function buildThreadAutoConnectKey(
+  thread: AiThread,
+  cwd: string,
+  defaultAutoApprove: boolean,
+  customAcpBinary?: string
+): string {
+  const effectiveAutoApprove = thread.autoApprove ?? defaultAutoApprove;
+  return [
+    thread.id,
+    cwd,
+    thread.provider,
+    thread.sandbox ? "1" : "0",
+    effectiveAutoApprove ? "1" : "0",
+    thread.preferredModeId ?? "default",
+    customAcpBinary?.trim() ?? "",
+  ].join("|");
+}
+
+/** Pick the primary persisted thread to pre-warm on desktop app initialization. */
+export function pickStartupPrewarmThread(
+  state: AiWorkbenchPersistedState
+): { thread: AiThread; project: AiProject; cwd: string } | null {
+  const candidateIds: string[] = [];
+  if (state.splitRoot) {
+    for (const leaf of listLeafPanes(state.splitRoot)) {
+      if (leaf.threadId && !candidateIds.includes(leaf.threadId)) {
+        candidateIds.push(leaf.threadId);
+      }
+    }
+  }
+  if (state.activeThreadId && !candidateIds.includes(state.activeThreadId)) {
+    candidateIds.push(state.activeThreadId);
+  }
+  for (const tid of candidateIds) {
+    const thread = state.threads.find((t) => t.id === tid);
+    if (!thread) continue;
+    if (!isProviderAutoConnectable(thread.provider, state.prefs.customAcpBinary)) {
+      continue;
+    }
+    const project = state.projects.find((p) => p.id === thread.projectId);
+    if (!project) continue;
+    const cwd = thread.worktree?.path ?? project.path;
+    if (!cwd) continue;
+    return { thread, project, cwd };
+  }
+  return null;
+}
+
+function mergeRicherAssistantTurn(
+  diskTurn: AcpChatTurn,
+  liveTurn: AcpChatTurn
+): AcpChatTurn {
+  const diskTools = diskTurn.toolCalls ?? [];
+  const liveTools = liveTurn.toolCalls ?? [];
+  let mergedTools = diskTools;
+  if (liveTools.length > diskTools.length) {
+    mergedTools = liveTools;
+  } else if (liveTools.length === diskTools.length && liveTools.length > 0) {
+    mergedTools = liveTools.map((lt, idx) => {
+      const dt = diskTools[idx];
+      if (!dt || dt.toolCallId !== lt.toolCallId) return lt;
+      const liveDone =
+        lt.status === "completed" ||
+        lt.status === "done" ||
+        lt.status === "failed" ||
+        lt.status === "error";
+      const diskDone =
+        dt.status === "completed" ||
+        dt.status === "done" ||
+        dt.status === "failed" ||
+        dt.status === "error";
+      return {
+        ...dt,
+        ...lt,
+        status: liveDone || !diskDone ? lt.status : dt.status,
+        outputText:
+          (lt.outputText?.length ?? 0) >= (dt.outputText?.length ?? 0)
+            ? lt.outputText
+            : dt.outputText,
+        diff: lt.diff ?? dt.diff,
+      };
+    });
+  }
+
+  return {
+    ...diskTurn,
+    content:
+      liveTurn.content.length >= diskTurn.content.length
+        ? liveTurn.content
+        : diskTurn.content,
+    thought:
+      (liveTurn.thought?.length ?? 0) >= (diskTurn.thought?.length ?? 0)
+        ? liveTurn.thought
+        : diskTurn.thought,
+    toolCalls: mergedTools,
+  };
+}
+
+/**
+ * Merge persisted threads reloaded from disk with in-memory streaming threads so cross-window
+ * `state-changed` reloads never clobber live chunks/thoughts/tool calls.
+ */
+export function mergeThreadsPreservingLiveTurns(
+  prevThreads: AiThread[],
+  diskThreads: AiThread[],
+  activeTurnIdsByThread: Record<string, string | null | undefined>,
+  streamingThreadIds: Set<string>
+): AiThread[] {
+  const prevById = new Map(prevThreads.map((t) => [t.id, t]));
+  return diskThreads.map((diskThread) => {
+    const prevThread = prevById.get(diskThread.id);
+    if (!prevThread) return diskThread;
+
+    const isStreaming = streamingThreadIds.has(diskThread.id);
+    const activeTurnId = activeTurnIdsByThread[diskThread.id] ?? null;
+    if (!isStreaming && !activeTurnId) return diskThread;
+
+    const prevTarget = activeTurnId
+      ? prevThread.turns.find((t) => t.id === activeTurnId)
+      : prevThread.turns[prevThread.turns.length - 1]?.role === "assistant"
+        ? prevThread.turns[prevThread.turns.length - 1]
+        : undefined;
+    if (!prevTarget) return diskThread;
+
+    if (diskThread.turns.some((t) => t.id === prevTarget.id)) {
+      return {
+        ...diskThread,
+        turns: diskThread.turns.map((dt) =>
+          dt.id === prevTarget.id ? mergeRicherAssistantTurn(dt, prevTarget) : dt
+        ),
+        updatedAt: Math.max(diskThread.updatedAt, prevThread.updatedAt),
+      };
+    }
+
+    if (isStreaming && prevThread.turns.length > diskThread.turns.length) {
+      return {
+        ...diskThread,
+        turns: prevThread.turns,
+        updatedAt: Math.max(diskThread.updatedAt, prevThread.updatedAt),
+      };
+    }
+
+    return diskThread;
+  });
 }

@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::acp::{
-    discover_acp_binary, AcpConfigOption, AcpEvent, AcpModeInfo, AcpModelInfo, AcpPromptResult,
+    discover_acp_binary, AcpConfigOption, AcpEvent, AcpModeInfo, AcpModelInfo,
+    AcpPermissionOption, AcpPromptResult, AcpToolDiff,
 };
 
 #[cfg(desktop)]
@@ -69,11 +70,58 @@ pub struct AgentProviderInfo {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveToolCallSnapshot {
+    pub tool_call_id: String,
+    pub name: String,
+    pub tool_kind: String,
+    pub status: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<AcpToolDiff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveTurnSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub streaming: bool,
+    pub seq: u64,
+    pub content: String,
+    pub thought: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ActiveToolCallSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingPermissionSnapshot {
+    pub request_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    pub tool_kind: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<String>,
+    pub options: Vec<AcpPermissionOption>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkbenchThreadStatus {
     pub thread_id: String,
     pub provider: AgentProviderKind,
     pub connected: bool,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub has_sent_prompt: bool,
     pub session_id: Option<String>,
     pub binary_path: Option<String>,
     pub agent_name: Option<String>,
@@ -87,6 +135,10 @@ pub struct WorkbenchThreadStatus {
     pub current_mode_id: Option<String>,
     pub models: Vec<AcpModelInfo>,
     pub current_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<ActiveTurnSnapshot>,
+    #[serde(default)]
+    pub pending_permissions: Vec<PendingPermissionSnapshot>,
 }
 
 impl WorkbenchThreadStatus {
@@ -95,6 +147,8 @@ impl WorkbenchThreadStatus {
             thread_id,
             provider,
             connected: false,
+            streaming: false,
+            has_sent_prompt: false,
             session_id: None,
             binary_path: None,
             agent_name: None,
@@ -108,6 +162,8 @@ impl WorkbenchThreadStatus {
             current_mode_id: None,
             models: Vec::new(),
             current_model_id: None,
+            active_turn: None,
+            pending_permissions: Vec::new(),
         }
     }
 }
@@ -115,7 +171,125 @@ impl WorkbenchThreadStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiWorkbenchEvent {
     pub thread_id: String,
+    #[serde(default)]
+    pub seq: u64,
     pub event: AcpEvent,
+}
+
+/// Apply a streaming `AcpEvent` into a backend-owned `ActiveTurnSnapshot` so newly opened
+/// or switched floating/main windows can immediately hydrate in-progress replies without gaps.
+pub fn apply_event_to_active_turn(
+    active_turn: &mut Option<ActiveTurnSnapshot>,
+    ev: &AcpEvent,
+    seq: u64,
+) {
+    match ev {
+        AcpEvent::MessageChunk { text, .. } => {
+            let turn = active_turn.get_or_insert_with(|| ActiveTurnSnapshot {
+                turn_id: None,
+                streaming: true,
+                seq,
+                content: String::new(),
+                thought: String::new(),
+                tool_calls: Vec::new(),
+            });
+            turn.content.push_str(text);
+            turn.seq = seq;
+        }
+        AcpEvent::ThoughtChunk { text, .. } => {
+            let turn = active_turn.get_or_insert_with(|| ActiveTurnSnapshot {
+                turn_id: None,
+                streaming: true,
+                seq,
+                content: String::new(),
+                thought: String::new(),
+                tool_calls: Vec::new(),
+            });
+            turn.thought.push_str(text);
+            turn.seq = seq;
+        }
+        AcpEvent::ToolCall {
+            tool_call_id,
+            name,
+            tool_kind,
+            status,
+            title,
+            path,
+            raw_input,
+            output_text,
+            diff,
+            ..
+        } => {
+            let turn = active_turn.get_or_insert_with(|| ActiveTurnSnapshot {
+                turn_id: None,
+                streaming: true,
+                seq,
+                content: String::new(),
+                thought: String::new(),
+                tool_calls: Vec::new(),
+            });
+            if let Some(existing) = turn
+                .tool_calls
+                .iter_mut()
+                .find(|tc| tc.tool_call_id == *tool_call_id)
+            {
+                if !name.is_empty() {
+                    existing.name = name.clone();
+                }
+                if !tool_kind.is_empty() {
+                    existing.tool_kind = tool_kind.clone();
+                }
+                if !status.is_empty() {
+                    existing.status = status.clone();
+                }
+                if !title.is_empty() {
+                    existing.title = title.clone();
+                }
+                if path.is_some() {
+                    existing.path = path.clone();
+                }
+                if raw_input.is_some() {
+                    existing.raw_input = raw_input.clone();
+                }
+                if output_text.is_some() {
+                    existing.output_text = output_text.clone();
+                }
+                if diff.is_some() {
+                    existing.diff = diff.clone();
+                }
+            } else {
+                turn.tool_calls.push(ActiveToolCallSnapshot {
+                    tool_call_id: tool_call_id.clone(),
+                    name: if name.is_empty() {
+                        "tool".to_string()
+                    } else {
+                        name.clone()
+                    },
+                    tool_kind: if tool_kind.is_empty() {
+                        "other".to_string()
+                    } else {
+                        tool_kind.clone()
+                    },
+                    status: if status.is_empty() {
+                        "in_progress".to_string()
+                    } else {
+                        status.clone()
+                    },
+                    title: if title.is_empty() {
+                        name.clone()
+                    } else {
+                        title.clone()
+                    },
+                    path: path.clone(),
+                    raw_input: raw_input.clone(),
+                    output_text: output_text.clone(),
+                    diff: diff.clone(),
+                });
+            }
+            turn.seq = seq;
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +343,471 @@ pub struct ProjectFileEntry {
     pub rel_path: String,
     pub name: String,
     pub ext: String,
+}
+
+/// Image payload sent alongside a workbench prompt via ACP `image` content blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPromptImage {
+    pub data: String,
+    pub mime_type: String,
+}
+
+/// Image read directly from the OS native clipboard (used as fallback when WebKitGTK `<textarea>`
+/// suppresses or empties `paste` events for image-only Wayland/X11 clipboards).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardImagePayload {
+    pub data: String,
+    pub mime_type: String,
+    pub name: String,
+}
+
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_FILES: usize = 8;
+
+/// Pick the best raw clipboard MIME target and its canonical MIME type from a newline-separated list.
+pub fn pick_preferred_image_mime(types_output: &str) -> Option<(String, &'static str)> {
+    const PRIORITY: &[(&str, &str)] = &[
+        ("image/png", "image/png"),
+        ("image/webp", "image/webp"),
+        ("image/jpeg", "image/jpeg"),
+        ("image/jpg", "image/jpeg"),
+        ("image/gif", "image/gif"),
+        ("image/bmp", "image/bmp"),
+    ];
+    let entries: Vec<&str> = types_output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for (needle, canonical) in PRIORITY {
+        for raw in &entries {
+            let base = raw.split(';').next().unwrap_or("").trim();
+            if base.eq_ignore_ascii_case(needle) {
+                return Some(((*raw).to_string(), *canonical));
+            }
+        }
+    }
+    None
+}
+
+/// Validate image magic bytes and return the canonical MIME type if recognized.
+pub fn detect_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    None
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Parse `text/uri-list` (e.g. files copied in Nautilus/Dolphin/Finder) into local image paths.
+pub fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let path_part = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("file://") {
+            rest
+        } else {
+            continue;
+        };
+        let decoded = percent_decode_utf8(path_part);
+        if decoded.is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let decoded = decoded.strip_prefix('/').unwrap_or(&decoded).to_string();
+        let pb = PathBuf::from(decoded);
+        if is_supported_image_ext(&pb) {
+            paths.push(pb);
+        }
+    }
+    paths
+}
+
+#[cfg(desktop)]
+fn mime_to_ext(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+#[cfg(desktop)]
+fn encode_clipboard_image(bytes: &[u8], fallback_mime: &str, name: Option<String>) -> Option<ClipboardImagePayload> {
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let detected = detect_image_mime_from_bytes(bytes)?;
+    let mime_type = if detected.is_empty() {
+        fallback_mime
+    } else {
+        detected
+    };
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let final_name = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("clipboard.{}", mime_to_ext(mime_type)));
+    Some(ClipboardImagePayload {
+        data: b64,
+        mime_type: mime_type.to_string(),
+        name: final_name,
+    })
+}
+
+#[cfg(desktop)]
+fn load_local_image_files(paths: &[PathBuf]) -> Vec<ClipboardImagePayload> {
+    let mut out = Vec::new();
+    for path in paths.iter().take(MAX_CLIPBOARD_IMAGE_FILES) {
+        if !is_supported_image_ext(path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_CLIPBOARD_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+        if let Some(payload) = encode_clipboard_image(&bytes, "image/png", fname) {
+            out.push(payload);
+        }
+    }
+    out
+}
+
+#[cfg(all(desktop, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+async fn run_clipboard_cmd(program: &str, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
+        _ => None,
+    }
+}
+
+#[cfg(all(desktop, target_os = "linux"))]
+async fn read_linux_wayland_clipboard_images() -> Vec<ClipboardImagePayload> {
+    if std::env::var_os("WAYLAND_DISPLAY").map_or(true, |v| v.is_empty()) {
+        return Vec::new();
+    }
+    let Some(types_bytes) = run_clipboard_cmd("wl-paste", &["--list-types"], 1500).await else {
+        return Vec::new();
+    };
+    let types_str = String::from_utf8_lossy(&types_bytes);
+    if let Some((raw_mime, canonical)) = pick_preferred_image_mime(&types_str) {
+        if let Some(bytes) =
+            run_clipboard_cmd("wl-paste", &["--no-newline", "--type", &raw_mime], 3000).await
+        {
+            if let Some(payload) = encode_clipboard_image(&bytes, canonical, None) {
+                return vec![payload];
+            }
+        }
+    }
+    if types_str
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("text/uri-list"))
+    {
+        if let Some(uri_bytes) =
+            run_clipboard_cmd("wl-paste", &["--no-newline", "--type", "text/uri-list"], 1500).await
+        {
+            let uri_str = String::from_utf8_lossy(&uri_bytes);
+            let paths = parse_file_uri_list(&uri_str);
+            return load_local_image_files(&paths);
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(desktop, target_os = "linux"))]
+async fn read_linux_x11_clipboard_images() -> Vec<ClipboardImagePayload> {
+    if std::env::var_os("DISPLAY").map_or(true, |v| v.is_empty()) {
+        return Vec::new();
+    }
+    let Some(types_bytes) = run_clipboard_cmd(
+        "xclip",
+        &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+        1500,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let types_str = String::from_utf8_lossy(&types_bytes);
+    if let Some((raw_mime, canonical)) = pick_preferred_image_mime(&types_str) {
+        if let Some(bytes) = run_clipboard_cmd(
+            "xclip",
+            &["-selection", "clipboard", "-t", &raw_mime, "-o"],
+            3000,
+        )
+        .await
+        {
+            if let Some(payload) = encode_clipboard_image(&bytes, canonical, None) {
+                return vec![payload];
+            }
+        }
+    }
+    if types_str
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("text/uri-list"))
+    {
+        if let Some(uri_bytes) = run_clipboard_cmd(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list", "-o"],
+            1500,
+        )
+        .await
+        {
+            let uri_str = String::from_utf8_lossy(&uri_bytes);
+            let paths = parse_file_uri_list(&uri_str);
+            return load_local_image_files(&paths);
+        }
+    }
+    Vec::new()
+}
+
+/// Read image(s) directly from the OS native clipboard (supports screenshots and copied image files).
+#[cfg(desktop)]
+pub async fn read_clipboard_images_native() -> Vec<ClipboardImagePayload> {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = read_linux_wayland_clipboard_images().await;
+        if !wayland.is_empty() {
+            return wayland;
+        }
+        read_linux_x11_clipboard_images().await
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+ObjC.import('AppKit');
+var pb = $.NSPasteboard.generalPasteboard;
+var out = [];
+var pngData = pb.dataForType('public.png');
+if (!pngData.isNil()) {
+  out.push({ kind: 'img', mime: 'image/png', data: ObjC.unwrap(pngData.base64EncodedStringWithOptions(0)) });
+} else {
+  var jpgData = pb.dataForType('public.jpeg');
+  if (!jpgData.isNil()) {
+    out.push({ kind: 'img', mime: 'image/jpeg', data: ObjC.unwrap(jpgData.base64EncodedStringWithOptions(0)) });
+  } else {
+    var tiffData = pb.dataForType('public.tiff');
+    if (!tiffData.isNil()) {
+      var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+      if (!rep.isNil()) {
+        var conv = rep.representationUsingTypeProperties($.NSPNGFileType, $({}));
+        if (!conv.isNil()) {
+          out.push({ kind: 'img', mime: 'image/png', data: ObjC.unwrap(conv.base64EncodedStringWithOptions(0)) });
+        }
+      }
+    }
+  }
+}
+if (out.length === 0) {
+  var files = pb.propertyListForType('NSFilenamesPboardType');
+  if (!files.isNil()) {
+    var arr = ObjC.unwrap(files);
+    if (Array.isArray(arr)) {
+      for (var i = 0; i < arr.length; i++) {
+        out.push({ kind: 'file', path: ObjC.unwrap(arr[i]) });
+      }
+    }
+  }
+}
+JSON.stringify(out);
+"#;
+        let Some(raw) = run_clipboard_cmd("osascript", &["-l", "JavaScript", "-e", script], 3000).await
+        else {
+            return Vec::new();
+        };
+        let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&raw) else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        let mut paths = Vec::new();
+        for item in items {
+            match item.get("kind").and_then(|v| v.as_str()) {
+                Some("img") => {
+                    if let (Some(mime), Some(data)) = (
+                        item.get("mime").and_then(|v| v.as_str()),
+                        item.get("data").and_then(|v| v.as_str()),
+                    ) {
+                        if let Ok(bytes) =
+                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+                        {
+                            if let Some(payload) = encode_clipboard_image(&bytes, mime, None) {
+                                results.push(payload);
+                            }
+                        }
+                    }
+                }
+                Some("file") => {
+                    if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                        paths.push(PathBuf::from(p));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !results.is_empty() {
+            return results;
+        }
+        load_local_image_files(&paths)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($img -ne $null) {
+    $ms = New-Object System.IO.MemoryStream
+    $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $b64 = [Convert]::ToBase64String($ms.ToArray())
+    $ms.Dispose()
+    $img.Dispose()
+    Write-Output ("IMG:" + $b64)
+  }
+} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+  foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) {
+    Write-Output ("FILE:" + $f)
+  }
+}
+"#;
+        let Some(raw) = run_clipboard_cmd(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            3500,
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&raw);
+        let mut paths = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(b64) = trimmed.strip_prefix("IMG:") {
+                if let Ok(bytes) =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+                {
+                    if let Some(payload) = encode_clipboard_image(&bytes, "image/png", None) {
+                        return vec![payload];
+                    }
+                }
+            } else if let Some(p) = trimmed.strip_prefix("FILE:") {
+                if !p.is_empty() {
+                    paths.push(PathBuf::from(p));
+                }
+            }
+        }
+        load_local_image_files(&paths)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Assemble ACP `session/prompt` content blocks from optional pasted images + user text.
+pub fn build_acp_prompt_blocks(prompt: &str, images: &[AiPromptImage]) -> Vec<serde_json::Value> {
+    let mut blocks = Vec::new();
+    for img in images {
+        let raw = img.data.trim();
+        let clean_data = raw
+            .split_once(";base64,")
+            .map(|(_, b64)| b64.trim())
+            .unwrap_or(raw);
+        if clean_data.is_empty() {
+            continue;
+        }
+        let raw_mime = img.mime_type.trim();
+        let safe_mime = if raw_mime.starts_with("image/") {
+            raw_mime
+        } else {
+            "image/png"
+        };
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "data": clean_data,
+            "mimeType": safe_mime,
+        }));
+    }
+    let trimmed = prompt.trim();
+    blocks.push(serde_json::json!({
+        "type": "text",
+        "text": if trimmed.is_empty() { "请查看并分析附带的图片。" } else { prompt },
+    }));
+    blocks
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,17 +1710,42 @@ struct WorkbenchSessionMeta {
 }
 
 #[cfg(desktop)]
+static NEXT_WORKBENCH_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(desktop)]
+fn next_workbench_event_seq() -> u64 {
+    NEXT_WORKBENCH_EVENT_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone)]
+struct PendingPermissionEntry {
+    rpc_id: Value,
+    preferred_opt: Option<String>,
+    snapshot: PendingPermissionSnapshot,
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Default)]
+struct LiveTurnState {
+    active_turn: Option<ActiveTurnSnapshot>,
+}
+
+#[cfg(desktop)]
 struct WorkbenchSession {
     thread_id: String,
+    app: AppHandle,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-    pending_permissions: Arc<Mutex<HashMap<String, (Value, Option<String>)>>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     next_id: AtomicU64,
     meta: Arc<Mutex<WorkbenchSessionMeta>>,
+    live: Arc<Mutex<LiveTurnState>>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     child: Arc<AsyncMutex<Option<tokio::process::Child>>>,
     alive: Arc<AtomicBool>,
     auto_approve: Arc<AtomicBool>,
+    has_sent_prompt: Arc<AtomicBool>,
 }
 
 #[cfg(desktop)]
@@ -1150,7 +1814,7 @@ impl WorkbenchSession {
                 .map_err(|e| e.to_string())?;
             guard.remove(request_id)
         };
-        let Some((id_val, _)) = rpc_entry else {
+        let Some(entry) = rpc_entry else {
             return Ok(false);
         };
         let outcome = match option_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1159,13 +1823,24 @@ impl WorkbenchSession {
         };
         let payload = json!({
             "jsonrpc": "2.0",
-            "id": id_val,
+            "id": entry.rpc_id,
             "result": { "outcome": outcome },
         });
         let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         self.stdin_tx
             .send(line)
             .map_err(|_| "发送权限审批结果失败（管道已关闭）".to_string())?;
+        let seq = next_workbench_event_seq();
+        let _ = self.app.emit(
+            AI_WORKBENCH_EVENT_NAME,
+            &AiWorkbenchEvent {
+                thread_id: self.thread_id.clone(),
+                seq,
+                event: AcpEvent::PermissionResolved {
+                    request_id: request_id.to_string(),
+                },
+            },
+        );
         Ok(true)
     }
 
@@ -1178,27 +1853,36 @@ impl WorkbenchSession {
             return Ok(0);
         }
         // Immediately auto-approve any currently waiting permission prompts
-        let drained: Vec<(Value, Option<String>)> = {
+        let drained: Vec<(String, PendingPermissionEntry)> = {
             let mut guard = self
                 .pending_permissions
                 .lock()
                 .map_err(|e| e.to_string())?;
-            guard.drain().map(|(_, v)| v).collect()
+            guard.drain().collect()
         };
         let mut approved_count = 0usize;
-        for (rpc_id, preferred_opt) in drained {
-            let outcome = match preferred_opt {
+        for (req_id, entry) in drained {
+            let outcome = match entry.preferred_opt {
                 Some(opt) => json!({ "outcome": "selected", "optionId": opt }),
                 None => json!({ "outcome": "cancelled" }),
             };
             let payload = json!({
                 "jsonrpc": "2.0",
-                "id": rpc_id,
+                "id": entry.rpc_id,
                 "result": { "outcome": outcome },
             });
             if let Ok(line) = serde_json::to_string(&payload) {
                 if self.stdin_tx.send(line).is_ok() {
                     approved_count += 1;
+                    let seq = next_workbench_event_seq();
+                    let _ = self.app.emit(
+                        AI_WORKBENCH_EVENT_NAME,
+                        &AiWorkbenchEvent {
+                            thread_id: self.thread_id.clone(),
+                            seq,
+                            event: AcpEvent::PermissionResolved { request_id: req_id },
+                        },
+                    );
                 }
             }
         }
@@ -1232,10 +1916,27 @@ impl WorkbenchSession {
                 AgentProviderKind::Antigravity,
             );
         };
+        let active_turn = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|l| l.active_turn.clone());
+        let streaming = alive && active_turn.as_ref().map(|t| t.streaming).unwrap_or(false);
+        let pending_permissions = if alive {
+            self.pending_permissions
+                .lock()
+                .ok()
+                .map(|g| g.values().map(|e| e.snapshot.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         WorkbenchThreadStatus {
             thread_id: self.thread_id.clone(),
             provider: m.provider,
             connected: alive,
+            streaming,
+            has_sent_prompt: self.has_sent_prompt.load(Ordering::SeqCst),
             session_id: m.session_id.clone(),
             binary_path: Some(m.binary_path.clone()),
             agent_name: m.agent_name.clone(),
@@ -1249,6 +1950,8 @@ impl WorkbenchSession {
             current_mode_id: m.current_mode_id.clone(),
             models: m.models.clone(),
             current_model_id: m.current_model_id.clone(),
+            active_turn,
+            pending_permissions,
         }
     }
 
@@ -1266,6 +1969,10 @@ impl WorkbenchSession {
 pub struct AiWorkbenchManager {
     #[cfg(desktop)]
     sessions: AsyncMutex<HashMap<String, Arc<WorkbenchSession>>>,
+    /// Per-thread connection lock preventing duplicate spawns when startup pre-warm,
+    /// main workbench, or floating windows connect the same thread concurrently.
+    #[cfg(desktop)]
+    connect_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl Default for AiWorkbenchManager {
@@ -1273,12 +1980,23 @@ impl Default for AiWorkbenchManager {
         Self {
             #[cfg(desktop)]
             sessions: AsyncMutex::new(HashMap::new()),
+            #[cfg(desktop)]
+            connect_locks: AsyncMutex::new(HashMap::new()),
         }
     }
 }
 
 #[cfg(desktop)]
 impl AiWorkbenchManager {
+    async fn thread_connect_lock(&self, thread_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.connect_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(thread_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     pub async fn thread_status(
         &self,
         thread_id: &str,
@@ -1307,6 +2025,11 @@ impl AiWorkbenchManager {
             return Err(format!("工作区目录不存在: {}", cwd.display()));
         }
         let cwd_str = cwd.to_string_lossy().to_string();
+
+        // Serialize concurrent connect calls for the same thread so pre-warm + UI hydration
+        // never spawn duplicate CLI processes; the second caller reuses the live session below.
+        let connect_lock = self.thread_connect_lock(&thread_id).await;
+        let _connect_guard = connect_lock.lock().await;
 
         // Reuse existing live session for this thread if cwd/provider/sandbox/permission-mode match
         {
@@ -1403,11 +2126,13 @@ impl AiWorkbenchManager {
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_permissions: Arc<Mutex<HashMap<String, (Value, Option<String>)>>> =
+        let pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let live: Arc<Mutex<LiveTurnState>> = Arc::new(Mutex::new(LiveTurnState::default()));
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let auto_approve_flag = Arc::new(AtomicBool::new(auto_approve));
+        let has_sent_prompt = Arc::new(AtomicBool::new(false));
 
         let meta = Arc::new(Mutex::new(WorkbenchSessionMeta {
             provider,
@@ -1465,6 +2190,7 @@ impl AiWorkbenchManager {
         let pending_reader = Arc::clone(&pending);
         let perms_reader = Arc::clone(&pending_permissions);
         let meta_reader = Arc::clone(&meta);
+        let live_reader = Arc::clone(&live);
         let alive_reader = Arc::clone(&alive);
         let auto_approve_reader = Arc::clone(&auto_approve_flag);
         let stderr_reader = Arc::clone(&stderr_tail);
@@ -1513,14 +2239,45 @@ impl AiWorkbenchManager {
                             }
                             perm_seq += 1;
                             let req_id = format!("wbperm_{perm_seq}_{}", uuid::Uuid::new_v4());
-                            if let Ok(mut guard) = perms_reader.lock() {
-                                guard.insert(req_id.clone(), (rpc_id, preferred_opt));
+                            let ev = parse_permission_request(req_id.clone(), params);
+                            if let AcpEvent::PermissionRequest {
+                                ref request_id,
+                                ref session_id,
+                                ref tool_call_id,
+                                ref title,
+                                ref tool_kind,
+                                ref tool_name,
+                                ref raw_input,
+                                ref options,
+                            } = ev
+                            {
+                                let snapshot = PendingPermissionSnapshot {
+                                    request_id: request_id.clone(),
+                                    session_id: session_id.clone(),
+                                    tool_call_id: tool_call_id.clone(),
+                                    title: title.clone(),
+                                    tool_kind: tool_kind.clone(),
+                                    tool_name: tool_name.clone(),
+                                    raw_input: raw_input.clone(),
+                                    options: options.clone(),
+                                };
+                                if let Ok(mut guard) = perms_reader.lock() {
+                                    guard.insert(
+                                        req_id,
+                                        PendingPermissionEntry {
+                                            rpc_id,
+                                            preferred_opt,
+                                            snapshot,
+                                        },
+                                    );
+                                }
                             }
-                            let ev = parse_permission_request(req_id, params);
+                            let seq = next_workbench_event_seq();
                             let _ = app_reader.emit(
                                 AI_WORKBENCH_EVENT_NAME,
                                 &AiWorkbenchEvent {
                                     thread_id: tid_reader.clone(),
+                                    seq,
                                     event: ev,
                                 },
                             );
@@ -1558,10 +2315,27 @@ impl AiWorkbenchManager {
                                 }
                                 _ => {}
                             }
+                            let seq = if matches!(
+                                ev,
+                                AcpEvent::MessageChunk { .. }
+                                    | AcpEvent::ThoughtChunk { .. }
+                                    | AcpEvent::ToolCall { .. }
+                            ) {
+                                if let Ok(mut l) = live_reader.lock() {
+                                    let s = next_workbench_event_seq();
+                                    apply_event_to_active_turn(&mut l.active_turn, &ev, s);
+                                    s
+                                } else {
+                                    next_workbench_event_seq()
+                                }
+                            } else {
+                                next_workbench_event_seq()
+                            };
                             let _ = app_reader.emit(
                                 AI_WORKBENCH_EVENT_NAME,
                                 &AiWorkbenchEvent {
                                     thread_id: tid_reader.clone(),
+                                    seq,
                                     event: ev,
                                 },
                             );
@@ -1589,6 +2363,16 @@ impl AiWorkbenchManager {
 
             // EOF reached
             alive_reader.store(false, Ordering::SeqCst);
+            let eof_seq = if let Ok(mut l) = live_reader.lock() {
+                let s = next_workbench_event_seq();
+                if let Some(turn) = l.active_turn.as_mut() {
+                    turn.streaming = false;
+                    turn.seq = s;
+                }
+                s
+            } else {
+                next_workbench_event_seq()
+            };
             if let Ok(mut guard) = pending_reader.lock() {
                 for (_, tx) in guard.drain() {
                     let _ = tx.send(Err("CLI 会话进程已退出".to_string()));
@@ -1618,6 +2402,7 @@ impl AiWorkbenchManager {
                 AI_WORKBENCH_EVENT_NAME,
                 &AiWorkbenchEvent {
                     thread_id: tid_reader,
+                    seq: eof_seq,
                     event: AcpEvent::StatusChanged {
                         connected: false,
                         reason,
@@ -1628,15 +2413,18 @@ impl AiWorkbenchManager {
 
         let session = Arc::new(WorkbenchSession {
             thread_id: thread_id.clone(),
+            app: app.clone(),
             stdin_tx,
             pending,
             pending_permissions,
             next_id: AtomicU64::new(1),
             meta,
+            live,
             stderr_tail,
             child: Arc::new(AsyncMutex::new(Some(child))),
             alive,
             auto_approve: auto_approve_flag,
+            has_sent_prompt,
         });
 
         // 1) ACP initialize
@@ -1737,10 +2525,12 @@ impl AiWorkbenchManager {
             let mut guard = self.sessions.lock().await;
             guard.insert(thread_id.clone(), session);
         }
+        let conn_seq = next_workbench_event_seq();
         let _ = app.emit(
             AI_WORKBENCH_EVENT_NAME,
             &AiWorkbenchEvent {
                 thread_id,
+                seq: conn_seq,
                 event: AcpEvent::StatusChanged {
                     connected: true,
                     reason: None,
@@ -1791,6 +2581,8 @@ impl AiWorkbenchManager {
         &self,
         thread_id: &str,
         prompt: String,
+        images: Vec<AiPromptImage>,
+        turn_id: Option<String>,
     ) -> Result<AcpPromptResult, String> {
         let sess = self.get_live(thread_id).await?;
         let sid = sess
@@ -1800,29 +2592,112 @@ impl AiWorkbenchManager {
             .and_then(|m| m.session_id.clone())
             .ok_or_else(|| "当前线程缺少有效 sessionId".to_string())?;
 
-        let val = sess
+        let clean_turn_id = turn_id.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        let start_seq = if let Ok(mut l) = sess.live.lock() {
+            if l.active_turn.as_ref().is_some_and(|t| t.streaming) {
+                return Err("当前会话正在执行任务，请等待完成后继续".to_string());
+            }
+            let s = next_workbench_event_seq();
+            l.active_turn = Some(ActiveTurnSnapshot {
+                turn_id: clean_turn_id.clone(),
+                streaming: true,
+                seq: s,
+                content: String::new(),
+                thought: String::new(),
+                tool_calls: Vec::new(),
+            });
+            s
+        } else {
+            next_workbench_event_seq()
+        };
+        sess.has_sent_prompt.store(true, Ordering::SeqCst);
+        let _ = sess.app.emit(
+            AI_WORKBENCH_EVENT_NAME,
+            &AiWorkbenchEvent {
+                thread_id: thread_id.to_string(),
+                seq: start_seq,
+                event: AcpEvent::PromptStarted {
+                    session_id: sid.clone(),
+                    turn_id: clean_turn_id.clone(),
+                },
+            },
+        );
+
+        let prompt_blocks = build_acp_prompt_blocks(&prompt, &images);
+        let rpc_result = sess
             .send_request(
                 "session/prompt",
                 json!({
                     "sessionId": sid,
-                    "prompt": [{ "type": "text", "text": prompt }]
+                    "prompt": prompt_blocks
                 }),
                 0,
             )
-            .await?;
+            .await;
 
-        let stop_reason = val
-            .get("stopReason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("end_turn")
-            .to_string();
-        let usage = val.get("usage").and_then(parse_turn_usage);
+        let end_seq = if let Ok(mut l) = sess.live.lock() {
+            let s = next_workbench_event_seq();
+            if let Some(turn) = l.active_turn.as_mut() {
+                turn.streaming = false;
+                turn.seq = s;
+            }
+            s
+        } else {
+            next_workbench_event_seq()
+        };
 
-        Ok(AcpPromptResult {
-            session_id: sid,
-            stop_reason,
-            usage,
-        })
+        match rpc_result {
+            Ok(val) => {
+                let stop_reason = val
+                    .get("stopReason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("end_turn")
+                    .to_string();
+                let usage = val.get("usage").and_then(parse_turn_usage);
+                let _ = sess.app.emit(
+                    AI_WORKBENCH_EVENT_NAME,
+                    &AiWorkbenchEvent {
+                        thread_id: thread_id.to_string(),
+                        seq: end_seq,
+                        event: AcpEvent::PromptFinished {
+                            session_id: sid.clone(),
+                            turn_id: clean_turn_id,
+                            stop_reason: stop_reason.clone(),
+                            error: None,
+                        },
+                    },
+                );
+                Ok(AcpPromptResult {
+                    session_id: sid,
+                    stop_reason,
+                    usage,
+                })
+            }
+            Err(err) => {
+                let _ = sess.app.emit(
+                    AI_WORKBENCH_EVENT_NAME,
+                    &AiWorkbenchEvent {
+                        thread_id: thread_id.to_string(),
+                        seq: end_seq,
+                        event: AcpEvent::PromptFinished {
+                            session_id: sid,
+                            turn_id: clean_turn_id,
+                            stop_reason: "error".to_string(),
+                            error: Some(err.clone()),
+                        },
+                    },
+                );
+                Err(err)
+            }
+        }
     }
 
     pub async fn cancel_thread(&self, thread_id: &str) -> Result<bool, String> {
@@ -2059,5 +2934,155 @@ mod tests {
         assert!(!list[2].supported_now);
         assert_eq!(list[3].id, AgentProviderKind::Claude);
         assert!(!list[3].supported_now);
+    }
+
+    #[test]
+    fn test_build_acp_prompt_blocks_with_images() {
+        let imgs = vec![
+            AiPromptImage {
+                data: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                mime_type: "image/png".to_string(),
+            },
+            AiPromptImage {
+                data: "   ".to_string(),
+                mime_type: "image/jpeg".to_string(),
+            },
+            AiPromptImage {
+                data: "R0lGODlh".to_string(),
+                mime_type: "invalid".to_string(),
+            },
+        ];
+
+        let blocks = build_acp_prompt_blocks("分析这两张图", &imgs);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["data"], "iVBORw0KGgo=");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["data"], "R0lGODlh");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(blocks[2]["text"], "分析这两张图");
+
+        let image_only = build_acp_prompt_blocks("   ", &imgs[..1]);
+        assert_eq!(image_only.len(), 2);
+        assert_eq!(image_only[0]["type"], "image");
+        assert_eq!(image_only[1]["type"], "text");
+        assert!(image_only[1]["text"].as_str().unwrap().contains("图片"));
+
+        let text_only = build_acp_prompt_blocks("hello", &[]);
+        assert_eq!(text_only.len(), 1);
+        assert_eq!(text_only[0]["type"], "text");
+        assert_eq!(text_only[0]["text"], "hello");
+    }
+
+    #[test]
+    fn test_clipboard_image_helpers() {
+        let qt_wayland_types = "SAVE_TARGETS\nimage/bmp\nimage/jpeg\nimage/png\napplication/x-qt-image\n";
+        assert_eq!(
+            pick_preferred_image_mime(qt_wayland_types),
+            Some(("image/png".to_string(), "image/png"))
+        );
+
+        let jpg_only = "text/plain\nimage/jpg;charset=binary\n";
+        assert_eq!(
+            pick_preferred_image_mime(jpg_only),
+            Some(("image/jpg;charset=binary".to_string(), "image/jpeg"))
+        );
+
+        let text_only = "text/plain;charset=utf-8\nUTF8_STRING\n";
+        assert_eq!(pick_preferred_image_mime(text_only), None);
+
+        assert_eq!(
+            detect_image_mime_from_bytes(b"\x89PNG\r\n\x1a\n\x00\x00"),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_image_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_image_mime_from_bytes(b"RIFF\x12\x34\x56\x78WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_image_mime_from_bytes(b"not an image"), None);
+
+        let uris = "# comment\nfile:///home/user/%E6%88%AA%E5%9B%BE%201.png\nfile:///home/user/doc.txt\nfile://localhost/tmp/photo.JPG\n";
+        let parsed = parse_file_uri_list(uris);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], PathBuf::from("/home/user/截图 1.png"));
+        assert_eq!(parsed[1], PathBuf::from("/tmp/photo.JPG"));
+    }
+
+    #[test]
+    fn test_apply_event_to_active_turn_accumulates_and_upserts() {
+        let mut active: Option<ActiveTurnSnapshot> = Some(ActiveTurnSnapshot {
+            turn_id: Some("a_1".to_string()),
+            streaming: true,
+            seq: 1,
+            content: String::new(),
+            thought: String::new(),
+            tool_calls: Vec::new(),
+        });
+
+        apply_event_to_active_turn(
+            &mut active,
+            &AcpEvent::ThoughtChunk {
+                session_id: "s1".to_string(),
+                text: "分析中...".to_string(),
+            },
+            2,
+        );
+        apply_event_to_active_turn(
+            &mut active,
+            &AcpEvent::ToolCall {
+                session_id: "s1".to_string(),
+                tool_call_id: "tc_1".to_string(),
+                name: "read_file".to_string(),
+                tool_kind: "read".to_string(),
+                status: "in_progress".to_string(),
+                title: "Read main.rs".to_string(),
+                path: Some("src/main.rs".to_string()),
+                raw_input: None,
+                output_text: None,
+                diff: None,
+            },
+            3,
+        );
+        apply_event_to_active_turn(
+            &mut active,
+            &AcpEvent::ToolCall {
+                session_id: "s1".to_string(),
+                tool_call_id: "tc_1".to_string(),
+                name: String::new(),
+                tool_kind: String::new(),
+                status: "completed".to_string(),
+                title: String::new(),
+                path: None,
+                raw_input: None,
+                output_text: Some("fn main() {}".to_string()),
+                diff: None,
+            },
+            4,
+        );
+        apply_event_to_active_turn(
+            &mut active,
+            &AcpEvent::MessageChunk {
+                session_id: "s1".to_string(),
+                text: "已完成".to_string(),
+            },
+            5,
+        );
+
+        let snap = active.expect("active turn should exist");
+        assert_eq!(snap.turn_id.as_deref(), Some("a_1"));
+        assert!(snap.streaming);
+        assert_eq!(snap.seq, 5);
+        assert_eq!(snap.thought, "分析中...");
+        assert_eq!(snap.content, "已完成");
+        assert_eq!(snap.tool_calls.len(), 1);
+        assert_eq!(snap.tool_calls[0].status, "completed");
+        assert_eq!(snap.tool_calls[0].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(snap.tool_calls[0].output_text.as_deref(), Some("fn main() {}"));
     }
 }

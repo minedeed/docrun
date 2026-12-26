@@ -1,32 +1,51 @@
 import { describe, expect, it } from "vitest";
 import {
+  base64ClipboardImageToFile,
   buildSessionContinuityPreamble,
+  buildThreadAutoConnectKey,
+  buildUnifiedPermissionOptions,
   buildWorkbenchPrompt,
   closePaneInTree,
+  collapseSplitTreeIfAllEmpty,
   countProjectsInFolderSubtree,
   createEmptyWorkbenchState,
   createForkedBranchThread,
   deleteFolderPromotingChildren,
+  dequeueTaskForThread,
   deriveThreadTitle,
   detachThreadFromFloatingWindow,
   detectComposerTrigger,
+  dockThreadIntoSplitTree,
+  enqueueTaskForThread,
+  extractBase64FromDataUrl,
   findMergeTargetFloatingWindow,
+  FULL_AUTO_MODE_VALUE,
   getFloatingWindowThreadIds,
   isDescendantFolder,
+  isImageFileUriText,
+  isLikelyImageFile,
+  isProviderAutoConnectable,
+  listLeafPaneLayouts,
   listLeafPanes,
   mergeFloatingChatWindows,
+  mergeThreadsPreservingLiveTurns,
+  moveQueuedTaskUp,
   moveThreadBetweenFloatingWindows,
   parsePersistedWorkbenchState,
   parseUnifiedDiff,
+  pickStartupPrewarmThread,
   pruneEmptySplitPanes,
+  removeQueuedTaskById,
   removeThreadFromFloatingWindow,
   removeThreadsFromAllFloatingWindows,
   replaceDeletedThreadInTree,
   serializeWorkbenchStateForDisk,
   setPaneThreadInTree,
+  shouldAutoContinueQueuedTasks,
   splitPaneInTree,
   updateSplitRatioInTree,
   type PersistedFloatingChat,
+  type QueuedWorkbenchTask,
   type WorkbenchSplitNode,
 } from "./aiWorkbenchHelpers";
 
@@ -361,5 +380,444 @@ describe("aiWorkbenchHelpers", () => {
     const preamble = buildSessionContinuityPreamble([], branch1.turns);
     expect(preamble).toContain("帮我梳理架构");
     expect(preamble).toContain("核心分为四层");
+  });
+
+  it("merges full-auto with ACP execution modes and handles image attachments cleanly", () => {
+    const defaults = buildUnifiedPermissionOptions(null);
+    expect(defaults.map((o) => o.value)).toEqual([
+      FULL_AUTO_MODE_VALUE,
+      "default",
+      "accept-edits",
+      "auto",
+      "plan",
+    ]);
+    expect(defaults[0].label).toContain("全自动");
+    expect(defaults[4].label).toContain("Plan");
+
+    const custom = buildUnifiedPermissionOptions([
+      { id: "default", name: "Default" },
+      { id: "plan", name: "Plan" },
+      { id: "custom-mode", name: "Custom" },
+    ]);
+    expect(custom.map((o) => o.value)).toEqual([
+      FULL_AUTO_MODE_VALUE,
+      "default",
+      "plan",
+      "custom-mode",
+    ]);
+
+    const parsed = extractBase64FromDataUrl("data:image/png;base64,iVBORw0KGgo=");
+    expect(parsed).toEqual({ mimeType: "image/png", base64Data: "iVBORw0KGgo=" });
+    expect(extractBase64FromDataUrl("not-a-data-url")).toBeNull();
+
+    // Image attachments should not be injected as fake text file references
+    const withImageAndText = buildWorkbenchPrompt("看看这个报错截图", [
+      {
+        id: "img1",
+        kind: "image",
+        label: "shot.png",
+        relPath: "shot.png",
+        base64Data: "iVBORw0KGgo=",
+        mimeType: "image/png",
+      },
+    ]);
+    expect(withImageAndText).toBe("看看这个报错截图");
+
+    // Image-only submission gets a clean fallback instruction
+    const imageOnly = buildWorkbenchPrompt("   ", [
+      {
+        id: "img1",
+        kind: "image",
+        label: "shot.png",
+        relPath: "shot.png",
+        base64Data: "iVBORw0KGgo=",
+        mimeType: "image/png",
+      },
+    ]);
+    expect(imageOnly).toContain("图片");
+
+    // Native clipboard image helpers
+    expect(isLikelyImageFile({ type: "image/png", name: "a" })).toBe(true);
+    expect(isLikelyImageFile({ type: "", name: "screenshot.WEBP" })).toBe(true);
+    expect(isLikelyImageFile({ type: "text/plain", name: "notes.md" })).toBe(false);
+
+    expect(isImageFileUriText("file:///home/user/shot.png\n")).toBe(true);
+    expect(isImageFileUriText("/home/user/a.jpg\n/home/user/b.png")).toBe(true);
+    expect(isImageFileUriText("hello world")).toBe(false);
+    expect(isImageFileUriText("/home/user/readme.md")).toBe(false);
+
+    const file = base64ClipboardImageToFile({
+      data: "iVBORw0KGgo=",
+      mimeType: "image/png",
+      name: "clip.png",
+    });
+    expect(file).not.toBeNull();
+    expect(file?.name).toBe("clip.png");
+    expect(file?.type).toBe("image/png");
+    expect(file?.size).toBe(8);
+  });
+
+  it("picks auto-connectable startup prewarm threads and tracks config keys cleanly", () => {
+    expect(isProviderAutoConnectable("antigravity")).toBe(true);
+    expect(isProviderAutoConnectable("custom_acp", "")).toBe(false);
+    expect(isProviderAutoConnectable("custom_acp", "/usr/local/bin/my-acp")).toBe(true);
+    expect(isProviderAutoConnectable("codex")).toBe(false);
+    expect(isProviderAutoConnectable("claude")).toBe(false);
+
+    const state = createEmptyWorkbenchState();
+    expect(pickStartupPrewarmThread(state)).toBeNull();
+
+    const proj = {
+      id: "p1",
+      name: "note",
+      path: "/home/user/note",
+      isGitRepo: true,
+      branch: "main",
+      collapsed: false,
+      addedAt: 1,
+    };
+    const thrCodex = {
+      id: "t_codex",
+      projectId: "p1",
+      title: "Codex",
+      provider: "codex" as const,
+      sandbox: false,
+      turns: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const thrAgy = {
+      id: "t_agy",
+      projectId: "p1",
+      title: "Agy",
+      provider: "antigravity" as const,
+      sandbox: false,
+      turns: [],
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    state.projects = [proj];
+    state.threads = [thrCodex, thrAgy];
+    state.activeProjectId = "p1";
+    state.activeThreadId = "t_agy";
+    state.splitRoot = {
+      type: "split",
+      id: "s1",
+      direction: "horizontal",
+      ratio: 0.5,
+      first: { type: "leaf", id: "l1", threadId: "t_codex" },
+      second: { type: "leaf", id: "l2", threadId: "t_agy" },
+    };
+
+    const picked = pickStartupPrewarmThread(state);
+    expect(picked?.thread.id).toBe("t_agy");
+    expect(picked?.cwd).toBe("/home/user/note");
+
+    const k1 = buildThreadAutoConnectKey(thrAgy, "/home/user/note", true);
+    const k2 = buildThreadAutoConnectKey(
+      { ...thrAgy, autoApprove: false, preferredModeId: "plan" },
+      "/home/user/note",
+      true
+    );
+    expect(k1).not.toBe(k2);
+  });
+
+  it("preserves live streaming turn progress when reloading stale threads from disk", () => {
+    const prevThreads = [
+      {
+        id: "t1",
+        projectId: "p1",
+        title: "测试",
+        provider: "antigravity" as const,
+        sandbox: false,
+        turns: [
+          { id: "u1", role: "user" as const, content: "你好" },
+          {
+            id: "a1",
+            role: "assistant" as const,
+            content: "已经流式生成了很长一段内容",
+            thought: "深入思考中",
+            toolCalls: [
+              {
+                toolCallId: "tc1",
+                name: "read_file",
+                toolKind: "read",
+                status: "completed",
+                title: "Read file",
+                outputText: "ok",
+              },
+            ],
+          },
+        ],
+        createdAt: 1,
+        updatedAt: 200,
+      },
+    ];
+    const staleDiskThreads = [
+      {
+        id: "t1",
+        projectId: "p1",
+        title: "测试",
+        provider: "antigravity" as const,
+        sandbox: false,
+        turns: [
+          { id: "u1", role: "user" as const, content: "你好" },
+          {
+            id: "a1",
+            role: "assistant" as const,
+            content: "",
+            thought: "",
+            toolCalls: [],
+          },
+        ],
+        createdAt: 1,
+        updatedAt: 100,
+      },
+    ];
+
+    const merged = mergeThreadsPreservingLiveTurns(
+      prevThreads,
+      staleDiskThreads,
+      { t1: "a1" },
+      new Set(["t1"])
+    );
+    expect(merged[0].turns[1].content).toBe("已经流式生成了很长一段内容");
+    expect(merged[0].turns[1].thought).toBe("深入思考中");
+    expect(merged[0].turns[1].toolCalls).toHaveLength(1);
+    expect(merged[0].updatedAt).toBe(200);
+
+    // When a raced assistant turn arrived before user turn hit disk, disk reload restores user turn order
+    // while keeping the live assistant turn progress
+    const racedPrev = [
+      {
+        ...prevThreads[0],
+        turns: [
+          {
+            id: "a1",
+            role: "assistant" as const,
+            content: "先到的流式内容",
+            thought: "",
+            toolCalls: [],
+          },
+        ],
+      },
+    ];
+    const reordered = mergeThreadsPreservingLiveTurns(
+      racedPrev,
+      staleDiskThreads,
+      { t1: "a1" },
+      new Set(["t1"])
+    );
+    expect(reordered[0].turns.map((t) => t.id)).toEqual(["u1", "a1"]);
+    expect(reordered[0].turns[1].content).toBe("先到的流式内容");
+  });
+
+  it("collapses old split layout when all panes are popped out and docks back full-size", () => {
+    const splitTwo: WorkbenchSplitNode = {
+      type: "split",
+      id: "s1",
+      direction: "horizontal",
+      ratio: 0.5,
+      first: { type: "leaf", id: "p1", threadId: "t1" },
+      second: { type: "leaf", id: "p2", threadId: "t2" },
+    };
+
+    // Popping out only one pane keeps the split layout because p2 still has t2
+    const afterFirstPop = collapseSplitTreeIfAllEmpty(
+      setPaneThreadInTree(splitTwo, "p1", null)
+    );
+    expect(afterFirstPop.type).toBe("split");
+    expect(listLeafPanes(afterFirstPop)).toEqual([
+      { id: "p1", threadId: null },
+      { id: "p2", threadId: "t2" },
+    ]);
+
+    // Popping out the last remaining pane discards the old split layout completely
+    const afterAllPopped = collapseSplitTreeIfAllEmpty(
+      setPaneThreadInTree(afterFirstPop, "p2", null)
+    );
+    expect(afterAllPopped).toEqual({
+      type: "leaf",
+      id: "pane_main",
+      threadId: null,
+    });
+
+    // Docking a floating window back displays it in a single full pane
+    const dockedFull = dockThreadIntoSplitTree(
+      afterAllPopped,
+      "pane_main",
+      "t2",
+      "s_new",
+      "p_new"
+    );
+    expect(dockedFull).toEqual({
+      root: { type: "leaf", id: "pane_main", threadId: "t2" },
+      focusedPaneId: "pane_main",
+    });
+
+    // Even if a legacy persisted all-empty split tree is passed to dockThreadIntoSplitTree,
+    // it still collapses cleanly so the docked chat fills the whole workbench
+    const legacyAllEmpty: WorkbenchSplitNode = {
+      type: "split",
+      id: "s_old",
+      direction: "vertical",
+      ratio: 0.5,
+      first: { type: "leaf", id: "p1", threadId: null },
+      second: { type: "leaf", id: "p2", threadId: null },
+    };
+    const dockedFromLegacy = dockThreadIntoSplitTree(
+      legacyAllEmpty,
+      "p2",
+      "t1",
+      "s_new",
+      "p_new"
+    );
+    expect(dockedFromLegacy).toEqual({
+      root: { type: "leaf", id: "pane_main", threadId: "t1" },
+      focusedPaneId: "pane_main",
+    });
+
+    // Repeated docking builds balanced 1x1 -> 2x1 -> 2x2 grids (never 1x4 strips)
+    let gridRoot: WorkbenchSplitNode = { type: "leaf", id: "pane_main", threadId: null };
+    let gridFocus = "pane_main";
+    for (let i = 1; i <= 4; i += 1) {
+      const res = dockThreadIntoSplitTree(
+        gridRoot,
+        gridFocus,
+        `t${i}`,
+        `s${i}`,
+        `p${i}`
+      );
+      gridRoot = res.root;
+      gridFocus = res.focusedPaneId;
+      if (i === 1) {
+        expect(listLeafPaneLayouts(gridRoot)).toEqual([
+          { id: "pane_main", threadId: "t1", width: 1, height: 1 },
+        ]);
+      } else if (i === 2) {
+        expect(listLeafPaneLayouts(gridRoot)).toEqual([
+          { id: "pane_main", threadId: "t1", width: 0.5, height: 1 },
+          { id: "p2", threadId: "t2", width: 0.5, height: 1 },
+        ]);
+      } else if (i === 4) {
+        const layouts = listLeafPaneLayouts(gridRoot);
+        expect(layouts).toHaveLength(4);
+        for (const leaf of layouts) {
+          expect(leaf.width).toBeCloseTo(0.5, 5);
+          expect(leaf.height).toBeCloseTo(0.5, 5);
+        }
+        expect(layouts.map((l) => l.threadId).sort()).toEqual([
+          "t1",
+          "t2",
+          "t3",
+          "t4",
+        ]);
+      }
+    }
+
+    // Starting from a vertical 2-row split also converges cleanly to 2x2
+    let vertRoot: WorkbenchSplitNode = {
+      type: "split",
+      id: "sv",
+      direction: "vertical",
+      ratio: 0.5,
+      first: { type: "leaf", id: "top", threadId: "t1" },
+      second: { type: "leaf", id: "bot", threadId: "t2" },
+    };
+    vertRoot = dockThreadIntoSplitTree(vertRoot, "bot", "t3", "sv3", "p3").root;
+    vertRoot = dockThreadIntoSplitTree(vertRoot, "p3", "t4", "sv4", "p4").root;
+    for (const leaf of listLeafPaneLayouts(vertRoot)) {
+      expect(leaf.width).toBeCloseTo(0.5, 5);
+      expect(leaf.height).toBeCloseTo(0.5, 5);
+    }
+  });
+
+  it("manages continuous follow-up task queue order, continuation rules, and persistence", () => {
+    const q1: QueuedWorkbenchTask = {
+      id: "q1",
+      prompt: "第一步：写接口",
+      attachments: [],
+      createdAt: 1,
+    };
+    const q2: QueuedWorkbenchTask = {
+      id: "q2",
+      prompt: "第二步：补单测",
+      attachments: [
+        { id: "file:a.ts", kind: "file", label: "a.ts", relPath: "a.ts" },
+      ],
+      createdAt: 2,
+    };
+    const q3: QueuedWorkbenchTask = {
+      id: "q3",
+      prompt: "第三步：跑构建",
+      attachments: [],
+      createdAt: 3,
+    };
+
+    let queue = enqueueTaskForThread(undefined, q1);
+    queue = enqueueTaskForThread(queue, q2);
+    queue = enqueueTaskForThread(queue, q3);
+    expect(queue.map((t) => t.id)).toEqual(["q1", "q2", "q3"]);
+
+    queue = moveQueuedTaskUp(queue, "q3");
+    expect(queue.map((t) => t.id)).toEqual(["q1", "q3", "q2"]);
+
+    const popped = dequeueTaskForThread(queue);
+    expect(popped.next?.id).toBe("q1");
+    expect(popped.rest.map((t) => t.id)).toEqual(["q3", "q2"]);
+    expect(removeQueuedTaskById(queue, "q1")?.map((t) => t.id)).toEqual([
+      "q3",
+      "q2",
+    ]);
+    expect(removeQueuedTaskById([q1], "q1")).toBeUndefined();
+
+    expect(shouldAutoContinueQueuedTasks("end_turn", null, false)).toBe(true);
+    expect(shouldAutoContinueQueuedTasks("cancelled", null, false)).toBe(false);
+    expect(shouldAutoContinueQueuedTasks("end_turn", "network error", false)).toBe(false);
+    expect(shouldAutoContinueQueuedTasks("end_turn", null, true)).toBe(false);
+
+    // Persisted state round-trip keeps valid queuedTasks and collapses all-empty split trees
+    const raw = serializeWorkbenchStateForDisk({
+      ...createEmptyWorkbenchState(),
+      projects: [
+        {
+          id: "p1",
+          name: "proj",
+          path: "/tmp/proj",
+          isGitRepo: true,
+          addedAt: 1,
+        },
+      ],
+      threads: [
+        {
+          id: "t1",
+          projectId: "p1",
+          title: "任务流",
+          provider: "antigravity",
+          sandbox: false,
+          turns: [],
+          queuedTasks: [q1, q2],
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      ],
+      splitRoot: {
+        type: "split",
+        id: "s1",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "leaf", id: "p1", threadId: null },
+        second: { type: "leaf", id: "p2", threadId: null },
+      },
+      focusedPaneId: "p2",
+    });
+    const parsed = parsePersistedWorkbenchState(raw);
+    expect(parsed.threads[0].queuedTasks?.map((t) => t.id)).toEqual(["q1", "q2"]);
+    expect(parsed.splitRoot).toEqual({
+      type: "leaf",
+      id: "pane_main",
+      threadId: null,
+    });
+    expect(parsed.focusedPaneId).toBe("pane_main");
   });
 });

@@ -33,46 +33,65 @@ import {
   aiWbSetAutoApprove,
   aiWbSetConfigOption,
   aiWbSetMode,
+  aiWbThreadStatus,
   isAiWorkbenchDesktopSupported,
   onAiWorkbenchDockThread,
   onAiWorkbenchEvent,
   onAiWorkbenchFloatingClosed,
   onAiWorkbenchStateChanged,
   readVaultNote,
+  type AcpEvent,
   type AgentProviderInfo,
   type AgentProviderKind,
+  type AiPromptImage,
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import {
   applyAcpEventToTurns,
+  mapPendingPermissionSnapshots,
+  reconcileActiveTurnSnapshot,
+  resolveStreamingTargetTurnId,
   type AcpChatTurn,
   type AcpPendingPermission,
+  type AcpTurnImage,
 } from "../../lib/acpHelpers";
 import {
   buildSessionContinuityPreamble,
+  buildThreadAutoConnectKey,
   buildWorkbenchPrompt,
   closePaneInTree,
   collectThreadToolCalls,
   createEmptyWorkbenchState,
+  collapseSplitTreeIfAllEmpty,
   createForkedBranchThread,
   deleteFolderPromotingChildren,
+  dequeueTaskForThread,
   deriveThreadTitle,
   detachThreadFromFloatingWindow,
+  dockThreadIntoSplitTree,
+  enqueueTaskForThread,
   findMergeTargetFloatingWindow,
+  FULL_AUTO_MODE_VALUE,
   getFloatingWindowThreadIds,
   isDescendantFolder,
+  isProviderAutoConnectable,
   listLeafPanes,
   LOCAL_STORAGE_FALLBACK_KEY,
   mergeFloatingChatWindows,
+  mergeThreadsPreservingLiveTurns,
+  moveQueuedTaskUp,
   moveThreadBetweenFloatingWindows,
   parsePersistedWorkbenchState,
+  removeQueuedTaskById,
   removeThreadFromFloatingWindow,
   removeThreadsFromAllFloatingWindows,
   replaceDeletedThreadInTree,
   serializeWorkbenchStateForDisk,
   setPaneThreadInTree,
+  shouldAutoContinueQueuedTasks,
   splitPaneInTree,
   updateSplitRatioInTree,
+  WORKBENCH_MODE_LABELS,
   type AiContextAttachment,
   type AiFolder,
   type AiMemoryItem,
@@ -80,6 +99,7 @@ import {
   type AiThread,
   type AiWorkbenchPersistedState,
   type PersistedFloatingChat,
+  type QueuedWorkbenchTask,
   type WorkbenchSlashCommand,
   type WorkbenchSplitDirection,
   type WorkbenchSplitNode,
@@ -196,7 +216,29 @@ export default function AiWorkbenchView({
 
   // Track active assistant turn ID per thread for lock-free concurrent streaming
   const activeTurnIdByThreadRef = useRef<Record<string, string | null>>({});
+  const lastAppliedSeqByThreadRef = useRef<Record<string, number>>({});
+  const hydratedSnapshotSeqByThreadRef = useRef<Record<string, number>>({});
+  const recentEventsByThreadRef = useRef<
+    Record<string, Array<{ seq: number; event: AcpEvent }>>
+  >({});
   const hydratedCliSessionsRef = useRef<Set<string>>(new Set());
+  const runtimeMapRef = useRef(runtimeMap);
+  runtimeMapRef.current = runtimeMap;
+  const connectPromiseByThreadRef = useRef<
+    Record<string, Promise<WorkbenchThreadStatus | null>>
+  >({});
+  const manuallyDisconnectedRef = useRef<Set<string>>(new Set());
+  const manualStopByThreadRef = useRef<Set<string>>(new Set());
+  const autoConnectAttemptedRef = useRef<Set<string>>(new Set());
+  const sendingPromptByThreadRef = useRef<Set<string>>(new Set());
+  const dispatchedQueuedTaskIdsRef = useRef<Set<string>>(new Set());
+  const drainTimerByThreadRef = useRef<Record<string, number>>({});
+  const drainQueuedTaskRef = useRef<
+    (
+      threadId: string,
+      opts?: { stopReason?: string | null; error?: string | null; force?: boolean; taskId?: string }
+    ) => void
+  >(() => {});
   const activeThreadIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
   const splitRootRef = useRef(splitRoot);
@@ -217,6 +259,7 @@ export default function AiWorkbenchView({
       nextState?: AiWorkbenchPersistedState;
       nextFloatingChats?: FloatingChatWindow[];
       nextSplitRoot?: WorkbenchSplitNode;
+      nextFocusedPaneId?: string;
     }) => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
@@ -225,7 +268,7 @@ export default function AiWorkbenchView({
       const fullState: AiWorkbenchPersistedState = {
         ...(overrides?.nextState ?? stateRef.current),
         splitRoot: overrides?.nextSplitRoot ?? splitRootRef.current,
-        focusedPaneId: focusedPaneIdRef.current,
+        focusedPaneId: overrides?.nextFocusedPaneId ?? focusedPaneIdRef.current,
         floatingChats: overrides?.nextFloatingChats ?? floatingChatsRef.current,
         inspectorFloating,
         inspectorFloatRect,
@@ -364,6 +407,124 @@ export default function AiWorkbenchView({
     hydrated,
   ]);
 
+  // Reconcile backend live session status (streaming progress, active turn snapshot & pending permissions)
+  const applyLiveThreadStatus = useCallback(
+    (tid: string, st: WorkbenchThreadStatus) => {
+      if (st.has_sent_prompt) {
+        const sessionKey = `${tid}:${st.session_id ?? "live"}`;
+        hydratedCliSessionsRef.current.add(sessionKey);
+      }
+      const snap = st.active_turn ?? null;
+      let effectiveStreaming = Boolean(st.connected && st.streaming);
+
+      if (snap) {
+        const hasThreadLoaded = stateRef.current.threads.some(
+          (t) => t.id === tid
+        );
+        const prevHydratedSeq =
+          hydratedSnapshotSeqByThreadRef.current[tid] ?? 0;
+        if (hasThreadLoaded && snap.seq > prevHydratedSeq) {
+          hydratedSnapshotSeqByThreadRef.current[tid] = snap.seq;
+          const buffered = (recentEventsByThreadRef.current[tid] ?? [])
+            .filter((entry) => entry.seq > snap.seq)
+            .sort((a, b) => a.seq - b.seq);
+
+          let maxSeq = snap.seq;
+          let targetTurnId =
+            snap.turn_id ?? activeTurnIdByThreadRef.current[tid] ?? null;
+          if (snap.streaming && targetTurnId) {
+            activeTurnIdByThreadRef.current[tid] = targetTurnId;
+          } else if (
+            !snap.streaming &&
+            activeTurnIdByThreadRef.current[tid] === snap.turn_id
+          ) {
+            activeTurnIdByThreadRef.current[tid] = null;
+          }
+
+          for (const entry of buffered) {
+            maxSeq = Math.max(maxSeq, entry.seq);
+            if (entry.event.kind === "prompt_started") {
+              effectiveStreaming = true;
+              targetTurnId = entry.event.turn_id ?? targetTurnId;
+              if (targetTurnId) {
+                activeTurnIdByThreadRef.current[tid] = targetTurnId;
+              }
+            } else if (entry.event.kind === "prompt_finished") {
+              effectiveStreaming = false;
+              activeTurnIdByThreadRef.current[tid] = null;
+            }
+          }
+
+          lastAppliedSeqByThreadRef.current[tid] = Math.max(
+            lastAppliedSeqByThreadRef.current[tid] ?? 0,
+            maxSeq
+          );
+
+          setState((prev) => ({
+            ...prev,
+            threads: prev.threads.map((t) => {
+              if (t.id !== tid) return t;
+              let nextTurns = reconcileActiveTurnSnapshot(t.turns, snap);
+              let replayTarget = resolveStreamingTargetTurnId(
+                nextTurns,
+                snap.turn_id ?? activeTurnIdByThreadRef.current[tid]
+              );
+              for (const entry of buffered) {
+                if (entry.event.kind === "prompt_started") {
+                  replayTarget = entry.event.turn_id ?? replayTarget;
+                } else if (
+                  entry.event.kind === "message_chunk" ||
+                  entry.event.kind === "thought_chunk" ||
+                  entry.event.kind === "tool_call"
+                ) {
+                  replayTarget = resolveStreamingTargetTurnId(
+                    nextTurns,
+                    replayTarget
+                  );
+                  if (replayTarget) {
+                    nextTurns = applyAcpEventToTurns(
+                      nextTurns,
+                      replayTarget,
+                      entry.event
+                    );
+                  }
+                }
+              }
+              return {
+                ...t,
+                turns: nextTurns,
+                updatedAt: Date.now(),
+              };
+            }),
+          }));
+        } else if (snap.streaming && snap.turn_id) {
+          activeTurnIdByThreadRef.current[tid] = snap.turn_id;
+        }
+      } else if (
+        !effectiveStreaming &&
+        !sendingPromptByThreadRef.current.has(tid)
+      ) {
+        activeTurnIdByThreadRef.current[tid] = null;
+      }
+
+      setRuntimeMap((prev) => {
+        const cur = prev[tid] ?? { pendingPerms: [] };
+        return {
+          ...prev,
+          [tid]: {
+            ...cur,
+            status: st,
+            connecting: false,
+            streaming:
+              effectiveStreaming || sendingPromptByThreadRef.current.has(tid),
+            pendingPerms: mapPendingPermissionSnapshots(st.pending_permissions),
+          },
+        };
+      });
+    },
+    []
+  );
+
   // 2b) Cross-window live sync with independent native floating desktop windows
   useEffect(() => {
     if (!desktopSupported) return;
@@ -376,11 +537,21 @@ export default function AiWorkbenchView({
       void aiWbLoadState()
         .then((raw) => {
           const parsed = parsePersistedWorkbenchState(raw);
+          const streamingIds = new Set(
+            Object.entries(runtimeMapRef.current)
+              .filter(([, rt]) => Boolean(rt?.streaming))
+              .map(([tid]) => tid)
+          );
           skipNextAutosaveRef.current = true;
           setState((prev) => ({
             ...prev,
             projects: parsed.projects,
-            threads: parsed.threads,
+            threads: mergeThreadsPreservingLiveTurns(
+              prev.threads,
+              parsed.threads,
+              activeTurnIdByThreadRef.current,
+              streamingIds
+            ),
           }));
           setFloatingChats(parsed.floatingChats ?? []);
         })
@@ -390,27 +561,17 @@ export default function AiWorkbenchView({
     });
 
     void onAiWorkbenchDockThread(({ threadId }) => {
-      const leaves = listLeafPanes(splitRootRef.current);
-      const emptyLeaf = leaves.find((l) => !l.threadId);
-      if (emptyLeaf) {
-        setSplitRoot((prev) =>
-          setPaneThreadInTree(prev, emptyLeaf.id, threadId)
-        );
-        setFocusedPaneId(emptyLeaf.id);
-      } else {
-        const newPaneId = makeId("pane");
-        setSplitRoot((prev) =>
-          splitPaneInTree(
-            prev,
-            focusedPaneIdRef.current,
-            "horizontal",
-            makeId("split"),
-            newPaneId,
-            threadId
-          )
-        );
-        setFocusedPaneId(newPaneId);
-      }
+      const dockedLayout = dockThreadIntoSplitTree(
+        splitRootRef.current,
+        focusedPaneIdRef.current,
+        threadId,
+        makeId("split"),
+        makeId("pane")
+      );
+      splitRootRef.current = dockedLayout.root;
+      focusedPaneIdRef.current = dockedLayout.focusedPaneId;
+      setSplitRoot(dockedLayout.root);
+      setFocusedPaneId(dockedLayout.focusedPaneId);
       const target = stateRef.current.threads.find((t) => t.id === threadId);
       if (target) {
         setState((prev) => ({
@@ -419,6 +580,34 @@ export default function AiWorkbenchView({
           activeThreadId: target.id,
         }));
       }
+      // Immediately reconcile live streaming progress & pending permissions for the docked thread
+      void aiWbLoadState()
+        .then((raw) => {
+          const parsed = parsePersistedWorkbenchState(raw);
+          const streamingIds = new Set(
+            Object.entries(runtimeMapRef.current)
+              .filter(([, rt]) => Boolean(rt?.streaming))
+              .map(([tid]) => tid)
+          );
+          const docked = parsed.threads.find((t) => t.id === threadId);
+          if (docked) {
+            setState((prev) => ({
+              ...prev,
+              projects: parsed.projects,
+              threads: mergeThreadsPreservingLiveTurns(
+                prev.threads,
+                parsed.threads,
+                activeTurnIdByThreadRef.current,
+                streamingIds
+              ),
+              activeProjectId: docked.projectId,
+              activeThreadId: docked.id,
+            }));
+          }
+          return aiWbThreadStatus(threadId, docked?.provider ?? target?.provider);
+        })
+        .then((st) => applyLiveThreadStatus(threadId, st))
+        .catch(() => {});
     }).then((fn) => {
       unlistenDock = fn;
     });
@@ -437,7 +626,7 @@ export default function AiWorkbenchView({
       unlistenDock?.();
       unlistenClosed?.();
     };
-  }, [desktopSupported]);
+  }, [desktopSupported, applyLiveThreadStatus]);
 
   // Non-desktop fallback: drag tab out of in-app merged QQ floating window
   useEffect(() => {
@@ -562,27 +751,99 @@ export default function AiWorkbenchView({
     if (!desktopSupported) return;
     let unlisten: (() => void) | null = null;
 
-    void onAiWorkbenchEvent(({ thread_id: tid, event: ev }) => {
-      if (
+    void onAiWorkbenchEvent(({ thread_id: tid, seq = 0, event: ev }) => {
+      if (seq > 0) {
+        const buf = recentEventsByThreadRef.current[tid] ?? [];
+        buf.push({ seq, event: ev });
+        if (buf.length > 200) {
+          buf.splice(0, buf.length - 200);
+        }
+        recentEventsByThreadRef.current[tid] = buf;
+      }
+
+      if (ev.kind === "prompt_started") {
+        if (seq > 0) {
+          lastAppliedSeqByThreadRef.current[tid] = Math.max(
+            lastAppliedSeqByThreadRef.current[tid] ?? 0,
+            seq
+          );
+        }
+        if (ev.turn_id) {
+          activeTurnIdByThreadRef.current[tid] = ev.turn_id;
+        }
+        setRuntimeMap((prev) => ({
+          ...prev,
+          [tid]: {
+            ...(prev[tid] ?? { pendingPerms: [] }),
+            streaming: true,
+            errorMsg: null,
+          },
+        }));
+      } else if (ev.kind === "prompt_finished") {
+        if (seq > 0) {
+          lastAppliedSeqByThreadRef.current[tid] = Math.max(
+            lastAppliedSeqByThreadRef.current[tid] ?? 0,
+            seq
+          );
+        }
+        activeTurnIdByThreadRef.current[tid] = null;
+        setRuntimeMap((prev) => ({
+          ...prev,
+          [tid]: {
+            ...(prev[tid] ?? { pendingPerms: [] }),
+            streaming: false,
+            errorMsg: ev.error ?? prev[tid]?.errorMsg ?? null,
+            unread: activeThreadIdRef.current !== tid,
+          },
+        }));
+        setDiffRefreshNonce((n) => n + 1);
+        if (!sendingPromptByThreadRef.current.has(tid)) {
+          drainQueuedTaskRef.current(tid, {
+            stopReason: ev.stop_reason,
+            error: ev.error ?? null,
+          });
+        }
+      } else if (
         ev.kind === "message_chunk" ||
         ev.kind === "thought_chunk" ||
         ev.kind === "tool_call"
       ) {
-        const targetTurnId = activeTurnIdByThreadRef.current[tid] ?? null;
-        if (targetTurnId) {
-          setState((prev) => ({
-            ...prev,
-            threads: prev.threads.map((t) =>
-              t.id === tid
-                ? {
-                    ...t,
-                    turns: applyAcpEventToTurns(t.turns, targetTurnId, ev),
-                    updatedAt: Date.now(),
-                  }
-                : t
-            ),
-          }));
+        if (seq > 0 && seq <= (lastAppliedSeqByThreadRef.current[tid] ?? 0)) {
+          return;
         }
+        if (seq > 0) {
+          lastAppliedSeqByThreadRef.current[tid] = seq;
+        }
+        setState((prev) => ({
+          ...prev,
+          threads: prev.threads.map((t) => {
+            if (t.id !== tid) return t;
+            const targetTurnId = resolveStreamingTargetTurnId(
+              t.turns,
+              activeTurnIdByThreadRef.current[tid]
+            );
+            if (!targetTurnId) return t;
+            if (!activeTurnIdByThreadRef.current[tid]) {
+              activeTurnIdByThreadRef.current[tid] = targetTurnId;
+            }
+            return {
+              ...t,
+              turns: applyAcpEventToTurns(t.turns, targetTurnId, ev),
+              updatedAt: Date.now(),
+            };
+          }),
+        }));
+        setRuntimeMap((prev) => {
+          const cur = prev[tid] ?? { pendingPerms: [] };
+          if (cur.streaming) return prev;
+          return {
+            ...prev,
+            [tid]: {
+              ...cur,
+              streaming: true,
+            },
+          };
+        });
         if (
           ev.kind === "tool_call" &&
           (ev.status === "completed" || ev.status === "done") &&
@@ -613,6 +874,20 @@ export default function AiWorkbenchView({
                   options: ev.options,
                 },
               ],
+            },
+          };
+        });
+      } else if (ev.kind === "permission_resolved") {
+        setRuntimeMap((prev) => {
+          const cur = prev[tid];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [tid]: {
+              ...cur,
+              pendingPerms: cur.pendingPerms.filter(
+                (p) => p.requestId !== ev.request_id
+              ),
             },
           };
         });
@@ -1145,17 +1420,29 @@ export default function AiWorkbenchView({
       }
       setFloatingChats(nextFloats);
 
-      // 2) Clear ONLY the ONE popped-out pane to `null` — NEVER merge/collapse split panes!
+      // 2) Clear the popped-out pane to `null`. If ALL chat panes in the main workbench
+      //    are now popped out / empty, discard the old split layout so the next docked
+      //    chat opens in a full single pane instead of a leftover split slot.
       const leaves = listLeafPanes(splitRootRef.current);
       const targetLeafId =
         sourcePaneId && leaves.some((l) => l.id === sourcePaneId)
           ? sourcePaneId
           : leaves.find((l) => l.threadId === threadId)?.id ?? null;
-      const nextSplitRoot = targetLeafId
+      const clearedSplitRoot = targetLeafId
         ? setPaneThreadInTree(splitRootRef.current, targetLeafId, null)
         : splitRootRef.current;
-      if (targetLeafId) {
+      const nextSplitRoot = collapseSplitTreeIfAllEmpty(clearedSplitRoot);
+      const nextLeaves = listLeafPanes(nextSplitRoot);
+      const nextFocusedPaneId = nextLeaves.some(
+        (l) => l.id === focusedPaneIdRef.current
+      )
+        ? focusedPaneIdRef.current
+        : nextLeaves[0]?.id ?? "pane_main";
+      if (nextSplitRoot !== splitRootRef.current) {
         setSplitRoot(nextSplitRoot);
+      }
+      if (nextFocusedPaneId !== focusedPaneIdRef.current) {
+        setFocusedPaneId(nextFocusedPaneId);
       }
 
       // 3) On desktop Tauri, immediately persist state and open/focus an independent native OS window
@@ -1164,6 +1451,7 @@ export default function AiWorkbenchView({
         void flushFullStateNow({
           nextFloatingChats: nextFloats,
           nextSplitRoot,
+          nextFocusedPaneId,
         }).then(() =>
           aiWbOpenFloatingWindow({
             winId: targetWin.id,
@@ -1323,9 +1611,16 @@ export default function AiWorkbenchView({
       activeThreadId:
         prev.activeThreadId === threadId ? fallbackId : prev.activeThreadId,
     }));
-    setSplitRoot((prev) =>
-      replaceDeletedThreadInTree(prev, threadId, fallbackId)
-    );
+    setSplitRoot((prev) => {
+      const next = collapseSplitTreeIfAllEmpty(
+        replaceDeletedThreadInTree(prev, threadId, fallbackId)
+      );
+      const leaves = listLeafPanes(next);
+      if (!leaves.some((l) => l.id === focusedPaneIdRef.current) && leaves[0]) {
+        setFocusedPaneId(leaves[0].id);
+      }
+      return next;
+    });
     const prevFloats = floatingChatsRef.current;
     const nextFloats = removeThreadsFromAllFloatingWindows(
       prevFloats,
@@ -1386,7 +1681,12 @@ export default function AiWorkbenchView({
       for (const tid of removedSet) {
         cur = replaceDeletedThreadInTree(cur, tid, nextThreadId);
       }
-      return cur;
+      const collapsed = collapseSplitTreeIfAllEmpty(cur);
+      const leaves = listLeafPanes(collapsed);
+      if (!leaves.some((l) => l.id === focusedPaneIdRef.current) && leaves[0]) {
+        setFocusedPaneId(leaves[0].id);
+      }
+      return collapsed;
     });
     const prevFloats = floatingChatsRef.current;
     const nextFloats = removeThreadsFromAllFloatingWindows(
@@ -1410,56 +1710,179 @@ export default function AiWorkbenchView({
       thread: AiThread,
       project: AiProject
     ): Promise<WorkbenchThreadStatus | null> => {
-      const existing = runtimeMap[thread.id]?.status;
-      if (existing?.connected) return existing;
-
       const cwd = thread.worktree?.path ?? project.path;
-      setRuntimeMap((prev) => ({
-        ...prev,
-        [thread.id]: {
-          ...(prev[thread.id] ?? { pendingPerms: [] }),
-          connecting: true,
-          errorMsg: null,
-        },
-      }));
+      const effectiveAutoApprove =
+        thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove;
+      const existing = runtimeMapRef.current[thread.id]?.status;
+      if (
+        existing?.connected &&
+        existing.cwd === cwd &&
+        existing.sandbox === thread.sandbox &&
+        existing.provider === thread.provider &&
+        (effectiveAutoApprove || !existing.auto_approve)
+      ) {
+        return existing;
+      }
 
-      try {
-        const st = await aiWbConnectThread({
-          threadId: thread.id,
-          provider: thread.provider,
-          cwd,
-          customBinary: stateRef.current.prefs.customAcpBinary,
-          sandbox: thread.sandbox,
-          autoApprove:
-            thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove,
-        });
+      const inFlight = connectPromiseByThreadRef.current[thread.id];
+      if (inFlight) {
+        return inFlight;
+      }
+
+      const promise = (async (): Promise<WorkbenchThreadStatus | null> => {
         setRuntimeMap((prev) => ({
           ...prev,
           [thread.id]: {
             ...(prev[thread.id] ?? { pendingPerms: [] }),
-            status: st,
-            connecting: false,
+            connecting: true,
             errorMsg: null,
           },
         }));
-        return st;
-      } catch (err) {
-        setRuntimeMap((prev) => ({
-          ...prev,
-          [thread.id]: {
-            ...(prev[thread.id] ?? { pendingPerms: [] }),
-            connecting: false,
-            errorMsg: String(err),
-          },
-        }));
-        return null;
-      }
+
+        try {
+          let st = await aiWbConnectThread({
+            threadId: thread.id,
+            provider: thread.provider,
+            cwd,
+            customBinary: stateRef.current.prefs.customAcpBinary,
+            sandbox: thread.sandbox,
+            autoApprove: effectiveAutoApprove,
+          });
+          if (
+            !effectiveAutoApprove &&
+            thread.preferredModeId &&
+            thread.preferredModeId !== "default" &&
+            thread.preferredModeId !== st.current_mode_id
+          ) {
+            const modeCfg = st.config_options.find(
+              (c) => c.category === "mode" || c.id === "mode"
+            );
+            try {
+              if (modeCfg) {
+                const updatedOpts = await aiWbSetConfigOption(
+                  thread.id,
+                  modeCfg.id,
+                  thread.preferredModeId
+                );
+                if (updatedOpts.length > 0) {
+                  st = {
+                    ...st,
+                    config_options: updatedOpts,
+                    current_mode_id: thread.preferredModeId,
+                  };
+                }
+              } else {
+                await aiWbSetMode(thread.id, thread.preferredModeId);
+                st = { ...st, current_mode_id: thread.preferredModeId };
+              }
+            } catch {
+              // Keep connected session even if mode option isn't supported
+            }
+          }
+          applyLiveThreadStatus(thread.id, st);
+          return st;
+        } catch (err) {
+          setRuntimeMap((prev) => ({
+            ...prev,
+            [thread.id]: {
+              ...(prev[thread.id] ?? { pendingPerms: [] }),
+              connecting: false,
+              errorMsg: String(err),
+            },
+          }));
+          return null;
+        } finally {
+          delete connectPromiseByThreadRef.current[thread.id];
+        }
+      })();
+
+      connectPromiseByThreadRef.current[thread.id] = promise;
+      return promise;
     },
-    [runtimeMap]
+    [applyLiveThreadStatus]
   );
+
+  // Reconcile live backend streaming progress & pending permissions whenever visible panes change
+  const visiblePaneThreadIdsKey = useMemo(
+    () =>
+      leafPanes
+        .map((l) => l.threadId)
+        .filter((id): id is string => Boolean(id))
+        .join(","),
+    [leafPanes]
+  );
+  useEffect(() => {
+    if (!hydrated || !desktopSupported || !visible) return;
+    const ids = visiblePaneThreadIdsKey
+      ? visiblePaneThreadIdsKey.split(",")
+      : stateRef.current.activeThreadId
+        ? [stateRef.current.activeThreadId]
+        : [];
+    for (const tid of ids) {
+      const th = stateRef.current.threads.find((t) => t.id === tid);
+      if (!th) continue;
+      void aiWbThreadStatus(tid, th.provider)
+        .then((st) => applyLiveThreadStatus(tid, st))
+        .catch(() => {});
+    }
+  }, [hydrated, desktopSupported, visible, visiblePaneThreadIdsKey, applyLiveThreadStatus]);
+
+  // Auto-connect CLI on initialization & whenever switching to a visible thread
+  useEffect(() => {
+    if (!hydrated || !desktopSupported) return;
+    const candidateIds: string[] = [];
+    for (const leaf of leafPanes) {
+      if (leaf.threadId && !candidateIds.includes(leaf.threadId)) {
+        candidateIds.push(leaf.threadId);
+      }
+    }
+    if (candidateIds.length === 0 && state.activeThreadId) {
+      candidateIds.push(state.activeThreadId);
+    }
+
+    for (const tid of candidateIds) {
+      if (manuallyDisconnectedRef.current.has(tid)) continue;
+      const thread = state.threads.find((t) => t.id === tid);
+      if (!thread) continue;
+      if (
+        !isProviderAutoConnectable(
+          thread.provider,
+          state.prefs.customAcpBinary
+        )
+      ) {
+        continue;
+      }
+      const project = state.projects.find((p) => p.id === thread.projectId);
+      if (!project) continue;
+      const cwd = thread.worktree?.path ?? project.path;
+      if (!cwd) continue;
+
+      const key = buildThreadAutoConnectKey(
+        thread,
+        cwd,
+        state.prefs.defaultAutoApprove,
+        state.prefs.customAcpBinary
+      );
+      if (autoConnectAttemptedRef.current.has(key)) continue;
+      autoConnectAttemptedRef.current.add(key);
+
+      void ensureThreadConnected(thread, project);
+    }
+  }, [
+    hydrated,
+    desktopSupported,
+    leafPanes,
+    state.activeThreadId,
+    state.threads,
+    state.projects,
+    state.prefs.defaultAutoApprove,
+    state.prefs.customAcpBinary,
+    ensureThreadConnected,
+  ]);
 
   const handleConnectThread = useCallback(
     (threadId: string) => {
+      manuallyDisconnectedRef.current.delete(threadId);
       const thread = stateRef.current.threads.find((t) => t.id === threadId);
       if (!thread) return;
       const project = stateRef.current.projects.find(
@@ -1472,6 +1895,7 @@ export default function AiWorkbenchView({
   );
 
   const handleDisconnectThread = useCallback(async (threadId: string) => {
+    manuallyDisconnectedRef.current.add(threadId);
     await aiWbDisconnectThread(threadId);
     setRuntimeMap((prev) => ({
       ...prev,
@@ -1486,8 +1910,87 @@ export default function AiWorkbenchView({
     }));
   }, []);
 
+  const updateThreadQueuedTasks = useCallback(
+    (
+      threadId: string,
+      updater: (prevTasks: QueuedWorkbenchTask[] | undefined) => QueuedWorkbenchTask[]
+    ) => {
+      const target = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!target) return;
+      const nextList = updater(target.queuedTasks);
+      const updatedThread: AiThread = {
+        ...target,
+        queuedTasks: nextList.length > 0 ? nextList : undefined,
+        updatedAt: Date.now(),
+      };
+      const nextState: AiWorkbenchPersistedState = {
+        ...stateRef.current,
+        threads: stateRef.current.threads.map((t) =>
+          t.id === threadId ? updatedThread : t
+        ),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+      void flushFullStateNow({ nextState }).catch(() => {});
+    },
+    [flushFullStateNow]
+  );
+
+  const handleEnqueueTaskForThread = useCallback(
+    (threadId: string, rawPrompt: string) => {
+      const currentAtts = attachmentsByThread[threadId] ?? [];
+      const hasImages = currentAtts.some(
+        (a) => a.kind === "image" && Boolean(a.base64Data)
+      );
+      const trimmed = rawPrompt.trim();
+      if (!trimmed && !hasImages) return;
+
+      const task: QueuedWorkbenchTask = {
+        id: makeId("q"),
+        prompt: trimmed,
+        attachments: currentAtts,
+        createdAt: Date.now(),
+      };
+      setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+      updateThreadQueuedTasks(threadId, (prevTasks) =>
+        enqueueTaskForThread(prevTasks, task)
+      );
+      onShowToast("已加入连续任务队列，当前任务完成后自动执行");
+    },
+    [attachmentsByThread, updateThreadQueuedTasks, onShowToast]
+  );
+
+  const handleStopThread = useCallback((threadId: string) => {
+    manualStopByThreadRef.current.add(threadId);
+    const timer = drainTimerByThreadRef.current[threadId];
+    if (timer) {
+      window.clearTimeout(timer);
+      delete drainTimerByThreadRef.current[threadId];
+    }
+    void aiWbCancelThread(threadId);
+  }, []);
+
   const handleSendPromptForThread = useCallback(
-    async (threadId: string, rawPrompt: string) => {
+    async (
+      threadId: string,
+      rawPrompt: string,
+      overrideAttachments?: AiContextAttachment[],
+      requeueTaskOnConnectFail?: QueuedWorkbenchTask
+    ) => {
+      if (
+        sendingPromptByThreadRef.current.has(threadId) ||
+        runtimeMapRef.current[threadId]?.streaming
+      ) {
+        if (!overrideAttachments) {
+          handleEnqueueTaskForThread(threadId, rawPrompt);
+        } else if (requeueTaskOnConnectFail) {
+          updateThreadQueuedTasks(threadId, (prevTasks) => [
+            requeueTaskOnConnectFail,
+            ...(prevTasks ?? []),
+          ]);
+        }
+        return;
+      }
       const thread = stateRef.current.threads.find((t) => t.id === threadId);
       if (!thread) return;
       const project = stateRef.current.projects.find(
@@ -1495,13 +1998,37 @@ export default function AiWorkbenchView({
       );
       if (!project) return;
 
+      sendingPromptByThreadRef.current.add(threadId);
+      manuallyDisconnectedRef.current.delete(threadId);
+      manualStopByThreadRef.current.delete(threadId);
+
       const cwd = thread.worktree?.path ?? project.path;
       const st = await ensureThreadConnected(thread, project);
-      if (!st?.connected) return;
+      if (!st?.connected) {
+        sendingPromptByThreadRef.current.delete(threadId);
+        if (requeueTaskOnConnectFail) {
+          dispatchedQueuedTaskIdsRef.current.delete(requeueTaskOnConnectFail.id);
+          updateThreadQueuedTasks(threadId, (prevTasks) => [
+            requeueTaskOnConnectFail,
+            ...(prevTasks ?? []).filter(
+              (t) => t.id !== requeueTaskOnConnectFail.id
+            ),
+          ]);
+        }
+        return;
+      }
 
-      const rawAttachments = attachmentsByThread[threadId] ?? [];
+      const rawAttachments =
+        overrideAttachments ?? attachmentsByThread[threadId] ?? [];
       const hydratedAttachments: AiContextAttachment[] = [];
+      const imageAttachments: AiContextAttachment[] = [];
       for (const att of rawAttachments) {
+        if (att.kind === "image") {
+          if (att.base64Data) {
+            imageAttachments.push(att);
+          }
+          continue;
+        }
         if (att.kind === "vault_note") {
           try {
             const content =
@@ -1528,19 +2055,36 @@ export default function AiWorkbenchView({
 
       const sessionKey = `${threadId}:${st.session_id ?? "live"}`;
       let continuityPreamble = "";
-      if (!hydratedCliSessionsRef.current.has(sessionKey)) {
+      if (!st.has_sent_prompt && !hydratedCliSessionsRef.current.has(sessionKey)) {
         continuityPreamble = buildSessionContinuityPreamble(
           project.memories,
           thread.turns
         );
         hydratedCliSessionsRef.current.add(sessionKey);
+      } else {
+        hydratedCliSessionsRef.current.add(sessionKey);
       }
 
       const finalPrompt = buildWorkbenchPrompt(
         rawPrompt,
-        hydratedAttachments,
+        [...hydratedAttachments, ...imageAttachments],
         continuityPreamble
       );
+      const turnImages: AcpTurnImage[] = imageAttachments
+        .filter((img) => Boolean(img.previewDataUrl || img.dataUrl))
+        .map((img) => ({
+          id: img.id,
+          name: img.label,
+          mimeType: img.mimeType ?? "image/png",
+          dataUrl: img.previewDataUrl || img.dataUrl || "",
+        }));
+      const imagesPayload: AiPromptImage[] = imageAttachments
+        .filter((img) => Boolean(img.base64Data))
+        .map((img) => ({
+          data: img.base64Data!,
+          mimeType: img.mimeType ?? "image/png",
+        }));
+
       const userTurn: AcpChatTurn = {
         id: makeId("u"),
         role: "user",
@@ -1549,6 +2093,7 @@ export default function AiWorkbenchView({
           hydratedAttachments.length > 0
             ? hydratedAttachments.map((a) => a.label).join(" · ")
             : null,
+        images: turnImages.length > 0 ? turnImages : undefined,
       };
       const assistantTurnId = makeId("a");
       const assistantTurn: AcpChatTurn = {
@@ -1560,24 +2105,40 @@ export default function AiWorkbenchView({
       };
 
       activeTurnIdByThreadRef.current[threadId] = assistantTurnId;
-      setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+      if (!overrideAttachments) {
+        setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+      }
 
-      setState((prev) => ({
-        ...prev,
-        threads: prev.threads.map((t) => {
-          if (t.id !== threadId) return t;
-          const autoTitle =
-            !t.titleCustomized && t.turns.length === 0
-              ? deriveThreadTitle(rawPrompt)
-              : t.title;
-          return {
-            ...t,
-            title: autoTitle,
-            turns: [...t.turns, userTurn, assistantTurn],
-            updatedAt: Date.now(),
-          };
-        }),
-      }));
+      const latestThread =
+        stateRef.current.threads.find((t) => t.id === threadId) ?? thread;
+      const autoTitle =
+        !latestThread.titleCustomized && latestThread.turns.length === 0
+          ? rawPrompt.trim()
+            ? deriveThreadTitle(rawPrompt)
+            : turnImages.length > 0
+              ? "图片分析"
+              : "新对话"
+          : latestThread.title;
+      const updatedBeforeSend: AiThread = {
+        ...latestThread,
+        title: autoTitle,
+        turns: [...latestThread.turns, userTurn, assistantTurn],
+        queuedTasks: removeQueuedTaskById(
+          latestThread.queuedTasks,
+          requeueTaskOnConnectFail?.id
+        ),
+        updatedAt: Date.now(),
+      };
+      const nextStateBeforeSend: AiWorkbenchPersistedState = {
+        ...stateRef.current,
+        threads: stateRef.current.threads.map((t) =>
+          t.id === threadId ? updatedBeforeSend : t
+        ),
+      };
+
+      stateRef.current = nextStateBeforeSend;
+      setState(nextStateBeforeSend);
+      await flushFullStateNow({ nextState: nextStateBeforeSend }).catch(() => {});
 
       setRuntimeMap((prev) => ({
         ...prev,
@@ -1588,17 +2149,27 @@ export default function AiWorkbenchView({
         },
       }));
 
+      let finishStopReason: string | null = null;
+      let finishError: string | null = null;
       try {
-        await aiWbSendPrompt(threadId, finalPrompt);
+        const res = await aiWbSendPrompt(
+          threadId,
+          finalPrompt,
+          imagesPayload,
+          assistantTurnId
+        );
+        finishStopReason = res?.stop_reason ?? "end_turn";
       } catch (err) {
+        finishError = String(err);
         setRuntimeMap((prev) => ({
           ...prev,
           [threadId]: {
             ...(prev[threadId] ?? { pendingPerms: [] }),
-            errorMsg: String(err),
+            errorMsg: finishError,
           },
         }));
       } finally {
+        sendingPromptByThreadRef.current.delete(threadId);
         activeTurnIdByThreadRef.current[threadId] = null;
         setRuntimeMap((prev) => ({
           ...prev,
@@ -1609,6 +2180,10 @@ export default function AiWorkbenchView({
           },
         }));
         setDiffRefreshNonce((n) => n + 1);
+        drainQueuedTaskRef.current(threadId, {
+          stopReason: finishStopReason,
+          error: finishError,
+        });
       }
     },
     [
@@ -1616,7 +2191,276 @@ export default function AiWorkbenchView({
       activeNotePath,
       activeNoteMarkdown,
       ensureThreadConnected,
+      flushFullStateNow,
+      handleEnqueueTaskForThread,
+      updateThreadQueuedTasks,
     ]
+  );
+
+  const scheduleDrainQueuedTask = useCallback(
+    (
+      threadId: string,
+      opts?: {
+        stopReason?: string | null;
+        error?: string | null;
+        force?: boolean;
+        taskId?: string;
+      }
+    ) => {
+      const prevTimer = drainTimerByThreadRef.current[threadId];
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+      }
+      const runNow = () => {
+        delete drainTimerByThreadRef.current[threadId];
+        const wasManuallyStopped = manualStopByThreadRef.current.has(threadId);
+        if (wasManuallyStopped) {
+          manualStopByThreadRef.current.delete(threadId);
+        }
+        // If this thread is currently owned by a native desktop floating window, let the floating window drive its queue.
+        if (
+          desktopSupported &&
+          !opts?.force &&
+          floatingChatsRef.current.some((w) =>
+            getFloatingWindowThreadIds(w).includes(threadId)
+          )
+        ) {
+          return;
+        }
+        if (
+          sendingPromptByThreadRef.current.has(threadId) ||
+          runtimeMapRef.current[threadId]?.streaming
+        ) {
+          return;
+        }
+        const curThread = stateRef.current.threads.find(
+          (t) => t.id === threadId
+        );
+        const rawQueued = curThread?.queuedTasks ?? [];
+        const queued = rawQueued.filter(
+          (t) => !dispatchedQueuedTaskIdsRef.current.has(t.id)
+        );
+        if (queued.length !== rawQueued.length) {
+          updateThreadQueuedTasks(threadId, () => queued);
+        }
+        if (queued.length === 0) return;
+
+        if (
+          !opts?.force &&
+          !shouldAutoContinueQueuedTasks(
+            opts?.stopReason,
+            opts?.error,
+            wasManuallyStopped
+          )
+        ) {
+          onShowToast(
+            `已暂停连续队列（剩余 ${queued.length} 条任务，可点击「继续」恢复）`
+          );
+          return;
+        }
+
+        let picked: QueuedWorkbenchTask | null = null;
+        let rest: QueuedWorkbenchTask[] = [];
+        if (opts?.taskId) {
+          picked = queued.find((t) => t.id === opts.taskId) ?? null;
+          rest = queued.filter((t) => t.id !== opts.taskId);
+        } else {
+          const popped = dequeueTaskForThread(queued);
+          picked = popped.next;
+          rest = popped.rest;
+        }
+        if (!picked) return;
+
+        dispatchedQueuedTaskIdsRef.current.add(picked.id);
+        updateThreadQueuedTasks(threadId, () => rest);
+        void handleSendPromptForThread(
+          threadId,
+          picked.prompt,
+          picked.attachments,
+          picked
+        );
+      };
+
+      if (opts?.force) {
+        runNow();
+      } else {
+        drainTimerByThreadRef.current[threadId] = window.setTimeout(runNow, 90);
+      }
+    },
+    [
+      desktopSupported,
+      handleSendPromptForThread,
+      onShowToast,
+      updateThreadQueuedTasks,
+    ]
+  );
+
+  drainQueuedTaskRef.current = scheduleDrainQueuedTask;
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(drainTimerByThreadRef.current)) {
+        window.clearTimeout(timer);
+      }
+      drainTimerByThreadRef.current = {};
+    };
+  }, []);
+
+  const handleSelectPermissionModeForThread = useCallback(
+    async (threadId: string, selectedValue: string) => {
+      const thread = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      const isFullAuto = selectedValue === FULL_AUTO_MODE_VALUE;
+      const nextPreferredMode = isFullAuto ? "default" : selectedValue;
+      const wasAutoApprove =
+        thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove;
+
+      const nextThread: AiThread = {
+        ...thread,
+        autoApprove: isFullAuto,
+        preferredModeId: nextPreferredMode,
+      };
+      const project = stateRef.current.projects.find(
+        (p) => p.id === thread.projectId
+      );
+      if (project && wasAutoApprove && !isFullAuto) {
+        const cwd = nextThread.worktree?.path ?? project.path;
+        autoConnectAttemptedRef.current.add(
+          buildThreadAutoConnectKey(
+            nextThread,
+            cwd,
+            isFullAuto,
+            stateRef.current.prefs.customAcpBinary
+          )
+        );
+      }
+
+      setState((prev) => ({
+        ...prev,
+        prefs: { ...prev.prefs, defaultAutoApprove: isFullAuto },
+        threads: prev.threads.map((t) =>
+          t.id === threadId ? nextThread : t
+        ),
+      }));
+
+      const liveStatus = runtimeMap[threadId]?.status;
+      const modeCfg = liveStatus?.config_options.find(
+        (c) => c.category === "mode" || c.id === "mode"
+      );
+
+      const applyLiveAcpMode = async (modeId: string) => {
+        if (modeCfg) {
+          const updated = await aiWbSetConfigOption(threadId, modeCfg.id, modeId);
+          setRuntimeMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur?.status) return prev;
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                status: {
+                  ...cur.status,
+                  config_options:
+                    updated.length > 0 ? updated : cur.status.config_options,
+                  current_mode_id: modeId,
+                },
+              },
+            };
+          });
+        } else {
+          await aiWbSetMode(threadId, modeId);
+          setRuntimeMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur?.status) return prev;
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                status: { ...cur.status, current_mode_id: modeId },
+              },
+            };
+          });
+        }
+      };
+
+      try {
+        if (isFullAuto) {
+          await aiWbSetAutoApprove(threadId, true);
+          if (liveStatus?.connected && liveStatus.current_mode_id === "plan") {
+            await applyLiveAcpMode("default").catch(() => {});
+          }
+          setRuntimeMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                status: cur.status
+                  ? { ...cur.status, auto_approve: true }
+                  : cur.status,
+                pendingPerms: [],
+              },
+            };
+          });
+          onShowToast("已开启全自动模式：自动批准所有工具与命令权限");
+          return;
+        }
+
+        let disconnected = false;
+        if (wasAutoApprove) {
+          disconnected = await aiWbSetAutoApprove(threadId, false);
+        }
+        if (disconnected) {
+          setRuntimeMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                status: cur.status
+                  ? {
+                      ...cur.status,
+                      connected: false,
+                      auto_approve: false,
+                      current_mode_id: nextPreferredMode,
+                    }
+                  : cur.status,
+                streaming: false,
+              },
+            };
+          });
+        } else if (liveStatus?.connected) {
+          await applyLiveAcpMode(nextPreferredMode);
+          setRuntimeMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur?.status) return prev;
+            return {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                status: { ...cur.status, auto_approve: false },
+              },
+            };
+          });
+        }
+        const label =
+          WORKBENCH_MODE_LABELS[nextPreferredMode] ?? nextPreferredMode;
+        if (disconnected && project) {
+          manuallyDisconnectedRef.current.delete(threadId);
+          void ensureThreadConnected(nextThread, project);
+        }
+        onShowToast(
+          disconnected
+            ? `已切换为「${label}」，正在重新连接 CLI…`
+            : `已切换为「${label}」`
+        );
+      } catch (err) {
+        onShowToast(`切换审批模式失败：${String(err)}`);
+      }
+    },
+    [runtimeMap, ensureThreadConnected, onShowToast]
   );
 
   const handleSlashCommandForThread = useCallback(
@@ -1643,16 +2487,19 @@ export default function AiWorkbenchView({
         return;
       }
       if (cmd.action === "mode_plan") {
-        void aiWbSetMode(threadId, "plan")
-          .then(() => onShowToast("已切换到仅规划模式（Plan）"))
-          .catch(() => onShowToast("请先连接 CLI 会话后再切换模式"));
+        void handleSelectPermissionModeForThread(threadId, "plan");
         return;
       }
       if (cmd.promptTemplate) {
         void handleSendPromptForThread(threadId, cmd.promptTemplate);
       }
     },
-    [createThreadForProject, handleSendPromptForThread, onShowToast]
+    [
+      createThreadForProject,
+      handleSelectPermissionModeForThread,
+      handleSendPromptForThread,
+      onShowToast,
+    ]
   );
 
   const handleRespondPermissionForThread = useCallback(
@@ -1683,66 +2530,6 @@ export default function AiWorkbenchView({
     [onShowToast]
   );
 
-  const handleToggleAutoApproveForThread = useCallback(
-    async (threadId: string, forceValue?: boolean) => {
-      const thread = stateRef.current.threads.find((t) => t.id === threadId);
-      if (!thread) return;
-      const current =
-        thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove;
-      const next = forceValue !== undefined ? forceValue : !current;
-
-      setState((prev) => ({
-        ...prev,
-        prefs: { ...prev.prefs, defaultAutoApprove: next },
-        threads: prev.threads.map((t) =>
-          t.id === threadId ? { ...t, autoApprove: next } : t
-        ),
-      }));
-
-      try {
-        const disconnected = await aiWbSetAutoApprove(threadId, next);
-        if (next) {
-          setRuntimeMap((prev) => {
-            const cur = prev[threadId];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [threadId]: {
-                ...cur,
-                status: cur.status
-                  ? { ...cur.status, auto_approve: true }
-                  : cur.status,
-                pendingPerms: [],
-              },
-            };
-          });
-          onShowToast("已开启全自动模式：自动批准所有工具与命令权限");
-        } else {
-          if (disconnected) {
-            setRuntimeMap((prev) => {
-              const cur = prev[threadId];
-              if (!cur) return prev;
-              return {
-                ...prev,
-                [threadId]: {
-                  ...cur,
-                  status: cur.status
-                    ? { ...cur.status, connected: false, auto_approve: false }
-                    : cur.status,
-                  streaming: false,
-                },
-              };
-            });
-          }
-          onShowToast("已切换为手动审批模式（下一条消息起将按需弹窗确认）");
-        }
-      } catch (err) {
-        onShowToast(`切换审批模式失败：${String(err)}`);
-      }
-    },
-    [onShowToast]
-  );
-
   const handleChangeConfigOptionForThread = useCallback(
     async (threadId: string, configId: string, value: string) => {
       try {
@@ -1762,28 +2549,6 @@ export default function AiWorkbenchView({
         }
       } catch (err) {
         onShowToast(`切换配置失败：${String(err)}`);
-      }
-    },
-    [onShowToast]
-  );
-
-  const handleChangeModeForThread = useCallback(
-    async (threadId: string, modeId: string) => {
-      try {
-        await aiWbSetMode(threadId, modeId);
-        setRuntimeMap((prev) => {
-          const cur = prev[threadId];
-          if (!cur?.status) return prev;
-          return {
-            ...prev,
-            [threadId]: {
-              ...cur,
-              status: { ...cur.status, current_mode_id: modeId },
-            },
-          };
-        });
-      } catch (err) {
-        onShowToast(`切换执行模式失败：${String(err)}`);
       }
     },
     [onShowToast]
@@ -2066,7 +2831,11 @@ export default function AiWorkbenchView({
             void handleRespondPermissionForThread(thread.id, reqId, optId)
           }
           onEnableAutoApproveNow={() =>
-            thread && void handleToggleAutoApproveForThread(thread.id, true)
+            thread &&
+            void handleSelectPermissionModeForThread(
+              thread.id,
+              FULL_AUTO_MODE_VALUE
+            )
           }
           onInsertToNote={onInsertToNote}
           onCreateNote={onCreateNote}
@@ -2087,8 +2856,10 @@ export default function AiWorkbenchView({
             connecting={Boolean(rt.connecting)}
             sandbox={thread.sandbox}
             autoApprove={thread.autoApprove ?? state.prefs.defaultAutoApprove}
+            preferredModeId={thread.preferredModeId}
             vaultNotes={vaultNotes}
             attachments={attachments}
+            queuedTasks={thread.queuedTasks ?? []}
             onAddAttachment={(att) => {
               const tid = thread.id;
               setAttachmentsByThread((prev) => {
@@ -2107,7 +2878,41 @@ export default function AiWorkbenchView({
             onSend={(prompt) =>
               void handleSendPromptForThread(thread.id, prompt)
             }
-            onStop={() => void aiWbCancelThread(thread.id)}
+            onQueueTask={(prompt) =>
+              handleEnqueueTaskForThread(thread.id, prompt)
+            }
+            onRemoveQueuedTask={(taskId) =>
+              updateThreadQueuedTasks(thread.id, (prev) =>
+                (prev ?? []).filter((t) => t.id !== taskId)
+              )
+            }
+            onMoveQueuedTaskUp={(taskId) =>
+              updateThreadQueuedTasks(thread.id, (prev) =>
+                moveQueuedTaskUp(prev, taskId)
+              )
+            }
+            onClearQueuedTasks={() =>
+              updateThreadQueuedTasks(thread.id, () => [])
+            }
+            onRunQueuedTaskNow={(taskId) =>
+              scheduleDrainQueuedTask(thread.id, { force: true, taskId })
+            }
+            onRestoreQueuedAttachments={(restored) => {
+              const tid = thread.id;
+              setAttachmentsByThread((prev) => {
+                const cur = prev[tid] ?? [];
+                const seen = new Set(cur.map((a) => a.id));
+                const merged = [...cur];
+                for (const att of restored) {
+                  if (!seen.has(att.id)) {
+                    seen.add(att.id);
+                    merged.push(att);
+                  }
+                }
+                return { ...prev, [tid]: merged };
+              });
+            }}
+            onStop={() => handleStopThread(thread.id)}
             onSlashCommand={(cmd) =>
               handleSlashCommandForThread(thread.id, opts.paneId, cmd)
             }
@@ -2125,14 +2930,11 @@ export default function AiWorkbenchView({
                   : "已为此线程关闭沙箱（重新连接 CLI 后生效）"
               );
             }}
-            onToggleAutoApprove={() =>
-              void handleToggleAutoApproveForThread(thread.id)
+            onSelectPermissionMode={(val) =>
+              void handleSelectPermissionModeForThread(thread.id, val)
             }
             onChangeConfigOption={(cid, val) =>
               void handleChangeConfigOptionForThread(thread.id, cid, val)
-            }
-            onChangeMode={(mid) =>
-              void handleChangeModeForThread(thread.id, mid)
             }
           />
         )}
@@ -2514,18 +3316,18 @@ export default function AiWorkbenchView({
               }}
               dockLabel={isMerged ? "将当前会话停靠回主界面" : "停靠回主界面"}
               onDockBack={() => {
-                const emptyLeaf = listLeafPanes(splitRoot).find(
-                  (l) => !l.threadId
+                const dockedLayout = dockThreadIntoSplitTree(
+                  splitRootRef.current,
+                  focusedPaneIdRef.current,
+                  win.threadId,
+                  makeId("split"),
+                  makeId("pane")
                 );
-                if (emptyLeaf) {
-                  setSplitRoot((prev) =>
-                    setPaneThreadInTree(prev, emptyLeaf.id, win.threadId)
-                  );
-                  setFocusedPaneId(emptyLeaf.id);
-                  focusThreadGlobally(win.threadId);
-                } else {
-                  openThreadInSplit(focusedPaneId, "horizontal", win.threadId);
-                }
+                splitRootRef.current = dockedLayout.root;
+                focusedPaneIdRef.current = dockedLayout.focusedPaneId;
+                setSplitRoot(dockedLayout.root);
+                setFocusedPaneId(dockedLayout.focusedPaneId);
+                focusThreadGlobally(win.threadId);
                 setFloatingChats((prev) =>
                   removeThreadFromFloatingWindow(prev, win.id, win.threadId)
                 );

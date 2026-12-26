@@ -304,19 +304,25 @@ fn toggle_workarea_maximize(
     let cur_size = window.inner_size().map_err(|e| e.to_string())?;
     let cur_pos = window.outer_position().map_err(|e| e.to_string())?;
 
+    let label = window.label().to_string();
     let is_currently_max = is_size_near_work_area(cur_size, work.size);
     if is_currently_max {
         let saved = state
             .saved_window_bounds
             .lock()
             .ok()
-            .and_then(|mut guard| guard.take());
+            .and_then(|mut guard| guard.remove(&label));
         let (restore_pos, restore_size) = saved.unwrap_or_else(|| {
             let scale = monitor.scale_factor().max(1.0);
-            let w = (1280.0 * scale).round() as u32;
-            let h = (820.0 * scale).round() as u32;
-            let w = w.min(work.size.width.saturating_sub(40).max(640));
-            let h = h.min(work.size.height.saturating_sub(40).max(480));
+            let (default_w, default_h) = if label.starts_with("ai-float-") {
+                (540.0, 580.0)
+            } else {
+                (1280.0, 820.0)
+            };
+            let w = (default_w * scale).round() as u32;
+            let h = (default_h * scale).round() as u32;
+            let w = w.min(work.size.width.saturating_sub(40).max(360));
+            let h = h.min(work.size.height.saturating_sub(40).max(320));
             let x = work.position.x + ((work.size.width.saturating_sub(w)) / 2) as i32;
             let y = work.position.y + ((work.size.height.saturating_sub(h)) / 2) as i32;
             (
@@ -333,7 +339,7 @@ fn toggle_workarea_maximize(
         Ok(false)
     } else {
         if let Ok(mut guard) = state.saved_window_bounds.lock() {
-            *guard = Some((cur_pos, cur_size));
+            guard.insert(label, (cur_pos, cur_size));
         }
         // Anchor to monitor work area, apply synchronous `setContentSize:` (`display: YES`),
         // then re-pin top-left so AppKit's bottom-left origin growth never shifts past the menu bar.

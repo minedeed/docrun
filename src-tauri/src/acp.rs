@@ -192,6 +192,22 @@ pub enum AcpEvent {
         session_id: String,
         title: String,
     },
+    PromptStarted {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    PromptFinished {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        stop_reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    PermissionResolved {
+        request_id: String,
+    },
     StatusChanged {
         connected: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

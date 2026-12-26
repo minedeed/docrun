@@ -4,6 +4,10 @@ import type {
   AcpToolDiff,
   AcpUsage,
 } from "./ipc/acp";
+import type {
+  ActiveTurnSnapshot,
+  PendingPermissionSnapshot,
+} from "./ipc/aiWorkbench";
 
 export interface AcpToolCallState {
   toolCallId: string;
@@ -28,6 +32,13 @@ export interface AcpPendingPermission {
   options: AcpPermissionOption[];
 }
 
+export interface AcpTurnImage {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
 export interface AcpChatTurn {
   id: string;
   role: "user" | "assistant";
@@ -35,6 +46,7 @@ export interface AcpChatTurn {
   thought?: string;
   toolCalls?: AcpToolCallState[];
   noteAttached?: string | null;
+  images?: AcpTurnImage[];
 }
 
 export const ACP_PREFS_KEY = "docrun_acp_prefs_v1";
@@ -101,6 +113,21 @@ export function buildAcpPromptWithNote(
   ].join("\n");
 }
 
+/** Resolve the assistant turn ID that should receive live streaming events. */
+export function resolveStreamingTargetTurnId(
+  turns: AcpChatTurn[],
+  explicitTurnId: string | null | undefined
+): string | null {
+  if (explicitTurnId && explicitTurnId.trim()) {
+    return explicitTurnId.trim();
+  }
+  const last = turns[turns.length - 1];
+  if (last && last.role === "assistant") {
+    return last.id;
+  }
+  return null;
+}
+
 /** Apply an incoming streaming ACP event to the target assistant turn cleanly. */
 export function applyAcpEventToTurns(
   turns: AcpChatTurn[],
@@ -116,8 +143,7 @@ export function applyAcpEventToTurns(
     return turns;
   }
 
-  return turns.map((turn) => {
-    if (turn.id !== targetTurnId) return turn;
+  const applyToTurn = (turn: AcpChatTurn): AcpChatTurn => {
     if (ev.kind === "message_chunk") {
       return { ...turn, content: turn.content + ev.text };
     }
@@ -144,7 +170,110 @@ export function applyAcpEventToTurns(
         ? existing.map((item, i) => (i === idx ? nextItem : item))
         : [...existing, nextItem];
     return { ...turn, toolCalls: nextTools };
+  };
+
+  if (turns.some((t) => t.id === targetTurnId)) {
+    return turns.map((turn) =>
+      turn.id === targetTurnId ? applyToTurn(turn) : turn
+    );
+  }
+
+  // Cross-window race fallback: a streaming event arrived slightly before disk state reload
+  // added the assistant turn; create the placeholder turn so chunks are never dropped.
+  const created = applyToTurn({
+    id: targetTurnId,
+    role: "assistant",
+    content: "",
+    thought: "",
+    toolCalls: [],
   });
+  return [...turns, created];
+}
+
+/** Reconcile a thread's turns with the backend's authoritative live `ActiveTurnSnapshot`. */
+export function reconcileActiveTurnSnapshot(
+  turns: AcpChatTurn[],
+  snapshot: ActiveTurnSnapshot
+): AcpChatTurn[] {
+  const mappedTools: AcpToolCallState[] = (snapshot.tool_calls ?? []).map(
+    (tc) => ({
+      toolCallId: tc.tool_call_id,
+      name: tc.name,
+      toolKind: tc.tool_kind,
+      status: tc.status,
+      title: tc.title,
+      path: tc.path,
+      rawInput: tc.raw_input,
+      outputText: tc.output_text,
+      diff: tc.diff,
+    })
+  );
+
+  const explicitId = snapshot.turn_id?.trim() || null;
+  if (explicitId) {
+    if (turns.some((t) => t.id === explicitId)) {
+      return turns.map((turn) =>
+        turn.id === explicitId
+          ? {
+              ...turn,
+              content: snapshot.content,
+              thought: snapshot.thought,
+              toolCalls: mappedTools,
+            }
+          : turn
+      );
+    }
+    if (
+      snapshot.streaming ||
+      snapshot.content.length > 0 ||
+      snapshot.thought.length > 0 ||
+      mappedTools.length > 0
+    ) {
+      return [
+        ...turns,
+        {
+          id: explicitId,
+          role: "assistant",
+          content: snapshot.content,
+          thought: snapshot.thought,
+          toolCalls: mappedTools,
+        },
+      ];
+    }
+    return turns;
+  }
+
+  const last = turns[turns.length - 1];
+  if (last && last.role === "assistant") {
+    return turns.map((turn, idx) =>
+      idx === turns.length - 1
+        ? {
+            ...turn,
+            content: snapshot.content,
+            thought: snapshot.thought,
+            toolCalls: mappedTools,
+          }
+        : turn
+    );
+  }
+  return turns;
+}
+
+/** Convert backend pending permission snapshots to UI `AcpPendingPermission` records. */
+export function mapPendingPermissionSnapshots(
+  snapshots?: PendingPermissionSnapshot[] | null
+): AcpPendingPermission[] {
+  if (!snapshots || snapshots.length === 0) return [];
+  return snapshots.map((p) => ({
+    requestId: p.request_id,
+    sessionId: p.session_id,
+    toolCallId: p.tool_call_id,
+    title: p.title,
+    toolKind: p.tool_kind,
+    toolName: p.tool_name,
+    rawInput: p.raw_input,
+    options: p.options,
+  }));
 }
 
 export function formatTokenCount(n: number): string {

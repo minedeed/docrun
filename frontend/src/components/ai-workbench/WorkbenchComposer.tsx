@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUp,
   AtSign,
+  Check,
+  ChevronDown,
   FileCode2,
   FileText,
+  ImagePlus,
+  ListOrdered,
+  ListPlus,
   Loader2,
+  Pencil,
+  Play,
   Send,
   Shield,
-  ShieldCheck,
   Slash,
   Square,
   X,
-  Zap,
 } from "lucide-react";
 import {
   aiWbListProjectFiles,
+  aiWbReadClipboardImages,
   type AcpConfigOption,
   type AcpUsage,
   type ProjectFileEntry,
@@ -21,9 +28,16 @@ import {
 } from "../../lib/ipc";
 import { formatUsageSummary } from "../../lib/acpHelpers";
 import {
+  base64ClipboardImageToFile,
+  buildUnifiedPermissionOptions,
   detectComposerTrigger,
+  FULL_AUTO_MODE_VALUE,
+  isImageFileUriText,
+  isLikelyImageFile,
+  processImageFileForWorkbench,
   WORKBENCH_SLASH_COMMANDS,
   type AiContextAttachment,
+  type QueuedWorkbenchTask,
   type WorkbenchSlashCommand,
 } from "../../lib/aiWorkbenchHelpers";
 
@@ -41,29 +55,150 @@ interface WorkbenchComposerProps {
   connecting: boolean;
   sandbox: boolean;
   autoApprove: boolean;
+  preferredModeId?: string;
   vaultNotes: VaultNoteRef[];
   attachments: AiContextAttachment[];
+  queuedTasks?: QueuedWorkbenchTask[];
   onAddAttachment: (att: AiContextAttachment) => void;
   onRemoveAttachment: (id: string) => void;
   onSend: (prompt: string) => void;
+  onQueueTask?: (prompt: string) => void;
+  onRemoveQueuedTask?: (taskId: string) => void;
+  onMoveQueuedTaskUp?: (taskId: string) => void;
+  onClearQueuedTasks?: () => void;
+  onRunQueuedTaskNow?: (taskId?: string) => void;
+  onRestoreQueuedAttachments?: (attachments: AiContextAttachment[]) => void;
   onStop: () => void;
   onSlashCommand: (cmd: WorkbenchSlashCommand) => void;
   onToggleSandbox: () => void;
-  onToggleAutoApprove: () => void;
+  onSelectPermissionMode: (modeValue: string) => void;
   onChangeConfigOption: (configId: string, value: string) => void;
-  onChangeMode: (modeId: string) => void;
 }
 
-const MODE_LABELS: Record<string, string> = {
-  default: "默认审批",
-  "accept-edits": "自动改文件",
-  auto: "智能自动",
-  plan: "仅规划 (Plan)",
-};
+const MAX_IMAGE_ATTACHMENTS = 8;
+
+function formatImageBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 type MentionItem =
   | { kind: "vault_note"; label: string; relPath: string }
   | { kind: "file"; label: string; relPath: string; ext: string };
+
+interface CompactSelectOption {
+  value: string;
+  label: string;
+}
+
+interface CompactToolbarSelectProps {
+  value: string;
+  options: CompactSelectOption[];
+  onChange: (value: string) => void;
+  title: string;
+  buttonClassName: string;
+  maxLabelWidthClass?: string;
+  menuAlign?: "left" | "right";
+  isOpen: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+}
+
+function CompactToolbarSelect({
+  value,
+  options,
+  onChange,
+  title,
+  buttonClassName,
+  maxLabelWidthClass = "max-w-[128px]",
+  menuAlign = "left",
+  isOpen,
+  onToggle,
+  onClose,
+}: CompactToolbarSelectProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isOpen, onClose]);
+
+  const selected = options.find((o) => o.value === value) ?? options[0];
+
+  return (
+    <div ref={rootRef} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={onToggle}
+        title={title}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] transition focus:outline-none ${buttonClassName}`}
+      >
+        <span className={`truncate whitespace-nowrap ${maxLabelWidthClass}`}>
+          {selected?.label ?? value}
+        </span>
+        <ChevronDown
+          className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${
+            isOpen ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {isOpen && (
+        <div
+          role="listbox"
+          className={`docrun-popover absolute bottom-full z-40 mb-1.5 max-h-60 min-w-[144px] max-w-[260px] overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/95 p-1 shadow-2xl backdrop-blur ${
+            menuAlign === "right" ? "right-0" : "left-0"
+          }`}
+        >
+          {options.map((opt) => {
+            const active = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onClick={() => {
+                  onClose();
+                  if (opt.value !== value) {
+                    onChange(opt.value);
+                  }
+                }}
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
+                  active
+                    ? "bg-sky-500/20 font-medium text-sky-200"
+                    : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
+                }`}
+              >
+                <span className="truncate">{opt.label}</span>
+                {active && <Check className="h-3 w-3 shrink-0 text-sky-400" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function WorkbenchComposer({
   cwd,
@@ -73,24 +208,167 @@ export default function WorkbenchComposer({
   connecting,
   sandbox,
   autoApprove,
+  preferredModeId,
   vaultNotes,
   attachments,
+  queuedTasks = [],
   onAddAttachment,
   onRemoveAttachment,
   onSend,
+  onQueueTask,
+  onRemoveQueuedTask,
+  onMoveQueuedTaskUp,
+  onClearQueuedTasks,
+  onRunQueuedTaskNow,
+  onRestoreQueuedAttachments,
   onStop,
   onSlashCommand,
   onToggleSandbox,
-  onToggleAutoApprove,
+  onSelectPermissionMode,
   onChangeConfigOption,
-  onChangeMode,
 }: WorkbenchComposerProps) {
   const [input, setInput] = useState("");
   const [caretPos, setCaretPos] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<ProjectFileEntry[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageDragOver, setImageDragOver] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [openToolbarMenu, setOpenToolbarMenu] = useState<
+    "model" | "effort" | "mode" | null
+  >(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastDomPasteTsRef = useRef<number>(0);
+  const nativePasteInFlightRef = useRef<boolean>(false);
+  const nativePasteFallbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (nativePasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(nativePasteFallbackTimerRef.current);
+        nativePasteFallbackTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const imageAttachments = useMemo(
+    () => attachments.filter((a) => a.kind === "image"),
+    [attachments]
+  );
+  const textAttachments = useMemo(
+    () => attachments.filter((a) => a.kind !== "image"),
+    [attachments]
+  );
+
+  const ingestImageFiles = useCallback(
+    async (files: File[]) => {
+      if (!cwd || files.length === 0) return;
+      const imageFiles = files.filter((f) => isLikelyImageFile(f));
+      if (imageFiles.length === 0) return;
+
+      const remaining = MAX_IMAGE_ATTACHMENTS - imageAttachments.length;
+      if (remaining <= 0) {
+        setImageError(`单条消息最多附带 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+        window.setTimeout(() => setImageError(null), 2600);
+        return;
+      }
+
+      setImageBusy(true);
+      setImageError(null);
+      try {
+        for (const file of imageFiles.slice(0, remaining)) {
+          const att = await processImageFileForWorkbench(file);
+          onAddAttachment(att);
+        }
+        if (imageFiles.length > remaining) {
+          setImageError(`已添加前 ${remaining} 张图片（单条上限 ${MAX_IMAGE_ATTACHMENTS} 张）`);
+          window.setTimeout(() => setImageError(null), 2600);
+        }
+      } catch (err) {
+        setImageError(err instanceof Error ? err.message : String(err));
+        window.setTimeout(() => setImageError(null), 3200);
+      } finally {
+        setImageBusy(false);
+      }
+    },
+    [cwd, imageAttachments.length, onAddAttachment]
+  );
+
+  const tryPasteNativeClipboardImages = useCallback(async () => {
+    if (!cwd || nativePasteInFlightRef.current) return;
+    nativePasteInFlightRef.current = true;
+    try {
+      const nativeImages = await aiWbReadClipboardImages();
+      if (nativeImages.length === 0) return;
+      const files = nativeImages
+        .map((img) => base64ClipboardImageToFile(img))
+        .filter((f): f is File => f !== null);
+      if (files.length > 0) {
+        await ingestImageFiles(files);
+      }
+    } catch {
+      // Ignore native clipboard read failures silently so text editing is never disrupted
+    } finally {
+      nativePasteInFlightRef.current = false;
+    }
+  }, [cwd, ingestImageFiles]);
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLElement>) => {
+      lastDomPasteTsRef.current = Date.now();
+      if (nativePasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(nativePasteFallbackTimerRef.current);
+        nativePasteFallbackTimerRef.current = null;
+      }
+      if (!cwd) return;
+      const dt = e.clipboardData;
+      if (!dt) {
+        void tryPasteNativeClipboardImages();
+        return;
+      }
+      const picked: File[] = [];
+      if (dt.items && dt.items.length > 0) {
+        for (const item of Array.from(dt.items)) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f && (item.type.startsWith("image/") || isLikelyImageFile(f))) {
+              picked.push(f);
+            }
+          }
+        }
+      }
+      if (picked.length === 0 && dt.files && dt.files.length > 0) {
+        for (const f of Array.from(dt.files)) {
+          if (isLikelyImageFile(f)) picked.push(f);
+        }
+      }
+      const plainText = dt.getData("text/plain");
+      if (picked.length > 0) {
+        if (!plainText) {
+          e.preventDefault();
+        }
+        void ingestImageFiles(picked);
+        return;
+      }
+
+      // WebKitGTK on Linux (especially Wayland + Qt screenshot tools) often fires `paste`
+      // with empty `clipboardData` for image-only clipboards or only exposes `text/uri-list`
+      // for copied image files. Fall back to the native OS clipboard reader cleanly.
+      const types = Array.from(dt.types ?? []);
+      const hasFileUriType =
+        types.includes("text/uri-list") || types.includes("Files");
+      if (!plainText.trim()) {
+        void tryPasteNativeClipboardImages();
+      } else if (hasFileUriType && isImageFileUriText(plainText)) {
+        e.preventDefault();
+        void tryPasteNativeClipboardImages();
+      }
+    },
+    [cwd, ingestImageFiles, tryPasteNativeClipboardImages]
+  );
 
   const trigger = useMemo(
     () => detectComposerTrigger(input, caretPos),
@@ -221,10 +499,17 @@ export default function WorkbenchComposer({
     [onSlashCommand]
   );
 
+  const hasSubmittableContent = Boolean(
+    input.trim().length > 0 || imageAttachments.length > 0
+  );
+  const canSubmit = Boolean(
+    cwd && hasSubmittableContent && (!streaming || onQueueTask)
+  );
+
   const handleSubmit = () => {
-    if (streaming || connecting) return;
+    if (!cwd) return;
     const trimmed = input.trim();
-    if (!trimmed) return;
+    if (!trimmed && imageAttachments.length === 0) return;
     // Direct slash command execution when user hits Enter on an exact match
     if (trimmed.startsWith("/")) {
       const exact = WORKBENCH_SLASH_COMMANDS.find((c) => c.command === trimmed);
@@ -233,13 +518,66 @@ export default function WorkbenchComposer({
         return;
       }
     }
+    if (streaming) {
+      if (!onQueueTask) return;
+      setInput("");
+      setCaretPos(0);
+      onQueueTask(trimmed);
+      return;
+    }
     setInput("");
     setCaretPos(0);
     onSend(trimmed);
   };
 
+  const handleEditQueuedTask = useCallback(
+    (task: QueuedWorkbenchTask) => {
+      setInput((prev) => {
+        const cur = prev.trim();
+        const nextPrompt = task.prompt.trim();
+        if (!cur) return task.prompt;
+        if (!nextPrompt) return prev;
+        return `${task.prompt}\n${prev}`;
+      });
+      setCaretPos(task.prompt.length);
+      if (task.attachments.length > 0) {
+        onRestoreQueuedAttachments?.(task.attachments);
+      }
+      onRemoveQueuedTask?.(task.id);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    },
+    [onRemoveQueuedTask, onRestoreQueuedAttachments]
+  );
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+
+    // On Linux WebKitGTK, pressing Ctrl+V in a plain-text <textarea> when the clipboard only
+    // contains an image (e.g. Wayland screenshot) may suppress the DOM `paste` event completely.
+    // Never preventDefault (so normal text paste stays instant); if no DOM `paste` fires within
+    // 50ms, fall back to reading the image directly from the native OS clipboard.
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      (e.key.toLowerCase() === "v" || e.code === "KeyV")
+    ) {
+      if (cwd && !e.repeat) {
+        const keydownTs = Date.now();
+        if (nativePasteFallbackTimerRef.current !== null) {
+          window.clearTimeout(nativePasteFallbackTimerRef.current);
+        }
+        nativePasteFallbackTimerRef.current = window.setTimeout(() => {
+          nativePasteFallbackTimerRef.current = null;
+          if (lastDomPasteTsRef.current < keydownTs) {
+            void tryPasteNativeClipboardImages();
+          }
+        }, 50);
+      }
+      return;
+    }
 
     if (trigger?.type === "mention" && mentionItems.length > 0) {
       if (e.key === "ArrowDown") {
@@ -303,6 +641,33 @@ export default function WorkbenchComposer({
   const modeOption: AcpConfigOption | undefined = status?.config_options.find(
     (c) => c.category === "mode" || c.id === "mode"
   );
+  const unifiedPermissionOptions = useMemo(() => {
+    const acpList = modeOption?.options.length
+      ? modeOption.options.map((o) => ({ id: o.value, name: o.name }))
+      : status?.modes.length
+        ? status.modes.map((m) => ({ id: m.id, name: m.name }))
+        : null;
+    return buildUnifiedPermissionOptions(acpList);
+  }, [modeOption, status?.modes]);
+
+  const currentPermissionValue = useMemo(() => {
+    if (autoApprove) return FULL_AUTO_MODE_VALUE;
+    const candidate =
+      preferredModeId ||
+      modeOption?.current_value ||
+      status?.current_mode_id ||
+      "default";
+    return unifiedPermissionOptions.some((o) => o.value === candidate)
+      ? candidate
+      : "default";
+  }, [
+    autoApprove,
+    preferredModeId,
+    modeOption?.current_value,
+    status?.current_mode_id,
+    unifiedPermissionOptions,
+  ]);
+
   const usageText = formatUsageSummary(usage);
 
   return (
@@ -391,35 +756,270 @@ export default function WorkbenchComposer({
       )}
 
       {/* Main Composer Card */}
-      <div className="rounded-2xl border border-slate-700/80 bg-slate-900/90 shadow-xl transition focus-within:border-sky-500/60 focus-within:ring-1 focus-within:ring-sky-500/25">
-        {/* Attached Context Pills */}
-        {attachments.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 px-3 pt-2.5 pb-2">
-            {attachments.map((att) => (
-              <span
-                key={att.id}
-                className={`inline-flex max-w-[260px] items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
-                  att.kind === "vault_note"
-                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                    : "border-sky-500/35 bg-sky-500/10 text-sky-200"
-                }`}
-              >
-                {att.kind === "vault_note" ? (
-                  <FileText className="h-3 w-3 shrink-0" />
-                ) : (
-                  <FileCode2 className="h-3 w-3 shrink-0" />
+      <div
+        onPaste={handlePaste}
+        onDragOver={(e) => {
+          if (
+            !cwd ||
+            e.dataTransfer.types.includes("application/x-docrun-ai-float") ||
+            !e.dataTransfer.types.includes("Files")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "copy";
+          if (!imageDragOver) setImageDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (!imageDragOver) return;
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setImageDragOver(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (
+            !cwd ||
+            e.dataTransfer.types.includes("application/x-docrun-ai-float") ||
+            !e.dataTransfer.files?.length
+          ) {
+            return;
+          }
+          const files = Array.from(e.dataTransfer.files).filter((f) =>
+            isLikelyImageFile(f)
+          );
+          if (files.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setImageDragOver(false);
+          void ingestImageFiles(files);
+        }}
+        className={`@container rounded-2xl border bg-slate-900/90 shadow-xl transition focus-within:border-sky-500/60 focus-within:ring-1 focus-within:ring-sky-500/25 ${
+          imageDragOver
+            ? "border-sky-400 ring-2 ring-sky-400/35"
+            : "border-slate-700/80"
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const list = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = "";
+            if (list.length > 0) {
+              void ingestImageFiles(list);
+              textareaRef.current?.focus();
+            }
+          }}
+        />
+
+        {/* Queued Follow-Up Tasks Panel */}
+        {queuedTasks.length > 0 && (
+          <div className="border-b border-slate-800/80 bg-slate-950/45 px-3 py-2">
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex min-w-0 items-center gap-1.5 text-sky-300">
+                <ListOrdered className="h-3.5 w-3.5 shrink-0" />
+                <span className="font-medium">
+                  连续任务队列 ({queuedTasks.length})
+                </span>
+                <span className="truncate text-[10.5px] text-slate-500">
+                  {streaming
+                    ? "当前任务完成后自动执行"
+                    : "已暂停，可点击继续执行"}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {!streaming && onRunQueuedTaskNow && (
+                  <button
+                    type="button"
+                    onClick={() => onRunQueuedTaskNow()}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
+                    title="立即继续执行队列中的下一条任务"
+                  >
+                    <Play className="h-2.5 w-2.5 fill-current" />
+                    <span>继续</span>
+                  </button>
                 )}
-                <span className="truncate font-mono">{att.label}</span>
-                <button
-                  type="button"
-                  onClick={() => onRemoveAttachment(att.id)}
-                  className="ml-0.5 rounded p-0.5 hover:bg-slate-800"
-                  title="移除引用"
-                >
-                  <X className="h-2.5 w-2.5" />
-                </button>
-              </span>
-            ))}
+                {onClearQueuedTasks && (
+                  <button
+                    type="button"
+                    onClick={onClearQueuedTasks}
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 transition hover:bg-slate-800 hover:text-rose-300"
+                    title="清空全部待执行任务"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+              {queuedTasks.map((task, idx) => {
+                const imgCount = task.attachments.filter(
+                  (a) => a.kind === "image"
+                ).length;
+                const refCount = task.attachments.length - imgCount;
+                const summary =
+                  task.prompt.trim() ||
+                  (imgCount > 0 ? `图片任务 (${imgCount} 张)` : "待执行任务");
+                return (
+                  <div
+                    key={task.id}
+                    className="group flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/80 px-2 py-1 text-[11.5px] text-slate-200 transition hover:border-slate-700"
+                  >
+                    <span className="shrink-0 font-mono text-[10px] text-sky-400/90">
+                      #{idx + 1}
+                    </span>
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={task.prompt || summary}
+                    >
+                      {summary}
+                    </span>
+                    {imgCount > 0 && (
+                      <span className="shrink-0 rounded bg-sky-500/15 px-1 py-0.2 text-[9.5px] text-sky-300">
+                        图×{imgCount}
+                      </span>
+                    )}
+                    {refCount > 0 && (
+                      <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.2 text-[9.5px] text-amber-300">
+                        引×{refCount}
+                      </span>
+                    )}
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {!streaming && onRunQueuedTaskNow && (
+                        <button
+                          type="button"
+                          onClick={() => onRunQueuedTaskNow(task.id)}
+                          className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-sky-300"
+                          title="立即执行此任务"
+                        >
+                          <Play className="h-3 w-3" />
+                        </button>
+                      )}
+                      {idx > 0 && onMoveQueuedTaskUp && (
+                        <button
+                          type="button"
+                          onClick={() => onMoveQueuedTaskUp(task.id)}
+                          className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                          title="上移优先执行"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                      )}
+                      {onRemoveQueuedTask && (
+                        <button
+                          type="button"
+                          onClick={() => handleEditQueuedTask(task)}
+                          className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                          title="撤回输入框修改"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                      )}
+                      {onRemoveQueuedTask && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveQueuedTask(task.id)}
+                          className="rounded p-0.5 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-300"
+                          title="移除此待执行任务"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Attached Context Pills & Pasted Image Thumbnails */}
+        {(textAttachments.length > 0 || imageAttachments.length > 0 || imageBusy || imageError) && (
+          <div className="space-y-2 border-b border-slate-800/80 px-3 pt-2.5 pb-2">
+            {imageAttachments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {imageAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="group relative h-14 w-14 overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950/80 shadow-sm"
+                    title={`${att.label}${att.sizeBytes ? ` (${formatImageBytes(att.sizeBytes)})` : ""} · 点击查看大图`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        att.dataUrl && setPreviewImageUrl(att.dataUrl)
+                      }
+                      className="block h-full w-full cursor-zoom-in"
+                    >
+                      <img
+                        src={att.previewDataUrl || att.dataUrl}
+                        alt={att.label}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-slate-950/85 text-slate-200 opacity-85 shadow transition hover:bg-rose-500 hover:text-white group-hover:opacity-100"
+                      title="移除图片"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ))}
+                {imageBusy && (
+                  <div className="flex h-14 w-14 items-center justify-center rounded-xl border border-dashed border-sky-500/40 bg-sky-500/5 text-sky-300">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {textAttachments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {textAttachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className={`inline-flex max-w-[260px] items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                      att.kind === "vault_note"
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                        : "border-sky-500/35 bg-sky-500/10 text-sky-200"
+                    }`}
+                  >
+                    {att.kind === "vault_note" ? (
+                      <FileText className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <FileCode2 className="h-3 w-3 shrink-0" />
+                    )}
+                    <span className="truncate font-mono">{att.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      className="ml-0.5 rounded p-0.5 hover:bg-slate-800"
+                      title="移除引用"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {imageBusy && imageAttachments.length === 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-sky-300">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>正在处理粘贴的图片…</span>
+              </div>
+            )}
+
+            {imageError && (
+              <div className="text-[11px] text-rose-300">{imageError}</div>
+            )}
           </div>
         )}
 
@@ -442,18 +1042,20 @@ export default function WorkbenchComposer({
             }}
             onKeyDown={handleKeyDown}
             placeholder={
-              cwd
-                ? "给 Agent 下达任务… 输入 @ 引用项目文件或 @笔记 引用笔记库文档，输入 / 查看快捷指令（Enter 发送，Shift+Enter 换行）"
-                : "请先在左侧添加一个本地项目目录…"
+              !cwd
+                ? "请先在左侧添加一个本地项目目录…"
+                : streaming && onQueueTask
+                  ? "Agent 正在执行… 继续输入下一条任务将自动加入连续队列（Enter 排队，Shift+Enter 换行）"
+                  : "给 Agent 下达任务… 输入 @ 引用文件、@笔记 引用笔记、Ctrl+V 粘贴图片，/ 查看指令（Enter 发送，Shift+Enter 换行）"
             }
             className="w-full resize-none bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
           />
         </div>
 
         {/* Bottom Controls Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 px-3 py-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* Quick @File & @VaultNote triggers */}
+        <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 border-t border-slate-800/70 px-2.5 py-1.5 text-[11px] @[440px]:flex-nowrap">
+          <div className="flex min-w-0 flex-wrap items-center gap-1 @[440px]:flex-nowrap">
+            {/* Quick @File, @VaultNote & Image triggers */}
             <button
               type="button"
               disabled={!cwd}
@@ -463,11 +1065,11 @@ export default function WorkbenchComposer({
                 setCaretPos(next.length);
                 textareaRef.current?.focus();
               }}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-slate-800 bg-slate-950/60 px-2 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-slate-800 bg-slate-950/60 px-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
               title="引用项目文件或笔记"
             >
-              <AtSign className="h-3 w-3" />
-              <span>文件</span>
+              <AtSign className="h-3 w-3 shrink-0" />
+              <span className="hidden whitespace-nowrap @[680px]:inline">文件</span>
             </button>
 
             {vaultNotes.length > 0 && (
@@ -481,13 +1083,37 @@ export default function WorkbenchComposer({
                   setCaretPos(next.length);
                   textareaRef.current?.focus();
                 }}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
                 title="从 DocRun 笔记库中选择任意笔记加入上下文（也可以直接输入 @笔记:关键词）"
               >
-                <FileText className="h-3 w-3" />
-                <span>@笔记</span>
+                <FileText className="h-3 w-3 shrink-0" />
+                <span className="hidden whitespace-nowrap @[680px]:inline">@笔记</span>
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={!cwd || imageBusy}
+              onClick={() => fileInputRef.current?.click()}
+              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 transition disabled:opacity-40 ${
+                imageAttachments.length > 0
+                  ? "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                  : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              }`}
+              title="选择图片（也支持在输入框直接 Ctrl+V 粘贴截图或拖拽图片）"
+            >
+              <ImagePlus className="h-3 w-3 shrink-0" />
+              <span className="hidden whitespace-nowrap @[680px]:inline">
+                {imageAttachments.length > 0
+                  ? `图片(${imageAttachments.length})`
+                  : "图片"}
+              </span>
+              {imageAttachments.length > 0 && (
+                <span className="text-[10px] font-medium @[680px]:hidden">
+                  {imageAttachments.length}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -497,126 +1123,109 @@ export default function WorkbenchComposer({
                 setCaretPos(1);
                 textareaRef.current?.focus();
               }}
-              className="inline-flex h-6 items-center gap-0.5 rounded-md border border-slate-800 bg-slate-950/60 px-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
+              className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md border border-slate-800 bg-slate-950/60 px-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
               title="快捷指令"
             >
-              <Slash className="h-3 w-3" />
+              <Slash className="h-3 w-3 shrink-0" />
             </button>
+
+            <span className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-slate-800/80 @[440px]:inline-block" />
 
             {/* Dynamic ACP Model Picker */}
             {modelOption && modelOption.options.length > 0 && (
-              <select
+              <CompactToolbarSelect
                 value={modelOption.current_value}
-                onChange={(e) =>
-                  onChangeConfigOption(modelOption.id, e.target.value)
-                }
-                className="h-6 max-w-[160px] rounded-md border border-slate-800 bg-slate-950/80 px-2 text-[11px] text-slate-200 focus:border-sky-500/60 focus:outline-none"
+                options={modelOption.options.map((opt) => ({
+                  value: opt.value,
+                  label: opt.name,
+                }))}
+                onChange={(val) => onChangeConfigOption(modelOption.id, val)}
                 title="切换模型"
-              >
-                {modelOption.options.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.name}
-                  </option>
-                ))}
-              </select>
+                maxLabelWidthClass="max-w-[120px] @[760px]:max-w-[148px]"
+                buttonClassName="border-slate-800 bg-slate-950/80 text-slate-200 hover:border-slate-700"
+                isOpen={openToolbarMenu === "model"}
+                onToggle={() =>
+                  setOpenToolbarMenu((cur) => (cur === "model" ? null : "model"))
+                }
+                onClose={() =>
+                  setOpenToolbarMenu((cur) => (cur === "model" ? null : cur))
+                }
+              />
             )}
 
             {/* Dynamic Reasoning Effort Picker */}
             {effortOption && effortOption.options.length > 0 && (
-              <select
+              <CompactToolbarSelect
                 value={effortOption.current_value}
-                onChange={(e) =>
-                  onChangeConfigOption(effortOption.id, e.target.value)
-                }
-                className="h-6 max-w-[110px] rounded-md border border-slate-800 bg-slate-950/80 px-1.5 text-[11px] text-slate-300 focus:border-sky-500/60 focus:outline-none"
+                options={effortOption.options.map((opt) => ({
+                  value: opt.value,
+                  label: opt.name,
+                }))}
+                onChange={(val) => onChangeConfigOption(effortOption.id, val)}
                 title="推理深度"
-              >
-                {effortOption.options.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.name}
-                  </option>
-                ))}
-              </select>
+                maxLabelWidthClass="max-w-[74px]"
+                buttonClassName="border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700"
+                isOpen={openToolbarMenu === "effort"}
+                onToggle={() =>
+                  setOpenToolbarMenu((cur) => (cur === "effort" ? null : "effort"))
+                }
+                onClose={() =>
+                  setOpenToolbarMenu((cur) => (cur === "effort" ? null : cur))
+                }
+              />
             )}
 
-            {/* Execution / Permission Mode Picker */}
-            {(modeOption?.options.length || status?.modes.length) ? (
-              <select
-                value={
-                  modeOption?.current_value ??
-                  status?.current_mode_id ??
-                  "default"
-                }
-                onChange={(e) => {
-                  if (modeOption) {
-                    onChangeConfigOption(modeOption.id, e.target.value);
-                  } else {
-                    onChangeMode(e.target.value);
-                  }
-                }}
-                className="h-6 max-w-[130px] rounded-md border border-slate-800 bg-slate-950/80 px-2 text-[11px] text-slate-300 focus:border-sky-500/60 focus:outline-none"
-                title="Agent 执行权限模式"
-              >
-                {(modeOption
-                  ? modeOption.options.map((o) => ({
-                      id: o.value,
-                      name: MODE_LABELS[o.value] ?? o.name,
-                    }))
-                  : (status?.modes ?? []).map((m) => ({
-                      id: m.id,
-                      name: MODE_LABELS[m.id] ?? m.name,
-                    }))
-                ).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            ) : null}
-
-            {/* Full-Auto Permission Toggle */}
-            <button
-              type="button"
-              onClick={onToggleAutoApprove}
-              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 font-medium transition ${
-                autoApprove
-                  ? "border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                  : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-              }`}
+            {/* Unified Execution & Approval Mode Selector (merges ⚡全自动 + ACP modes) */}
+            <CompactToolbarSelect
+              value={currentPermissionValue}
+              options={unifiedPermissionOptions.map((opt) => ({
+                value: opt.value,
+                label: opt.label,
+              }))}
+              onChange={(val) => onSelectPermissionMode(val)}
               title={
-                autoApprove
-                  ? "全自动模式（已开启）：自动批准所有工具、改文件与命令执行权限，无需弹窗打断；点击切回手动审批"
-                  : "手动审批模式：执行敏感工具或命令前会弹窗请求确认；点击一键开启全自动免审批"
+                currentPermissionValue === FULL_AUTO_MODE_VALUE
+                  ? "全自动模式：自动批准所有工具、改文件与命令执行权限，无需弹窗打断；下拉可切换为默认审批 / 自动改文件 / 智能自动 / 仅规划"
+                  : "切换 Agent 审批与执行权限模式（下拉顶部可一键切回 ⚡ 全自动）"
               }
-            >
-              {autoApprove ? (
-                <Zap className="h-3 w-3 text-amber-300" />
-              ) : (
-                <ShieldCheck className="h-3 w-3" />
-              )}
-              <span>{autoApprove ? "全自动" : "需审批"}</span>
-            </button>
+              maxLabelWidthClass="max-w-[96px]"
+              menuAlign="right"
+              buttonClassName={
+                currentPermissionValue === FULL_AUTO_MODE_VALUE
+                  ? "border-amber-400/50 bg-amber-500/15 font-medium text-amber-200 hover:border-amber-400"
+                  : currentPermissionValue === "plan"
+                    ? "border-sky-500/40 bg-sky-500/12 font-medium text-sky-200 hover:border-sky-400"
+                    : "border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700"
+              }
+              isOpen={openToolbarMenu === "mode"}
+              onToggle={() =>
+                setOpenToolbarMenu((cur) => (cur === "mode" ? null : "mode"))
+              }
+              onClose={() =>
+                setOpenToolbarMenu((cur) => (cur === "mode" ? null : cur))
+              }
+            />
 
             {/* Sandbox Toggle */}
             <button
               type="button"
               onClick={onToggleSandbox}
-              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 transition ${
+              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 transition ${
                 sandbox
                   ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                   : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
               }`}
               title="开启 CLI 终端沙箱限制（重连后生效）"
             >
-              <Shield className="h-3 w-3" />
-              <span>沙箱</span>
+              <Shield className="h-3 w-3 shrink-0" />
+              <span className="hidden whitespace-nowrap @[680px]:inline">沙箱</span>
             </button>
           </div>
 
-          <div className="ml-auto flex shrink-0 items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {usageText && (
               <span
-                className="hidden font-mono text-[10px] text-slate-500 sm:inline"
+                className="hidden whitespace-nowrap font-mono text-[10px] text-slate-500 @[560px]:inline"
                 title="上下文 Token 占用"
               >
                 {usageText}
@@ -624,21 +1233,34 @@ export default function WorkbenchComposer({
             )}
 
             {streaming ? (
-              <button
-                type="button"
-                onClick={onStop}
-                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-rose-500/20 px-3 text-xs font-medium text-rose-200 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
-                title="停止当前生成"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                <span>停止</span>
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {onQueueTask && hasSubmittableContent && (
+                  <button
+                    type="button"
+                    onClick={handleSubmit}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-sky-500 px-2.5 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-sky-400"
+                    title="加入连续任务队列，当前任务完成后自动执行（Enter）"
+                  >
+                    <ListPlus className="h-3.5 w-3.5" />
+                    <span>排队</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-rose-500/20 px-2.5 text-xs font-medium text-rose-200 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
+                  title="停止当前生成"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  <span>停止</span>
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
-                disabled={!cwd || !input.trim() || connecting}
+                disabled={!canSubmit}
                 onClick={handleSubmit}
-                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sky-500 px-3 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-sky-500 px-2.5 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {connecting ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -651,6 +1273,29 @@ export default function WorkbenchComposer({
           </div>
         </div>
       </div>
+
+      {/* Composer Image Lightbox Preview */}
+      {previewImageUrl && (
+        <div
+          onClick={() => setPreviewImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6 backdrop-blur-sm"
+        >
+          <button
+            type="button"
+            onClick={() => setPreviewImageUrl(null)}
+            className="absolute right-5 top-5 rounded-full border border-slate-700 bg-slate-900/90 p-2 text-slate-200 transition hover:bg-slate-800"
+            title="关闭预览"
+          >
+            <X className="h-4 w-4" />
+          </button>
+          <img
+            src={previewImageUrl}
+            alt="附件预览"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[85vh] max-w-[90vw] rounded-2xl border border-slate-700/80 object-contain shadow-2xl"
+          />
+        </div>
+      )}
     </div>
   );
 }

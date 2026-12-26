@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
 import {
+  Copy,
   GripHorizontal,
   Loader2,
   Maximize2,
   Minimize2,
   PanelRight,
+  Square,
   X,
 } from "lucide-react";
 
@@ -15,6 +17,7 @@ export interface FloatingWindowRect {
   height: number;
   zIndex: number;
   minimized?: boolean;
+  maximized?: boolean;
 }
 
 interface FloatingWorkbenchWindowProps {
@@ -104,7 +107,10 @@ export default function FloatingWorkbenchWindow({
     };
   }, []);
 
+  const isMaximized = Boolean(rect.maximized && !rect.minimized);
+
   const startDrag = (mode: "move" | "resize", e: React.MouseEvent) => {
+    if (isMaximized) return;
     e.preventDefault();
     e.stopPropagation();
     onBringToFront();
@@ -119,17 +125,38 @@ export default function FloatingWorkbenchWindow({
     };
   };
 
+  const toggleMaximize = () => {
+    onBringToFront();
+    if (isMaximized) {
+      onChangeRect({ maximized: false });
+    } else {
+      onChangeRect({ minimized: false, maximized: true });
+    }
+  };
+
   return (
     <div
-      style={{
-        left: `${rect.x}px`,
-        top: `${rect.y}px`,
-        width: rect.minimized ? "280px" : `${rect.width}px`,
-        height: rect.minimized ? "auto" : `${rect.height}px`,
-        zIndex: rect.zIndex,
-      }}
+      style={
+        isMaximized
+          ? {
+              left: "0px",
+              top: "0px",
+              width: "100vw",
+              height: "100vh",
+              zIndex: rect.zIndex,
+            }
+          : {
+              left: `${rect.x}px`,
+              top: `${rect.y}px`,
+              width: rect.minimized ? "280px" : `${rect.width}px`,
+              height: rect.minimized ? "auto" : `${rect.height}px`,
+              zIndex: rect.zIndex,
+            }
+      }
       onMouseDown={onBringToFront}
-      className={`docrun-popover fixed flex flex-col overflow-hidden rounded-2xl border bg-slate-950/95 shadow-2xl backdrop-blur ${
+      className={`docrun-popover fixed flex flex-col overflow-hidden border bg-slate-950/95 shadow-2xl backdrop-blur ${
+        isMaximized ? "rounded-none border-0" : "rounded-2xl"
+      } ${
         isMergeTarget
           ? "border-sky-400 ring-2 ring-sky-400/70"
           : "border-slate-700/90"
@@ -138,9 +165,11 @@ export default function FloatingWorkbenchWindow({
       {/* Draggable Floating Window Titlebar */}
       <div
         onMouseDown={(e) => startDrag("move", e)}
-        onDoubleClick={() => onChangeRect({ minimized: !rect.minimized })}
-        className="flex shrink-0 cursor-move select-none items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/95 px-3 py-2"
-        title="按住拖动悬浮窗口位置，拖到另一个悬浮窗上松手可合并为多标签（双击折叠/展开）"
+        onDoubleClick={() => toggleMaximize()}
+        className={`flex shrink-0 select-none items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/95 px-3 py-2 ${
+          isMaximized ? "cursor-default" : "cursor-move"
+        }`}
+        title="按住拖动悬浮窗口位置，拖到另一个悬浮窗上松手可合并为多标签（双击最大化/还原）"
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-slate-500" />
@@ -180,7 +209,9 @@ export default function FloatingWorkbenchWindow({
           )}
           <button
             type="button"
-            onClick={() => onChangeRect({ minimized: !rect.minimized })}
+            onClick={() =>
+              onChangeRect({ minimized: !rect.minimized, maximized: false })
+            }
             className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
             title={rect.minimized ? "展开悬浮窗" : "收起为迷你条"}
           >
@@ -188,6 +219,18 @@ export default function FloatingWorkbenchWindow({
               <Maximize2 className="h-3 w-3" />
             ) : (
               <Minimize2 className="h-3 w-3" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleMaximize()}
+            className="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            title={isMaximized ? "还原悬浮窗" : "最大化悬浮窗"}
+          >
+            {isMaximized ? (
+              <Copy className="h-3 w-3" />
+            ) : (
+              <Square className="h-3 w-3" />
             )}
           </button>
           <button
@@ -216,23 +259,25 @@ export default function FloatingWorkbenchWindow({
           )}
 
           {/* Bottom-Right Resize Grip */}
-          <div
-            onMouseDown={(e) => startDrag("resize", e)}
-            className="absolute bottom-0 right-0 z-20 h-4 w-4 cursor-nwse-resize"
-            title="拖动右下角缩放悬浮窗大小"
-          >
-            <svg
-              viewBox="0 0 12 12"
-              className="h-3 w-3 translate-x-0.5 translate-y-0.5 text-slate-500/70"
+          {!isMaximized && (
+            <div
+              onMouseDown={(e) => startDrag("resize", e)}
+              className="absolute bottom-0 right-0 z-20 h-4 w-4 cursor-nwse-resize"
+              title="拖动右下角缩放悬浮窗大小"
             >
-              <path
-                d="M11 1L1 11M11 5L5 11M11 9L9 11"
-                stroke="currentColor"
-                strokeWidth="1.2"
-                strokeLinecap="round"
-              />
-            </svg>
-          </div>
+              <svg
+                viewBox="0 0 12 12"
+                className="h-3 w-3 translate-x-0.5 translate-y-0.5 text-slate-500/70"
+              >
+                <path
+                  d="M11 1L1 11M11 5L5 11M11 9L9 11"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+          )}
         </div>
       )}
     </div>

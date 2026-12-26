@@ -143,7 +143,8 @@ pub struct AppState {
     pub(crate) save_worker: SaveWorker,
     pub(crate) pending_open_files: Mutex<Vec<String>>,
     #[allow(dead_code)]
-    pub(crate) saved_window_bounds: Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
+    pub(crate) saved_window_bounds:
+        Mutex<HashMap<String, (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
     #[allow(dead_code)]
     pub(crate) reader_webview_load_seq: Arc<AtomicU64>,
     #[allow(dead_code)]
@@ -170,7 +171,7 @@ impl Default for AppState {
             last_internal_write,
             save_worker,
             pending_open_files: Mutex::new(initial_open_files),
-            saved_window_bounds: Mutex::new(None),
+            saved_window_bounds: Mutex::new(HashMap::new()),
             reader_webview_load_seq: Arc::new(AtomicU64::new(0)),
             reader_webview_finished: Arc::new(Notify::new()),
             reader_webview_lock: Arc::new(tokio::sync::Mutex::new(())),

@@ -116,9 +116,9 @@ function isEinkMotionDisabled(): boolean {
 
 /** 60fps smooth typewriter catch-up reveal for streaming assistant turns (bypassed on E-Ink). */
 function useSmoothStreamText(fullText: string, active: boolean): string {
-  const [displayedLen, setDisplayedLen] = useState<number>(() =>
-    active && !isEinkMotionDisabled() ? Math.min(fullText.length, 0) : fullText.length
-  );
+  // Start at existing fullText.length so switching to a floating/main window mid-stream
+  // immediately displays everything already generated and smoothly reveals new incoming chunks.
+  const [displayedLen, setDisplayedLen] = useState<number>(() => fullText.length);
   const targetRef = useRef(fullText);
   targetRef.current = fullText;
 
@@ -357,8 +357,18 @@ export default function WorkbenchChatCanvas({
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [expandedToolGroups, setExpandedToolGroups] = useState<Record<string, boolean>>({});
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxImage(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxImage]);
 
   const turns: AcpChatTurn[] = thread?.turns ?? [];
   const effectiveCwd = thread?.worktree?.path ?? project?.path ?? null;
@@ -662,9 +672,39 @@ export default function WorkbenchChatCanvas({
                           <span>{turn.noteAttached}</span>
                         </div>
                       )}
-                      <div className="whitespace-pre-wrap break-words">
-                        {turn.content}
-                      </div>
+                      {turn.images && turn.images.length > 0 && (
+                        <div
+                          className={`flex flex-wrap gap-2 ${
+                            turn.content ? "mb-2" : ""
+                          }`}
+                        >
+                          {turn.images.map((img) => (
+                            <button
+                              key={img.id}
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  src: img.dataUrl,
+                                  alt: img.name,
+                                })
+                              }
+                              className="group/img relative overflow-hidden rounded-xl border border-sky-400/25 bg-slate-950/60 transition hover:border-sky-400/60"
+                              title={`${img.name} · 点击查看大图`}
+                            >
+                              <img
+                                src={img.dataUrl}
+                                alt={img.name}
+                                className="max-h-44 max-w-[220px] cursor-zoom-in object-cover"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {turn.content && (
+                        <div className="whitespace-pre-wrap break-words">
+                          {turn.content}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -968,6 +1008,29 @@ export default function WorkbenchChatCanvas({
           <div ref={bottomRef} />
         </div>
       </div>
+
+      {/* Click-to-zoom Image Lightbox */}
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6 backdrop-blur-sm"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            className="absolute right-5 top-5 rounded-full border border-slate-700 bg-slate-900/90 p-2 text-slate-200 transition hover:bg-slate-800"
+            title="关闭预览 (Esc)"
+          >
+            <X className="h-4 w-4" />
+          </button>
+          <img
+            src={lightboxImage.src}
+            alt={lightboxImage.alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[86vh] max-w-[92vw] rounded-2xl border border-slate-700/80 object-contain shadow-2xl"
+          />
+        </div>
+      )}
     </div>
   );
 }

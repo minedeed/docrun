@@ -8,16 +8,16 @@ use tauri::{AppHandle, State, WebviewWindow};
 use crate::acp::{AcpConfigOption, AcpPromptResult};
 use crate::ai_workbench::{
     list_project_files_sync, read_context_file_sync, AgentProviderInfo, AgentProviderKind,
-    GitChangesSnapshot, ProjectFileEntry, WorkbenchThreadStatus, WorkspaceInfo,
-    WorktreeCreateResult, WorktreeMergeResult,
+    AiPromptImage, ClipboardImagePayload, GitChangesSnapshot, ProjectFileEntry,
+    WorkbenchThreadStatus, WorkspaceInfo, WorktreeCreateResult, WorktreeMergeResult,
 };
 use crate::state::AppState;
 
 #[cfg(desktop)]
 use crate::ai_workbench::{
     create_git_worktree, get_git_file_diff, inspect_workspace, list_available_providers,
-    list_git_changes, load_workbench_state, merge_git_worktree, remove_git_worktree,
-    revert_git_file, save_workbench_state,
+    list_git_changes, load_workbench_state, merge_git_worktree, read_clipboard_images_native,
+    remove_git_worktree, revert_git_file, save_workbench_state,
 };
 
 #[tauri::command]
@@ -135,15 +135,20 @@ pub async fn ai_wb_disconnect_thread(
 pub async fn ai_wb_send_prompt(
     thread_id: String,
     prompt: String,
+    images: Option<Vec<AiPromptImage>>,
+    turn_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AcpPromptResult, String> {
     #[cfg(desktop)]
     {
-        state.ai_workbench.send_prompt(&thread_id, prompt).await
+        state
+            .ai_workbench
+            .send_prompt(&thread_id, prompt, images.unwrap_or_default(), turn_id)
+            .await
     }
     #[cfg(not(desktop))]
     {
-        let _ = (thread_id, prompt, state);
+        let _ = (thread_id, prompt, images, turn_id, state);
         Err("AI 工作台模式仅支持桌面端".to_string())
     }
 }
@@ -578,6 +583,7 @@ pub async fn ai_wb_open_floating_window(
             .decorations(false)
             .transparent(true)
             .resizable(true)
+            .maximizable(true)
             .always_on_top(always_on_top.unwrap_or(false))
             .disable_drag_drop_handler();
 
@@ -598,6 +604,11 @@ pub async fn ai_wb_close_floating_window(app: AppHandle, win_id: String) -> Resu
     #[cfg(desktop)]
     {
         let label = floating_window_label(&win_id);
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut guard) = state.saved_window_bounds.lock() {
+                guard.remove(&label);
+            }
+        }
         if let Some(win) = app.get_webview_window(&label) {
             let _ = win.destroy();
             return Ok(true);
@@ -653,6 +664,18 @@ pub async fn ai_wb_show_main_window(
     {
         let _ = (app, open_ai_mode);
         Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_read_clipboard_images() -> Result<Vec<ClipboardImagePayload>, String> {
+    #[cfg(desktop)]
+    {
+        Ok(read_clipboard_images_native().await)
+    }
+    #[cfg(not(desktop))]
+    {
+        Ok(Vec::new())
     }
 }
 
