@@ -814,7 +814,11 @@ pub(crate) async fn ai_wb_save_state_inner(
         .await
         .map_err(|e| format!("保存 AI 工作台历史线程异常: {e}"))??;
 
-        if source_label == "remote" || has_active_bound_floating_windows(app) {
+        let has_remote_peers = app
+            .try_state::<AppState>()
+            .map(|st| st.remote_link.has_connected_peers())
+            .unwrap_or(false);
+        if source_label == "remote" || has_remote_peers || has_active_bound_floating_windows(app) {
             let _ = app.emit(
                 "ai-workbench://state-changed",
                 serde_json::json!({ "sourceLabel": source_label }),
@@ -901,7 +905,11 @@ pub(crate) async fn ai_wb_patch_state_inner(
         .await
         .map_err(|e| format!("合并保存 AI 工作台状态线程异常: {e}"))??;
 
-        if source_label == "remote" || has_active_bound_floating_windows(app) {
+        let has_remote_peers = app
+            .try_state::<AppState>()
+            .map(|st| st.remote_link.has_connected_peers())
+            .unwrap_or(false);
+        if source_label == "remote" || has_remote_peers || has_active_bound_floating_windows(app) {
             let _ = app.emit(
                 "ai-workbench://state-changed",
                 serde_json::json!({ "sourceLabel": source_label }),

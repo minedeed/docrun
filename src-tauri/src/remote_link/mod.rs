@@ -260,6 +260,16 @@ pub struct RemoteLinkManager {
     pub(crate) host_online_cache: Arc<Mutex<HashMap<String, bool>>>,
 }
 
+impl RemoteLinkManager {
+    pub fn has_connected_peers(&self) -> bool {
+        self.host
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|rt| !rt.peers.is_empty()))
+            .unwrap_or(false)
+    }
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

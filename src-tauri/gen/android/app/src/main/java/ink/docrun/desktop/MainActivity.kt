@@ -1711,7 +1711,7 @@ class MainActivity : TauriActivity() {
             setCameraId(0)
             setBeepEnabled(false)
             setBarcodeImageEnabled(false)
-            setOrientationLocked(false)
+            setOrientationLocked(true)
           }
           qrScanLauncher.launch(options)
         } catch (e: Throwable) {

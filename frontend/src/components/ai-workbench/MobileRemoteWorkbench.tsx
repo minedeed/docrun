@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowUp,
   ChevronDown,
   FileDiff,
   FolderGit2,
+  ListOrdered,
+  ListPlus,
   Loader2,
   MessageSquarePlus,
+  Pencil,
+  Play,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -21,6 +26,7 @@ import {
   aiWbGitFileDiff,
   aiWbLoadState,
   aiWbPatchState,
+  aiWbReadContextFile,
   aiWbRespondPermission,
   aiWbSendPrompt,
   aiWbSetAutoApprove,
@@ -28,6 +34,7 @@ import {
   aiWbThreadStatus,
   onAiWorkbenchEvent,
   onAiWorkbenchStateChanged,
+  type AiPromptImage,
   type GitChangesSnapshot,
   type RemoteClientStatus,
   type WorkbenchThreadStatus,
@@ -38,12 +45,23 @@ import {
   resolveStreamingTargetTurnId,
   type AcpChatTurn,
   type AcpPendingPermission,
+  type AcpTurnImage,
 } from "../../lib/acpHelpers";
 import {
+  buildWorkbenchPrompt,
+  compactThreadForPersistence,
+  dequeueTaskForThread,
+  enqueueTaskForThread,
+  mergeThreadsPreservingLiveTurns,
+  moveQueuedTaskUp,
   parsePersistedWorkbenchState,
+  removeQueuedTaskById,
+  shouldAutoContinueQueuedTasks,
+  type AiContextAttachment,
   type AiProject,
   type AiThread,
   type AiWorkbenchPersistedState,
+  type QueuedWorkbenchTask,
 } from "../../lib/aiWorkbenchHelpers";
 import WorkbenchChatCanvas from "./WorkbenchChatCanvas";
 
@@ -94,6 +112,29 @@ export default function MobileRemoteWorkbench({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const statusMapRef = useRef(statusMap);
+  statusMapRef.current = statusMap;
+  const streamingByThreadRef = useRef(streamingByThread);
+  streamingByThreadRef.current = streamingByThread;
+  const clientConnectedRef = useRef(Boolean(clientStatus?.connected));
+  clientConnectedRef.current = Boolean(clientStatus?.connected);
+
+  const sendingByThreadRef = useRef<Set<string>>(new Set());
+  const activeTurnIdByThreadRef = useRef<Record<string, string | null>>({});
+  const manualStopByThreadRef = useRef<Set<string>>(new Set());
+  const drainTimerByThreadRef = useRef<Record<string, number>>({});
+  const dispatchedQueuedTaskIdsRef = useRef<Set<string>>(new Set());
+  const drainQueuedTaskRef = useRef<
+    (
+      threadId: string,
+      opts?: {
+        stopReason?: string | null;
+        error?: string | null;
+        force?: boolean;
+        taskId?: string;
+      }
+    ) => void
+  >(() => {});
 
   const activeThread: AiThread | null = useMemo(() => {
     if (activeThreadId) {
@@ -117,15 +158,37 @@ export default function MobileRemoteWorkbench({
     ? Boolean(streamingByThread[activeThread.id])
     : false;
   const activePerms = activeThread ? permsByThread[activeThread.id] ?? [] : [];
+  const activeQueuedTasks = activeThread?.queuedTasks ?? [];
 
   const hydrateFromHost = useCallback(async () => {
-    if (!clientStatus?.connected) return;
+    if (!clientConnectedRef.current) return;
     setLoadingState(true);
     setErrorMsg(null);
     try {
       const raw = await aiWbLoadState();
       const parsed = parsePersistedWorkbenchState(raw);
-      setState(parsed);
+      const streamingIds = new Set(
+        Object.entries(streamingByThreadRef.current)
+          .filter(([, s]) => Boolean(s))
+          .map(([tid]) => tid)
+      );
+      setState((prev) => {
+        const mergedThreads =
+          prev.threads.length > 0
+            ? mergeThreadsPreservingLiveTurns(
+                prev.threads,
+                parsed.threads,
+                activeTurnIdByThreadRef.current,
+                streamingIds
+              )
+            : parsed.threads;
+        const next: AiWorkbenchPersistedState = {
+          ...parsed,
+          threads: mergedThreads,
+        };
+        stateRef.current = next;
+        return next;
+      });
       setActiveThreadId((prev) => {
         if (prev && parsed.threads.some((t) => t.id === prev)) return prev;
         return parsed.activeThreadId ?? parsed.threads[0]?.id ?? null;
@@ -135,7 +198,7 @@ export default function MobileRemoteWorkbench({
     } finally {
       setLoadingState(false);
     }
-  }, [clientStatus?.connected]);
+  }, []);
 
   useEffect(() => {
     if (!visible || !clientStatus?.connected) return;
@@ -178,12 +241,45 @@ export default function MobileRemoteWorkbench({
     void onAiWorkbenchEvent(({ thread_id: tid, event: ev }) => {
       if (!mounted) return;
       if (ev.kind === "prompt_started") {
-        setStreamingByThread((prev) => ({ ...prev, [tid]: true }));
-      } else if (
-        ev.kind === "prompt_finished" ||
-        (ev.kind === "status_changed" && !ev.connected)
-      ) {
-        setStreamingByThread((prev) => ({ ...prev, [tid]: false }));
+        // Another side (desktop) or this client started a turn -> cancel pending auto-drain
+        const pendingTimer = drainTimerByThreadRef.current[tid];
+        if (pendingTimer) {
+          window.clearTimeout(pendingTimer);
+          delete drainTimerByThreadRef.current[tid];
+        }
+        if (ev.turn_id) {
+          activeTurnIdByThreadRef.current[tid] = ev.turn_id;
+        }
+        setStreamingByThread((prev) => {
+          const next = { ...prev, [tid]: true };
+          streamingByThreadRef.current = next;
+          return next;
+        });
+      } else if (ev.kind === "prompt_finished") {
+        activeTurnIdByThreadRef.current[tid] = null;
+        setStreamingByThread((prev) => {
+          const next = { ...prev, [tid]: false };
+          streamingByThreadRef.current = next;
+          return next;
+        });
+        if (!sendingByThreadRef.current.has(tid)) {
+          drainQueuedTaskRef.current(tid, {
+            stopReason: ev.stop_reason,
+            error: ev.error ?? null,
+          });
+        }
+      } else if (ev.kind === "status_changed" && !ev.connected) {
+        const pendingTimer = drainTimerByThreadRef.current[tid];
+        if (pendingTimer) {
+          window.clearTimeout(pendingTimer);
+          delete drainTimerByThreadRef.current[tid];
+        }
+        activeTurnIdByThreadRef.current[tid] = null;
+        setStreamingByThread((prev) => {
+          const next = { ...prev, [tid]: false };
+          streamingByThreadRef.current = next;
+          return next;
+        });
       } else if (ev.kind === "config_options_updated") {
         setStatusMap((prev) => {
           const cur = prev[tid];
@@ -227,7 +323,10 @@ export default function MobileRemoteWorkbench({
         const idx = prev.threads.findIndex((t) => t.id === tid);
         if (idx === -1) return prev;
         const target = prev.threads[idx];
-        const targetTurnId = resolveStreamingTargetTurnId(target.turns, null);
+        const targetTurnId = resolveStreamingTargetTurnId(
+          target.turns,
+          activeTurnIdByThreadRef.current[tid] ?? null
+        );
         const nextTurns = applyAcpEventToTurns(target.turns, targetTurnId, ev);
         if (nextTurns === target.turns) return prev;
         const nextThreads = [...prev.threads];
@@ -236,7 +335,9 @@ export default function MobileRemoteWorkbench({
           turns: nextTurns,
           updatedAt: Date.now(),
         };
-        return { ...prev, threads: nextThreads };
+        const nextState = { ...prev, threads: nextThreads };
+        stateRef.current = nextState;
+        return nextState;
       });
     }).then((u) => unsubs.push(u));
 
@@ -252,7 +353,7 @@ export default function MobileRemoteWorkbench({
 
   const ensureConnected = useCallback(
     async (thread: AiThread, proj: AiProject): Promise<boolean> => {
-      const cur = statusMap[thread.id];
+      const cur = statusMapRef.current[thread.id];
       if (cur?.connected) return true;
       setConnecting(true);
       setErrorMsg(null);
@@ -266,7 +367,11 @@ export default function MobileRemoteWorkbench({
           autoApprove: thread.autoApprove,
           remote: proj.remote ?? null,
         });
-        setStatusMap((prev) => ({ ...prev, [thread.id]: st }));
+        setStatusMap((prev) => {
+          const next = { ...prev, [thread.id]: st };
+          statusMapRef.current = next;
+          return next;
+        });
         return st.connected;
       } catch (e) {
         setErrorMsg(`连接电脑端 CLI 失败: ${String(e)}`);
@@ -275,8 +380,430 @@ export default function MobileRemoteWorkbench({
         setConnecting(false);
       }
     },
-    [statusMap]
+    []
   );
+
+  const updateThreadQueuedTasks = useCallback(
+    (
+      threadId: string,
+      updater: (
+        prevTasks: QueuedWorkbenchTask[] | undefined
+      ) => QueuedWorkbenchTask[]
+    ) => {
+      const target = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!target) return;
+      const nextList = updater(target.queuedTasks);
+      const updatedThread: AiThread = {
+        ...target,
+        queuedTasks: nextList.length > 0 ? nextList : undefined,
+        updatedAt: Date.now(),
+      };
+      const nextState: AiWorkbenchPersistedState = {
+        ...stateRef.current,
+        threads: stateRef.current.threads.map((t) =>
+          t.id === threadId ? updatedThread : t
+        ),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedThread),
+      }).catch(() => {});
+    },
+    []
+  );
+
+  const handleEnqueueTask = useCallback(
+    (threadId: string, rawPrompt: string) => {
+      const trimmed = rawPrompt.trim();
+      if (!trimmed) return;
+      const task: QueuedWorkbenchTask = {
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        prompt: trimmed,
+        attachments: [],
+        createdAt: Date.now(),
+      };
+      updateThreadQueuedTasks(threadId, (prevTasks) =>
+        enqueueTaskForThread(prevTasks, task)
+      );
+      onShowToast("已加入连续任务队列，当前任务完成后自动执行");
+    },
+    [updateThreadQueuedTasks, onShowToast]
+  );
+
+  const handleStopThread = useCallback((threadId: string) => {
+    manualStopByThreadRef.current.add(threadId);
+    const timer = drainTimerByThreadRef.current[threadId];
+    if (timer) {
+      window.clearTimeout(timer);
+      delete drainTimerByThreadRef.current[threadId];
+    }
+    void aiWbCancelThread(threadId);
+  }, []);
+
+  const handleSendForThread = useCallback(
+    async (
+      threadId: string,
+      rawPrompt: string,
+      overrideAttachments?: AiContextAttachment[],
+      requeueTaskOnConnectFail?: QueuedWorkbenchTask
+    ) => {
+      const text = rawPrompt.trim();
+      const hasImages = Boolean(
+        overrideAttachments?.some(
+          (a) => a.kind === "image" && Boolean(a.base64Data)
+        )
+      );
+      if (!text && !hasImages) return;
+      if (!clientConnectedRef.current) {
+        onOpenCompanion();
+        return;
+      }
+
+      if (
+        sendingByThreadRef.current.has(threadId) ||
+        streamingByThreadRef.current[threadId]
+      ) {
+        if (!requeueTaskOnConnectFail) {
+          handleEnqueueTask(threadId, text);
+        } else {
+          updateThreadQueuedTasks(threadId, (prevTasks) => [
+            requeueTaskOnConnectFail,
+            ...(prevTasks ?? []).filter(
+              (t) => t.id !== requeueTaskOnConnectFail.id
+            ),
+          ]);
+        }
+        return;
+      }
+
+      const thread = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      const project = stateRef.current.projects.find(
+        (p) => p.id === thread.projectId
+      );
+      if (!project) return;
+
+      sendingByThreadRef.current.add(threadId);
+      manualStopByThreadRef.current.delete(threadId);
+      setErrorMsg(null);
+
+      const ok = await ensureConnected(thread, project);
+      if (!ok) {
+        sendingByThreadRef.current.delete(threadId);
+        if (requeueTaskOnConnectFail) {
+          dispatchedQueuedTaskIdsRef.current.delete(
+            requeueTaskOnConnectFail.id
+          );
+          updateThreadQueuedTasks(threadId, (prevTasks) => [
+            requeueTaskOnConnectFail,
+            ...(prevTasks ?? []).filter(
+              (t) => t.id !== requeueTaskOnConnectFail.id
+            ),
+          ]);
+        }
+        return;
+      }
+
+      const cwd = thread.worktree?.path ?? project.path;
+      const hydratedAttachments: AiContextAttachment[] = [];
+      const imageAttachments: AiContextAttachment[] = [];
+      for (const att of overrideAttachments ?? []) {
+        if (att.kind === "image") {
+          if (att.base64Data) imageAttachments.push(att);
+          continue;
+        }
+        if (att.kind === "file" && !att.content) {
+          try {
+            const content = await aiWbReadContextFile(
+              cwd,
+              att.relPath,
+              48 * 1024,
+              project.remote ?? null
+            );
+            hydratedAttachments.push({ ...att, content });
+          } catch {
+            hydratedAttachments.push(att);
+          }
+        } else {
+          hydratedAttachments.push(att);
+        }
+      }
+
+      const finalPrompt =
+        hydratedAttachments.length > 0 || imageAttachments.length > 0
+          ? buildWorkbenchPrompt(
+              text,
+              [...hydratedAttachments, ...imageAttachments],
+              ""
+            )
+          : text;
+      const turnImages: AcpTurnImage[] = imageAttachments
+        .filter((img) => Boolean(img.previewDataUrl || img.dataUrl))
+        .map((img) => ({
+          id: img.id,
+          name: img.label,
+          mimeType: img.mimeType ?? "image/png",
+          dataUrl: img.previewDataUrl || img.dataUrl || "",
+        }));
+      const imagesPayload: AiPromptImage[] = imageAttachments
+        .filter((img) => Boolean(img.base64Data))
+        .map((img) => ({
+          data: img.base64Data!,
+          mimeType: img.mimeType ?? "image/png",
+        }));
+
+      const now = Date.now();
+      const userTurn: AcpChatTurn = {
+        id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        role: "user",
+        content: text,
+        noteAttached:
+          hydratedAttachments.length > 0
+            ? hydratedAttachments.map((a) => a.label).join(" · ")
+            : null,
+        images: turnImages.length > 0 ? turnImages : undefined,
+      };
+      const assistantTurnId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
+      const assistantTurn: AcpChatTurn = {
+        id: assistantTurnId,
+        role: "assistant",
+        content: "",
+        thought: "",
+        toolCalls: [],
+      };
+      activeTurnIdByThreadRef.current[threadId] = assistantTurnId;
+
+      const latestThread =
+        stateRef.current.threads.find((t) => t.id === threadId) ?? thread;
+      const updatedThread: AiThread = {
+        ...latestThread,
+        title:
+          latestThread.turns.length === 0
+            ? text.slice(0, 32) || (turnImages.length > 0 ? "图片分析" : "新对话")
+            : latestThread.title,
+        turns: [...latestThread.turns, userTurn, assistantTurn],
+        queuedTasks: removeQueuedTaskById(
+          latestThread.queuedTasks,
+          requeueTaskOnConnectFail?.id
+        ),
+        updatedAt: Date.now(),
+      };
+
+      const nextState: AiWorkbenchPersistedState = {
+        ...stateRef.current,
+        threads: stateRef.current.threads.map((t) =>
+          t.id === updatedThread.id ? updatedThread : t
+        ),
+      };
+      stateRef.current = nextState;
+      setState(nextState);
+      setStreamingByThread((prev) => {
+        const next = { ...prev, [updatedThread.id]: true };
+        streamingByThreadRef.current = next;
+        return next;
+      });
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedThread),
+        activeThreadId: updatedThread.id,
+      }).catch(() => {});
+
+      let finishStopReason: string | null = null;
+      let finishError: string | null = null;
+      let hitHostBusyRace = false;
+      try {
+        const res = await aiWbSendPrompt(
+          updatedThread.id,
+          finalPrompt,
+          imagesPayload,
+          assistantTurnId
+        );
+        finishStopReason = res?.stop_reason ?? "end_turn";
+      } catch (e) {
+        const msg = String(e);
+        if (requeueTaskOnConnectFail && msg.includes("正在执行任务")) {
+          // Desktop already dispatched the next queued task in parallel -> sync cleanly
+          hitHostBusyRace = true;
+        } else {
+          finishError = msg;
+          setErrorMsg(`发送失败: ${msg}`);
+        }
+      } finally {
+        sendingByThreadRef.current.delete(threadId);
+        activeTurnIdByThreadRef.current[threadId] = null;
+        if (hitHostBusyRace) {
+          void hydrateFromHost();
+        } else {
+          setStreamingByThread((prev) => {
+            const next = { ...prev, [updatedThread.id]: false };
+            streamingByThreadRef.current = next;
+            return next;
+          });
+          // Persist completed assistant turn so desktop (even if closed to notes) & reloads keep full history
+          const finishedThread = stateRef.current.threads.find(
+            (t) => t.id === updatedThread.id
+          );
+          if (finishedThread) {
+            void aiWbPatchState({
+              upsertThread: compactThreadForPersistence(finishedThread),
+            }).catch(() => {});
+          }
+          drainQueuedTaskRef.current(threadId, {
+            stopReason: finishStopReason,
+            error: finishError,
+          });
+        }
+      }
+    },
+    [
+      ensureConnected,
+      handleEnqueueTask,
+      hydrateFromHost,
+      onOpenCompanion,
+      updateThreadQueuedTasks,
+    ]
+  );
+
+  const scheduleDrainQueuedTask = useCallback(
+    (
+      threadId: string,
+      opts?: {
+        stopReason?: string | null;
+        error?: string | null;
+        force?: boolean;
+        taskId?: string;
+      }
+    ) => {
+      const prevTimer = drainTimerByThreadRef.current[threadId];
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+      }
+
+      const runNow = async () => {
+        delete drainTimerByThreadRef.current[threadId];
+        const wasManuallyStopped = manualStopByThreadRef.current.has(threadId);
+        if (wasManuallyStopped) {
+          manualStopByThreadRef.current.delete(threadId);
+        }
+        if (
+          !clientConnectedRef.current ||
+          sendingByThreadRef.current.has(threadId) ||
+          streamingByThreadRef.current[threadId]
+        ) {
+          return;
+        }
+
+        let curThread = stateRef.current.threads.find((t) => t.id === threadId);
+        let rawQueued = curThread?.queuedTasks ?? [];
+        if (rawQueued.length === 0) return;
+
+        if (
+          !opts?.force &&
+          !shouldAutoContinueQueuedTasks(
+            opts?.stopReason,
+            opts?.error,
+            wasManuallyStopped
+          )
+        ) {
+          onShowToast(
+            `已暂停连续队列（剩余 ${rawQueued.length} 条任务，可点击「继续」恢复）`
+          );
+          return;
+        }
+
+        // For automatic continuation, double-check host state after giving desktop AiWorkbenchView priority
+        if (!opts?.force && curThread) {
+          try {
+            const [st, raw] = await Promise.all([
+              aiWbThreadStatus(threadId, curThread.provider),
+              aiWbLoadState(),
+            ]);
+            if (st.streaming || sendingByThreadRef.current.has(threadId)) {
+              setStreamingByThread((prev) => {
+                const next = { ...prev, [threadId]: true };
+                streamingByThreadRef.current = next;
+                return next;
+              });
+              return;
+            }
+            const parsed = parsePersistedWorkbenchState(raw);
+            const diskThread = parsed.threads.find((t) => t.id === threadId);
+            if (!diskThread) return;
+            rawQueued = diskThread.queuedTasks ?? [];
+            if (rawQueued.length === 0) {
+              // Desktop already popped the queue; sync local view
+              setState((prev) => {
+                const next = {
+                  ...prev,
+                  threads: prev.threads.map((t) =>
+                    t.id === threadId
+                      ? { ...t, queuedTasks: undefined }
+                      : t
+                  ),
+                };
+                stateRef.current = next;
+                return next;
+              });
+              return;
+            }
+            curThread = { ...curThread, queuedTasks: rawQueued };
+          } catch {
+            // Fall back to local queue if transient check fails
+          }
+        }
+
+        const queued = rawQueued.filter(
+          (t) => !dispatchedQueuedTaskIdsRef.current.has(t.id)
+        );
+        if (queued.length !== rawQueued.length) {
+          updateThreadQueuedTasks(threadId, () => queued);
+        }
+        if (queued.length === 0) return;
+
+        let picked: QueuedWorkbenchTask | null = null;
+        let rest: QueuedWorkbenchTask[] = [];
+        if (opts?.taskId) {
+          picked = queued.find((t) => t.id === opts.taskId) ?? null;
+          rest = queued.filter((t) => t.id !== opts.taskId);
+        } else {
+          const popped = dequeueTaskForThread(queued);
+          picked = popped.next;
+          rest = popped.rest;
+        }
+        if (!picked) return;
+
+        dispatchedQueuedTaskIdsRef.current.add(picked.id);
+        updateThreadQueuedTasks(threadId, () => rest);
+        void handleSendForThread(
+          threadId,
+          picked.prompt,
+          picked.attachments,
+          picked
+        );
+      };
+
+      if (opts?.force) {
+        void runNow();
+      } else {
+        // 450ms gives desktop AiWorkbenchView (90ms) priority when open while still auto-continuing if desktop is closed
+        drainTimerByThreadRef.current[threadId] = window.setTimeout(() => {
+          void runNow();
+        }, 450);
+      }
+    },
+    [handleSendForThread, onShowToast, updateThreadQueuedTasks]
+  );
+
+  drainQueuedTaskRef.current = scheduleDrainQueuedTask;
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(drainTimerByThreadRef.current)) {
+        window.clearTimeout(timer);
+      }
+      drainTimerByThreadRef.current = {};
+    };
+  }, []);
 
   const handleSend = useCallback(
     async (overridePrompt?: string) => {
@@ -286,65 +813,40 @@ export default function MobileRemoteWorkbench({
         onOpenCompanion();
         return;
       }
-
-      setErrorMsg(null);
-      const ok = await ensureConnected(activeThread, activeProject);
-      if (!ok) return;
-
       if (!overridePrompt) setInput("");
-      const now = Date.now();
-      const userTurn: AcpChatTurn = {
-        id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`,
-        role: "user",
-        content: text,
-      };
-      const assistantTurn: AcpChatTurn = {
-        id: `a_${now}_${Math.random().toString(36).slice(2, 7)}`,
-        role: "assistant",
-        content: "",
-        thought: "",
-        toolCalls: [],
-      };
-      const updatedThread: AiThread = {
-        ...activeThread,
-        title:
-          activeThread.turns.length === 0
-            ? text.slice(0, 32)
-            : activeThread.title,
-        turns: [...activeThread.turns, userTurn, assistantTurn],
-        updatedAt: Date.now(),
-      };
-
-      setState((prev) => ({
-        ...prev,
-        threads: prev.threads.map((t) =>
-          t.id === updatedThread.id ? updatedThread : t
-        ),
-      }));
-      setStreamingByThread((prev) => ({ ...prev, [updatedThread.id]: true }));
-      void aiWbPatchState({
-        upsertThread: updatedThread,
-        activeThreadId: updatedThread.id,
-      }).catch(() => {});
-
-      try {
-        await aiWbSendPrompt(updatedThread.id, text, [], assistantTurn.id);
-      } catch (e) {
-        setStreamingByThread((prev) => ({
-          ...prev,
-          [updatedThread.id]: false,
-        }));
-        setErrorMsg(`发送失败: ${String(e)}`);
+      if (
+        activeStreaming ||
+        sendingByThreadRef.current.has(activeThread.id)
+      ) {
+        handleEnqueueTask(activeThread.id, text);
+        return;
       }
+      await handleSendForThread(activeThread.id, text);
     },
     [
       input,
       activeThread,
       activeProject,
+      activeStreaming,
       clientStatus?.connected,
-      ensureConnected,
+      handleEnqueueTask,
+      handleSendForThread,
       onOpenCompanion,
     ]
+  );
+
+  const handleEditQueuedTask = useCallback(
+    (threadId: string, task: QueuedWorkbenchTask) => {
+      setInput((prev) =>
+        prev.trim()
+          ? `${prev.trimEnd()}\n\n${task.prompt}`
+          : task.prompt
+      );
+      updateThreadQueuedTasks(threadId, (prevTasks) =>
+        removeQueuedTaskById(prevTasks, task.id) ?? []
+      );
+    },
+    [updateThreadQueuedTasks]
   );
 
   const handleCreateNewThread = useCallback(
@@ -436,7 +938,7 @@ export default function MobileRemoteWorkbench({
           : "⚪ 离线";
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950 text-slate-100">
+    <div className="fixed inset-0 z-50 flex h-[100dvh] flex-col overflow-hidden bg-slate-950 text-slate-100">
       {/* Top Bar */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/95 px-2.5 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -517,7 +1019,7 @@ export default function MobileRemoteWorkbench({
         </div>
       ) : (
         <>
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <WorkbenchChatCanvas
               project={activeProject}
               thread={activeThread}
@@ -559,6 +1061,145 @@ export default function MobileRemoteWorkbench({
               }}
             />
           </div>
+
+          {/* Queued Follow-Up Tasks Panel (Mobile Continuous Task Queue) */}
+          {activeThread && activeQueuedTasks.length > 0 && (
+            <div className="shrink-0 border-t border-slate-800/90 bg-slate-950/90 px-3 py-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex min-w-0 items-center gap-1.5 text-sky-300">
+                  <ListOrdered className="h-3.5 w-3.5 shrink-0" />
+                  <span className="shrink-0 font-medium">
+                    连续任务队列 ({activeQueuedTasks.length})
+                  </span>
+                  <span className="truncate text-[10px] text-slate-500">
+                    {activeStreaming
+                      ? "完成后自动执行"
+                      : "已暂停，点击继续"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {!activeStreaming && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        scheduleDrainQueuedTask(activeThread.id, {
+                          force: true,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/25"
+                      title="立即继续执行队列中的下一条任务"
+                    >
+                      <Play className="h-2.5 w-2.5 fill-current" />
+                      <span>继续</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateThreadQueuedTasks(activeThread.id, () => [])
+                    }
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+                    title="清空全部待执行任务"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-28 space-y-1 overflow-y-auto pr-0.5">
+                {activeQueuedTasks.map((task, idx) => {
+                  const imgCount = task.attachments.filter(
+                    (a) => a.kind === "image"
+                  ).length;
+                  const refCount = task.attachments.length - imgCount;
+                  const summary =
+                    task.prompt.trim() ||
+                    (imgCount > 0
+                      ? `图片任务 (${imgCount} 张)`
+                      : "待执行任务");
+                  return (
+                    <div
+                      key={task.id}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/80 px-2 py-1 text-[11px] text-slate-200"
+                    >
+                      <span className="shrink-0 font-mono text-[10px] text-sky-400/90">
+                        #{idx + 1}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {summary}
+                      </span>
+                      {imgCount > 0 && (
+                        <span className="shrink-0 rounded bg-sky-500/15 px-1 text-[9.5px] text-sky-300">
+                          图×{imgCount}
+                        </span>
+                      )}
+                      {refCount > 0 && (
+                        <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9.5px] text-amber-300">
+                          引×{refCount}
+                        </span>
+                      )}
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {!activeStreaming && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              scheduleDrainQueuedTask(activeThread.id, {
+                                force: true,
+                                taskId: task.id,
+                              })
+                            }
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                            title="立即执行此任务"
+                          >
+                            <Play className="h-3 w-3" />
+                          </button>
+                        )}
+                        {idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateThreadQueuedTasks(
+                                activeThread.id,
+                                (prev) => moveQueuedTaskUp(prev, task.id)
+                              )
+                            }
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                            title="上移优先执行"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleEditQueuedTask(activeThread.id, task)
+                          }
+                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                          title="撤回输入框修改"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateThreadQueuedTasks(
+                              activeThread.id,
+                              (prev) =>
+                                removeQueuedTaskById(prev, task.id) ?? []
+                            )
+                          }
+                          className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                          title="移除此待执行任务"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Bottom Composer */}
           <div className="shrink-0 border-t border-slate-800/90 bg-slate-900/95 px-3 pb-[max(0.6rem,env(safe-area-inset-bottom))] pt-2">
@@ -644,21 +1285,35 @@ export default function MobileRemoteWorkbench({
                   }
                 }}
                 placeholder={
-                  activeProject
-                    ? `向电脑端「${activeProject.name}」发送指令…`
-                    : "请先选择电脑端项目…"
+                  activeStreaming
+                    ? "Agent 正在执行… 继续输入将加入连续任务队列"
+                    : activeProject
+                      ? `向电脑端「${activeProject.name}」发送指令…`
+                      : "请先选择电脑端项目…"
                 }
                 className="max-h-32 min-h-[42px] flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
               />
               {activeStreaming && activeThread ? (
-                <button
-                  type="button"
-                  onClick={() => void aiWbCancelThread(activeThread.id)}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-500"
-                  title="中断生成"
-                >
-                  <Square className="h-4 w-4" />
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {input.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSend()}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-600 text-white hover:bg-sky-500"
+                      title="加入连续任务队列，当前任务完成后自动执行"
+                    >
+                      <ListPlus className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleStopThread(activeThread.id)}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-500"
+                    title="中断生成"
+                  >
+                    <Square className="h-4 w-4" />
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -701,7 +1356,7 @@ export default function MobileRemoteWorkbench({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 space-y-3">
               {state.projects.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500">
                   电脑端 AI 工作台暂无项目，请先在电脑上添加一个项目目录。
@@ -749,8 +1404,13 @@ export default function MobileRemoteWorkbench({
                             }`}
                           >
                             <span className="truncate">{th.title}</span>
-                            <span className="ml-2 shrink-0 text-[10px] text-slate-500">
-                              {th.turns.length} 条
+                            <span className="ml-2 flex shrink-0 items-center gap-1.5 text-[10px] text-slate-500">
+                              {(th.queuedTasks?.length ?? 0) > 0 && (
+                                <span className="rounded bg-sky-500/15 px-1 text-[9.5px] text-sky-300">
+                                  队列 {th.queuedTasks!.length}
+                                </span>
+                              )}
+                              <span>{th.turns.length} 条</span>
                             </span>
                           </button>
                         ))}
@@ -790,7 +1450,7 @@ export default function MobileRemoteWorkbench({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 text-xs">
               {diffLoading ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-slate-400">
                   <Loader2 className="h-4 w-4 animate-spin" />
