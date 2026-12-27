@@ -618,6 +618,10 @@ export default function AiWorkbenchView({
           skipNextAutosaveRef.current = true;
           setState((prev) => ({
             ...prev,
+            prefs: {
+              ...prev.prefs,
+              defaultAutoApprove: parsed.prefs.defaultAutoApprove,
+            },
             projects: parsed.projects,
             threads: mergeThreadsPreservingLiveTurns(
               prev.threads,
@@ -626,6 +630,31 @@ export default function AiWorkbenchView({
               streamingIds
             ),
           }));
+          setRuntimeMap((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const t of parsed.threads) {
+              const cur = next[t.id];
+              if (!cur?.status) continue;
+              const desiredAuto = t.autoApprove ?? parsed.prefs.defaultAutoApprove;
+              const desiredMode = t.preferredModeId ?? cur.status.current_mode_id;
+              if (
+                cur.status.auto_approve !== desiredAuto ||
+                (desiredMode && cur.status.current_mode_id !== desiredMode)
+              ) {
+                changed = true;
+                next[t.id] = {
+                  ...cur,
+                  status: {
+                    ...cur.status,
+                    auto_approve: desiredAuto,
+                    current_mode_id: desiredMode ?? cur.status.current_mode_id,
+                  },
+                };
+              }
+            }
+            return changed ? next : prev;
+          });
           setFloatingChats(parsed.floatingChats ?? []);
         })
         .catch(() => {});
@@ -2069,7 +2098,7 @@ export default function AiWorkbenchView({
         areRemoteSshConfigsEqual(existing.remote, project.remote) &&
         existing.sandbox === thread.sandbox &&
         existing.provider === thread.provider &&
-        (effectiveAutoApprove || !existing.auto_approve)
+        existing.auto_approve === effectiveAutoApprove
       ) {
         return existing;
       }

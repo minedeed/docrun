@@ -1225,7 +1225,7 @@ function FloatingChatAppInner({
         areRemoteSshConfigsEqual(existing.remote, project.remote) &&
         existing.sandbox === thread.sandbox &&
         existing.provider === thread.provider &&
-        (effectiveAutoApprove || !existing.auto_approve)
+        existing.auto_approve === effectiveAutoApprove
       ) {
         return existing;
       }
@@ -1819,6 +1819,7 @@ function FloatingChatAppInner({
       }));
       void aiWbPatchState({
         upsertThread: compactThreadForPersistence(updatedThread),
+        defaultAutoApprove: isFullAuto,
       }).catch(() => {});
 
       const liveStatus = runtimeMap[tid]?.status;

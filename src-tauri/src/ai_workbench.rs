@@ -1797,6 +1797,8 @@ pub fn sanitize_worktree_slug(raw: &str) -> String {
 }
 
 /// Choose the safest non-reject approval option from an ACP `session/request_permission` payload.
+/// Prefers `allow_once` over `allow_always` so toggling auto-approve off later takes effect
+/// immediately on the next tool call without killing or restarting the live CLI process.
 pub fn pick_auto_approve_option_id(params: &serde_json::Value) -> Option<String> {
     let options = params.get("options")?.as_array()?;
     let extract = |o: &serde_json::Value| -> Option<(String, String)> {
@@ -1814,16 +1816,16 @@ pub fn pick_auto_approve_option_id(params: &serde_json::Value) -> Option<String>
     };
 
     let parsed: Vec<(String, String)> = options.iter().filter_map(extract).collect();
-    // 1) Prefer allow_always
+    // 1) Prefer allow_once so turning off auto-approve later immediately re-enables prompts
     if let Some((id, _)) = parsed
         .iter()
-        .find(|(id, kind)| kind == "allow_always" || id.to_ascii_lowercase().contains("allow_always"))
+        .find(|(id, kind)| kind == "allow_once" || id.to_ascii_lowercase().contains("allow_once"))
     {
         return Some(id.clone());
     }
-    // 2) Next prefer allow_once / any allow*
+    // 2) Next prefer allow_always / any allow*
     if let Some((id, _)) = parsed.iter().find(|(id, kind)| {
-        kind == "allow_once"
+        kind == "allow_always"
             || kind.starts_with("allow")
             || id.to_ascii_lowercase().starts_with("allow")
     }) {
@@ -3430,7 +3432,7 @@ impl AiWorkbenchManager {
         // Clean up any stale session for this thread
         self.disconnect_thread(&thread_id).await;
 
-        let mut spawned_skip_permissions = false;
+        let spawned_skip_permissions = false;
         let (bin_str, mut cmd): (String, Command) = if let Some(ref ssh) = norm_remote {
             let mut acp_flags = vec!["acp".to_string(), "--stdio".to_string()];
             let remote_override: Option<&str> = match provider {
@@ -3438,10 +3440,9 @@ impl AiWorkbenchManager {
                     if sandbox {
                         acp_flags.push("--sandbox".to_string());
                     }
-                    if auto_approve {
-                        acp_flags.push("--dangerously-skip-permissions".to_string());
-                        spawned_skip_permissions = true;
-                    }
+                    // Note: Do NOT pass `--dangerously-skip-permissions` at process spawn;
+                    // auto-approve is enforced dynamically at the ACP JSON-RPC layer so users
+                    // can switch between full-auto and manual/plan modes live without exiting CLI.
                     ssh.remote_agy_path.as_deref()
                 }
                 AgentProviderKind::CustomAcp => {
@@ -3502,10 +3503,8 @@ exec "$AGY_BIN" {flags_joined}"#
                     if sandbox {
                         a.push("--sandbox".to_string());
                     }
-                    if auto_approve {
-                        a.push("--dangerously-skip-permissions".to_string());
-                        spawned_skip_permissions = true;
-                    }
+                    // Auto-approve is managed dynamically at the ACP protocol layer so toggling
+                    // permission modes never terminates or restarts the live CLI process.
                     (bin, a)
                 }
                 AgentProviderKind::CustomAcp => {
@@ -4185,8 +4184,34 @@ exec "$AGY_BIN" {flags_joined}"#
             if let Ok(mut m) = sess.meta.lock() {
                 m.config_options = updated.clone();
                 if config_id == "mode" {
-                    m.current_mode_id = Some(value);
+                    m.current_mode_id = Some(value.clone());
                 }
+            }
+            let seq = next_workbench_event_seq();
+            let _ = sess.app.emit(
+                AI_WORKBENCH_EVENT_NAME,
+                &AiWorkbenchEvent {
+                    thread_id: thread_id.to_string(),
+                    seq,
+                    event: AcpEvent::ConfigOptionsUpdated {
+                        session_id: sid.clone(),
+                        config_options: updated.clone(),
+                    },
+                },
+            );
+            if config_id == "mode" {
+                let mode_seq = next_workbench_event_seq();
+                let _ = sess.app.emit(
+                    AI_WORKBENCH_EVENT_NAME,
+                    &AiWorkbenchEvent {
+                        thread_id: thread_id.to_string(),
+                        seq: mode_seq,
+                        event: AcpEvent::ModeUpdated {
+                            session_id: sid,
+                            mode_id: value,
+                        },
+                    },
+                );
             }
         }
         Ok(updated)
@@ -4217,6 +4242,18 @@ exec "$AGY_BIN" {flags_joined}"#
                 }
             }
         }
+        let seq = next_workbench_event_seq();
+        let _ = sess.app.emit(
+            AI_WORKBENCH_EVENT_NAME,
+            &AiWorkbenchEvent {
+                thread_id: thread_id.to_string(),
+                seq,
+                event: AcpEvent::ModeUpdated {
+                    session_id: sid,
+                    mode_id,
+                },
+            },
+        );
         Ok(true)
     }
 
@@ -4340,18 +4377,18 @@ mod tests {
         });
         assert_eq!(
             pick_auto_approve_option_id(&both).as_deref(),
-            Some("allow_always")
+            Some("allow_once")
         );
 
-        let only_once = serde_json::json!({
+        let only_always = serde_json::json!({
             "options": [
                 { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" },
-                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" }
             ]
         });
         assert_eq!(
-            pick_auto_approve_option_id(&only_once).as_deref(),
-            Some("allow_once")
+            pick_auto_approve_option_id(&only_always).as_deref(),
+            Some("allow_always")
         );
 
         let only_reject = serde_json::json!({

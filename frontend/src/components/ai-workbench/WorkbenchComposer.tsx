@@ -80,6 +80,7 @@ interface WorkbenchComposerProps {
   onToggleSandbox: () => void;
   onSelectPermissionMode: (modeValue: string) => void;
   onChangeConfigOption: (configId: string, value: string) => void;
+  mobileMode?: boolean;
 }
 
 const MAX_IMAGE_ATTACHMENTS = 8;
@@ -237,6 +238,7 @@ export default function WorkbenchComposer({
   onToggleSandbox,
   onSelectPermissionMode,
   onChangeConfigOption,
+  mobileMode = false,
 }: WorkbenchComposerProps) {
   const [input, setInput] = useState("");
   const [caretPos, setCaretPos] = useState(0);
@@ -690,10 +692,20 @@ export default function WorkbenchComposer({
   const usageText = formatUsageSummary(usage);
 
   return (
-    <div className="relative mx-auto w-full max-w-4xl px-4 pb-4 pt-2">
+    <div
+      className={`relative mx-auto w-full max-w-4xl ${
+        mobileMode
+          ? "px-2.5 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+          : "px-4 pb-4 pt-2"
+      }`}
+    >
       {/* @Mention Popover */}
       {trigger?.type === "mention" && (
-        <div className="docrun-popover absolute bottom-full left-4 right-4 z-30 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur">
+        <div
+          className={`docrun-popover absolute bottom-full z-30 mb-1.5 max-h-64 overflow-y-auto overscroll-contain rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur ${
+            mobileMode ? "left-2.5 right-2.5" : "left-4 right-4"
+          }`}
+        >
           <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium text-slate-400">
             <span>
               {isVaultOnlyQuery
@@ -742,7 +754,11 @@ export default function WorkbenchComposer({
 
       {/* /Slash Command Popover */}
       {trigger?.type === "slash" && slashItems.length > 0 && (
-        <div className="docrun-popover absolute bottom-full left-4 right-4 z-30 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur">
+        <div
+          className={`docrun-popover absolute bottom-full z-30 mb-1.5 max-h-64 overflow-y-auto overscroll-contain rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur ${
+            mobileMode ? "left-2.5 right-2.5" : "left-4 right-4"
+          }`}
+        >
           <div className="px-2 py-1 text-[10px] font-medium text-slate-400">
             快捷指令
           </div>
@@ -1062,10 +1078,16 @@ export default function WorkbenchComposer({
             onKeyDown={handleKeyDown}
             placeholder={
               !cwd
-                ? "请先在左侧添加一个本地项目目录…"
+                ? mobileMode
+                  ? "请先选择电脑端项目…"
+                  : "请先在左侧添加一个本地项目目录…"
                 : streaming && onQueueTask
-                  ? "Agent 正在执行… 继续输入下一条任务将自动加入连续队列（Enter 排队，Shift+Enter 换行）"
-                  : "给 Agent 下达任务… 输入 @ 引用文件、@笔记 引用笔记、Ctrl+V 粘贴图片，/ 查看指令（Enter 发送，Shift+Enter 换行）"
+                  ? mobileMode
+                    ? "Agent 正在执行… 继续输入将加入连续任务队列"
+                    : "Agent 正在执行… 继续输入下一条任务将自动加入连续队列（Enter 排队，Shift+Enter 换行）"
+                  : mobileMode
+                    ? "给电脑端 Agent 下达任务… 输入 @ 引用文件/笔记，点图标选图，/ 查看指令"
+                    : "给 Agent 下达任务… 输入 @ 引用文件、@笔记 引用笔记、Ctrl+V 粘贴图片，/ 查看指令（Enter 发送，Shift+Enter 换行）"
             }
             className="w-full resize-none bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
           />

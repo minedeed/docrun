@@ -6119,6 +6119,9 @@ export default function App() {
           <MobileRemoteWorkbench
             visible={remoteWorkbenchOpen}
             clientStatus={remoteClientStatus}
+            vaultNotes={allNotes}
+            activeNotePath={activeNotePath}
+            activeNoteMarkdown={editorFlushRef.current?.() ?? markdown}
             onExit={() => setRemoteWorkbenchOpen(false)}
             onOpenCompanion={() => setCompanionOpen(true)}
             onInsertToNote={(md) => {

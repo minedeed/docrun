@@ -429,10 +429,10 @@ export async function aiWbCreateWorktree(opts: {
   branchHint?: string;
   remote?: RemoteSshConfig | null;
 }): Promise<WorktreeCreateResult> {
-  if (!isAiWorkbenchDesktopSupported()) {
-    throw new Error("Git Worktree 隔离仅支持桌面端");
+  if (!isAiWorkbenchAvailable()) {
+    throw new Error("Git Worktree 隔离需要桌面端或已联机主机");
   }
-  return invoke<WorktreeCreateResult>("ai_wb_create_worktree", {
+  return callAiWb<WorktreeCreateResult>("ai_wb_create_worktree", {
     repoPath: opts.repoPath,
     threadId: opts.threadId,
     branchHint: opts.branchHint?.trim() ? opts.branchHint.trim() : null,
@@ -447,8 +447,8 @@ export async function aiWbRemoveWorktree(opts: {
   branchName?: string | null;
   remote?: RemoteSshConfig | null;
 }): Promise<boolean> {
-  if (!isAiWorkbenchDesktopSupported()) return false;
-  return invoke<boolean>("ai_wb_remove_worktree", {
+  if (!isAiWorkbenchAvailable()) return false;
+  return callAiWb<boolean>("ai_wb_remove_worktree", {
     repoPath: opts.repoPath,
     worktreePath: opts.worktreePath,
     deleteBranch: opts.deleteBranch ?? false,
@@ -465,10 +465,10 @@ export async function aiWbMergeWorktree(opts: {
   cleanupWorktree?: boolean;
   remote?: RemoteSshConfig | null;
 }): Promise<WorktreeMergeResult> {
-  if (!isAiWorkbenchDesktopSupported()) {
-    throw new Error("Git Worktree 合并仅支持桌面端");
+  if (!isAiWorkbenchAvailable()) {
+    throw new Error("Git Worktree 合并需要桌面端或已联机主机");
   }
-  return invoke<WorktreeMergeResult>("ai_wb_merge_worktree", {
+  return callAiWb<WorktreeMergeResult>("ai_wb_merge_worktree", {
     repoPath: opts.repoPath,
     worktreePath: opts.worktreePath,
     branchName: opts.branchName,
@@ -580,8 +580,10 @@ export async function aiWbSaveState(jsonPayload: string): Promise<void> {
 
 export interface AiWorkbenchStatePatch {
   upsertThread?: unknown;
+  deleteThreadId?: string;
   floatingChats?: unknown;
   activeThreadId?: string;
+  defaultAutoApprove?: boolean;
   projectIdForMemories?: string;
   memories?: unknown;
 }

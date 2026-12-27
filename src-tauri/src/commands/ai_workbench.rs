@@ -678,8 +678,10 @@ pub(crate) fn floating_window_label(win_id: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct AiWorkbenchStatePatch {
     pub upsert_thread: Option<serde_json::Value>,
+    pub delete_thread_id: Option<String>,
     pub floating_chats: Option<serde_json::Value>,
     pub active_thread_id: Option<String>,
+    pub default_auto_approve: Option<bool>,
     pub project_id_for_memories: Option<String>,
     pub memories: Option<serde_json::Value>,
 }
@@ -875,6 +877,29 @@ pub(crate) async fn ai_wb_patch_state_inner(
                                 arr.push(thread_val);
                             }
                         }
+                    }
+                }
+                if let Some(delete_tid) = patch.delete_thread_id {
+                    if let Some(threads) = obj.get_mut("threads").and_then(|v| v.as_array_mut()) {
+                        threads.retain(|item| {
+                            item.get("id").and_then(|v| v.as_str()) != Some(delete_tid.as_str())
+                        });
+                    }
+                    if obj.get("activeThreadId").and_then(|v| v.as_str())
+                        == Some(delete_tid.as_str())
+                    {
+                        obj.insert("activeThreadId".to_string(), serde_json::Value::Null);
+                    }
+                }
+                if let Some(default_auto) = patch.default_auto_approve {
+                    let prefs = obj
+                        .entry("prefs")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(prefs_obj) = prefs.as_object_mut() {
+                        prefs_obj.insert(
+                            "defaultAutoApprove".to_string(),
+                            serde_json::Value::Bool(default_auto),
+                        );
                     }
                 }
                 if let Some(floats) = patch.floating_chats {

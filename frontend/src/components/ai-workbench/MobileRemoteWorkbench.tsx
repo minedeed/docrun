@@ -1,29 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  ArrowUp,
+  Check,
   ChevronDown,
+  ChevronRight,
   FileDiff,
+  Folder,
   FolderGit2,
-  ListOrdered,
-  ListPlus,
+  FolderOpen,
+  GitBranch,
   Loader2,
   MessageSquarePlus,
   Pencil,
-  Play,
+  Pin,
   RefreshCw,
-  Send,
-  ShieldCheck,
-  Square,
+  Server,
+  ShieldAlert,
+  Trash2,
   Wifi,
   X,
 } from "lucide-react";
 import {
   aiWbCancelThread,
+  aiWbCliQuota,
   aiWbConnectThread,
+  aiWbCreateWorktree,
   aiWbDisconnectThread,
-  aiWbGitChanges,
-  aiWbGitFileDiff,
   aiWbLoadState,
   aiWbPatchState,
   aiWbReadContextFile,
@@ -31,43 +33,76 @@ import {
   aiWbSendPrompt,
   aiWbSetAutoApprove,
   aiWbSetConfigOption,
+  aiWbSetMode,
   aiWbThreadStatus,
   onAiWorkbenchEvent,
   onAiWorkbenchStateChanged,
+  readVaultNote,
   type AiPromptImage,
-  type GitChangesSnapshot,
+  type CliQuotaSnapshot,
   type RemoteClientStatus,
+  type RemoteSshConfig,
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import {
   applyAcpEventToTurns,
   mapPendingPermissionSnapshots,
+  reconcileActiveTurnSnapshot,
   resolveStreamingTargetTurnId,
   type AcpChatTurn,
   type AcpPendingPermission,
+  type AcpToolCallState,
   type AcpTurnImage,
 } from "../../lib/acpHelpers";
 import {
+  areRemoteSshConfigsEqual,
+  buildRemoteSshKey,
+  buildSessionContinuityPreamble,
   buildWorkbenchPrompt,
   compactThreadForPersistence,
   dequeueTaskForThread,
   enqueueTaskForThread,
+  formatProjectLocation,
+  formatRemoteSshLabel,
+  FULL_AUTO_MODE_VALUE,
   mergeThreadsPreservingLiveTurns,
   moveQueuedTaskUp,
   parsePersistedWorkbenchState,
   removeQueuedTaskById,
   shouldAutoContinueQueuedTasks,
+  WORKBENCH_MODE_LABELS,
   type AiContextAttachment,
+  type AiFolder,
+  type AiMemoryItem,
   type AiProject,
   type AiThread,
   type AiWorkbenchPersistedState,
   type QueuedWorkbenchTask,
+  type WorkbenchSlashCommand,
 } from "../../lib/aiWorkbenchHelpers";
 import WorkbenchChatCanvas from "./WorkbenchChatCanvas";
+import WorkbenchComposer, { type VaultNoteRef } from "./WorkbenchComposer";
+import WorkbenchInspector from "./WorkbenchInspector";
+
+const EMPTY_MEMORIES: AiMemoryItem[] = [];
+const EMPTY_ATTACHMENTS: AiContextAttachment[] = [];
+
+function makeId(prefix: string): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `${prefix}_${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 interface MobileRemoteWorkbenchProps {
   visible: boolean;
   clientStatus: RemoteClientStatus | null;
+  vaultNotes: VaultNoteRef[];
+  activeNotePath: string | null;
+  activeNoteMarkdown: string;
   onExit: () => void;
   onOpenCompanion: () => void;
   onInsertToNote: (markdown: string) => void;
@@ -78,6 +113,9 @@ interface MobileRemoteWorkbenchProps {
 export default function MobileRemoteWorkbench({
   visible,
   clientStatus,
+  vaultNotes,
+  activeNotePath,
+  activeNoteMarkdown,
   onExit,
   onOpenCompanion,
   onInsertToNote,
@@ -99,16 +137,29 @@ export default function MobileRemoteWorkbench({
   const [permsByThread, setPermsByThread] = useState<
     Record<string, AcpPendingPermission[]>
   >({});
+  const [attachmentsByThread, setAttachmentsByThread] = useState<
+    Record<string, AiContextAttachment[]>
+  >({});
+  const [cliQuotaByKey, setCliQuotaByKey] = useState<
+    Record<string, CliQuotaSnapshot>
+  >({});
+  const [cliQuotaLoadingKey, setCliQuotaLoadingKey] = useState<string | null>(
+    null
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [input, setInput] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
 
-  // Mobile Diff drawer state
-  const [diffOpen, setDiffOpen] = useState(false);
-  const [gitChanges, setGitChanges] = useState<GitChangesSnapshot | null>(null);
-  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
-  const [selectedDiffText, setSelectedDiffText] = useState<string>("");
-  const [diffLoading, setDiffLoading] = useState(false);
+  // Picker drawer folder collapse + inline thread rename/delete state
+  const [collapsedFolders, setCollapsedFolders] = useState<
+    Record<string, boolean>
+  >({});
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState<
+    string | null
+  >(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -116,14 +167,21 @@ export default function MobileRemoteWorkbench({
   statusMapRef.current = statusMap;
   const streamingByThreadRef = useRef(streamingByThread);
   streamingByThreadRef.current = streamingByThread;
+  const attachmentsByThreadRef = useRef(attachmentsByThread);
+  attachmentsByThreadRef.current = attachmentsByThread;
   const clientConnectedRef = useRef(Boolean(clientStatus?.connected));
   clientConnectedRef.current = Boolean(clientStatus?.connected);
 
   const sendingByThreadRef = useRef<Set<string>>(new Set());
   const activeTurnIdByThreadRef = useRef<Record<string, string | null>>({});
+  const hydratedCliSessionsRef = useRef<Set<string>>(new Set());
+  const manuallyDisconnectedRef = useRef<Set<string>>(new Set());
+  const autoConnectAttemptedRef = useRef<Set<string>>(new Set());
   const manualStopByThreadRef = useRef<Set<string>>(new Set());
   const drainTimerByThreadRef = useRef<Record<string, number>>({});
   const dispatchedQueuedTaskIdsRef = useRef<Set<string>>(new Set());
+  const lastQuotaFetchAtRef = useRef<Record<string, number>>({});
+  const quotaInFlightRef = useRef<Set<string>>(new Set());
   const drainQueuedTaskRef = useRef<
     (
       threadId: string,
@@ -158,7 +216,49 @@ export default function MobileRemoteWorkbench({
     ? Boolean(streamingByThread[activeThread.id])
     : false;
   const activePerms = activeThread ? permsByThread[activeThread.id] ?? [] : [];
-  const activeQueuedTasks = activeThread?.queuedTasks ?? [];
+  const activeCwd = activeThread?.worktree?.path ?? activeProject?.path ?? null;
+  const activeAttachments = activeThread
+    ? attachmentsByThread[activeThread.id] ?? EMPTY_ATTACHMENTS
+    : EMPTY_ATTACHMENTS;
+  const activeRemoteKey = buildRemoteSshKey(activeProject?.remote ?? null);
+
+  const activeToolCalls = useMemo<AcpToolCallState[]>(() => {
+    if (!activeThread) return [];
+    const list: AcpToolCallState[] = [];
+    for (const turn of activeThread.turns) {
+      if (turn.toolCalls?.length) {
+        list.push(...turn.toolCalls);
+      }
+    }
+    return list;
+  }, [activeThread]);
+
+  const refreshCliQuota = useCallback(
+    async (remote?: RemoteSshConfig | null, force = false) => {
+      if (!clientConnectedRef.current) return;
+      const key = buildRemoteSshKey(remote);
+      const now = Date.now();
+      const last = lastQuotaFetchAtRef.current[key] ?? 0;
+      if (!force && now - last < 45_000) return;
+      if (quotaInFlightRef.current.has(key)) return;
+      quotaInFlightRef.current.add(key);
+      setCliQuotaLoadingKey(key);
+      try {
+        const snap = await aiWbCliQuota(
+          stateRef.current.prefs.customAcpBinary,
+          remote ?? null
+        );
+        lastQuotaFetchAtRef.current[key] = Date.now();
+        setCliQuotaByKey((prev) => ({ ...prev, [key]: snap }));
+      } catch {
+        // Keep previous snapshot silently on transient remote link error
+      } finally {
+        quotaInFlightRef.current.delete(key);
+        setCliQuotaLoadingKey((cur) => (cur === key ? null : cur));
+      }
+    },
+    []
+  );
 
   const hydrateFromHost = useCallback(async () => {
     if (!clientConnectedRef.current) return;
@@ -189,6 +289,32 @@ export default function MobileRemoteWorkbench({
         stateRef.current = next;
         return next;
       });
+      setStatusMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const t of parsed.threads) {
+          const cur = next[t.id];
+          if (!cur) continue;
+          const desiredAuto = t.autoApprove ?? parsed.prefs.defaultAutoApprove;
+          const desiredMode = t.preferredModeId ?? cur.current_mode_id;
+          if (
+            cur.auto_approve !== desiredAuto ||
+            (desiredMode && cur.current_mode_id !== desiredMode)
+          ) {
+            changed = true;
+            next[t.id] = {
+              ...cur,
+              auto_approve: desiredAuto,
+              current_mode_id: desiredMode ?? cur.current_mode_id,
+            };
+          }
+        }
+        if (changed) {
+          statusMapRef.current = next;
+          return next;
+        }
+        return prev;
+      });
       setActiveThreadId((prev) => {
         if (prev && parsed.threads.some((t) => t.id === prev)) return prev;
         return parsed.activeThreadId ?? parsed.threads[0]?.id ?? null;
@@ -205,32 +331,81 @@ export default function MobileRemoteWorkbench({
     void hydrateFromHost();
   }, [visible, clientStatus?.connected, hydrateFromHost]);
 
-  // Query live status of currently viewed thread
-  const refreshThreadStatus = useCallback(async (thread: AiThread | null) => {
-    if (!thread || !clientStatus?.connected) return;
-    try {
-      const st = await aiWbThreadStatus(thread.id, thread.provider);
-      setStatusMap((prev) => ({ ...prev, [thread.id]: st }));
-      setStreamingByThread((prev) => ({
-        ...prev,
-        [thread.id]: Boolean(st.streaming),
-      }));
-      const pendingList = st.pending_permissions ?? [];
-      if (pendingList.length > 0) {
-        setPermsByThread((prev) => ({
-          ...prev,
-          [thread.id]: mapPendingPermissionSnapshots(pendingList),
-        }));
-      }
-    } catch {
-      // ignore transient error
-    }
-  }, [clientStatus?.connected]);
-
   useEffect(() => {
-    if (!visible || !activeThread || !clientStatus?.connected) return;
-    void refreshThreadStatus(activeThread);
-  }, [visible, activeThread?.id, clientStatus?.connected, refreshThreadStatus]);
+    if (!visible || !clientStatus?.connected) return;
+    void refreshCliQuota(activeProject?.remote ?? null, false);
+  }, [
+    visible,
+    clientStatus?.connected,
+    activeRemoteKey,
+    activeProject?.remote,
+    refreshCliQuota,
+  ]);
+
+  // Apply live status snapshot including active_turn reconciliation & pending permissions
+  const applyLiveThreadStatus = useCallback(
+    (tid: string, st: WorkbenchThreadStatus) => {
+      setStatusMap((prev) => {
+        const next = { ...prev, [tid]: st };
+        statusMapRef.current = next;
+        return next;
+      });
+      const effectiveStreaming =
+        Boolean(st.streaming) ||
+        Boolean(st.active_turn?.streaming) ||
+        sendingByThreadRef.current.has(tid);
+      setStreamingByThread((prev) => {
+        const next = { ...prev, [tid]: effectiveStreaming };
+        streamingByThreadRef.current = next;
+        return next;
+      });
+      setPermsByThread((prev) => ({
+        ...prev,
+        [tid]: mapPendingPermissionSnapshots(st.pending_permissions),
+      }));
+
+      const snap = st.active_turn;
+      if (snap && (snap.streaming || snap.content || snap.thought || snap.tool_calls.length > 0)) {
+        if (snap.streaming && snap.turn_id) {
+          activeTurnIdByThreadRef.current[tid] = snap.turn_id;
+        }
+        setState((prev) => {
+          const idx = prev.threads.findIndex((t) => t.id === tid);
+          if (idx === -1) return prev;
+          const target = prev.threads[idx];
+          const reconciled = reconcileActiveTurnSnapshot(target.turns, snap);
+          if (reconciled === target.turns) return prev;
+          const nextThreads = [...prev.threads];
+          nextThreads[idx] = {
+            ...target,
+            turns: reconciled,
+            updatedAt: Date.now(),
+          };
+          const nextState = { ...prev, threads: nextThreads };
+          stateRef.current = nextState;
+          return nextState;
+        });
+      } else if (!effectiveStreaming) {
+        activeTurnIdByThreadRef.current[tid] = null;
+      }
+    },
+    []
+  );
+
+  // Query live status of currently viewed thread
+  const refreshThreadStatus = useCallback(
+    async (thread: AiThread | null): Promise<WorkbenchThreadStatus | null> => {
+      if (!thread || !clientConnectedRef.current) return null;
+      try {
+        const st = await aiWbThreadStatus(thread.id, thread.provider);
+        applyLiveThreadStatus(thread.id, st);
+        return st;
+      } catch {
+        return null;
+      }
+    },
+    [applyLiveThreadStatus]
+  );
 
   // Subscribe to host AI Workbench streaming events & state updates
   useEffect(() => {
@@ -262,32 +437,93 @@ export default function MobileRemoteWorkbench({
           streamingByThreadRef.current = next;
           return next;
         });
+        setDiffRefreshNonce((n) => n + 1);
+        const finishedThread = stateRef.current.threads.find(
+          (t) => t.id === tid
+        );
+        const finishedProj = finishedThread
+          ? stateRef.current.projects.find(
+              (p) => p.id === finishedThread.projectId
+            )
+          : undefined;
+        void refreshCliQuota(finishedProj?.remote ?? null, true);
         if (!sendingByThreadRef.current.has(tid)) {
           drainQueuedTaskRef.current(tid, {
             stopReason: ev.stop_reason,
             error: ev.error ?? null,
           });
         }
-      } else if (ev.kind === "status_changed" && !ev.connected) {
-        const pendingTimer = drainTimerByThreadRef.current[tid];
-        if (pendingTimer) {
-          window.clearTimeout(pendingTimer);
-          delete drainTimerByThreadRef.current[tid];
+      } else if (ev.kind === "status_changed") {
+        if (!ev.connected) {
+          const pendingTimer = drainTimerByThreadRef.current[tid];
+          if (pendingTimer) {
+            window.clearTimeout(pendingTimer);
+            delete drainTimerByThreadRef.current[tid];
+          }
+          activeTurnIdByThreadRef.current[tid] = null;
+          setStreamingByThread((prev) => {
+            const next = { ...prev, [tid]: false };
+            streamingByThreadRef.current = next;
+            return next;
+          });
         }
-        activeTurnIdByThreadRef.current[tid] = null;
-        setStreamingByThread((prev) => {
-          const next = { ...prev, [tid]: false };
-          streamingByThreadRef.current = next;
+        setStatusMap((prev) => {
+          const cur = prev[tid];
+          if (!cur) return prev;
+          const next = {
+            ...prev,
+            [tid]: {
+              ...cur,
+              connected: ev.connected,
+              streaming: ev.connected ? cur.streaming : false,
+            },
+          };
+          statusMapRef.current = next;
           return next;
         });
+        if (!ev.connected && ev.reason && activeThread?.id === tid) {
+          setErrorMsg(`CLI 会话已断开：${ev.reason}`);
+        }
       } else if (ev.kind === "config_options_updated") {
         setStatusMap((prev) => {
           const cur = prev[tid];
           if (!cur) return prev;
-          return {
+          const next = {
             ...prev,
             [tid]: { ...cur, config_options: ev.config_options },
           };
+          statusMapRef.current = next;
+          return next;
+        });
+      } else if (ev.kind === "mode_updated") {
+        setStatusMap((prev) => {
+          const cur = prev[tid];
+          if (!cur) return prev;
+          const next = {
+            ...prev,
+            [tid]: {
+              ...cur,
+              current_mode_id: ev.mode_id,
+              config_options: cur.config_options.map((c) =>
+                c.category === "mode" || c.id === "mode"
+                  ? { ...c, current_value: ev.mode_id }
+                  : c
+              ),
+            },
+          };
+          statusMapRef.current = next;
+          return next;
+        });
+      } else if (ev.kind === "usage_update") {
+        setState((prev) => {
+          const next = {
+            ...prev,
+            threads: prev.threads.map((t) =>
+              t.id === tid ? { ...t, usage: ev.usage } : t
+            ),
+          };
+          stateRef.current = next;
+          return next;
         });
       }
 
@@ -315,7 +551,9 @@ export default function MobileRemoteWorkbench({
       } else if (ev.kind === "permission_resolved") {
         setPermsByThread((prev) => ({
           ...prev,
-          [tid]: (prev[tid] ?? []).filter((p) => p.requestId !== ev.request_id),
+          [tid]: (prev[tid] ?? []).filter(
+            (p) => p.requestId !== ev.request_id
+          ),
         }));
       }
 
@@ -349,39 +587,109 @@ export default function MobileRemoteWorkbench({
       mounted = false;
       for (const u of unsubs) u();
     };
-  }, [visible, hydrateFromHost]);
+  }, [visible, activeThread?.id, hydrateFromHost, refreshCliQuota]);
 
   const ensureConnected = useCallback(
-    async (thread: AiThread, proj: AiProject): Promise<boolean> => {
+    async (
+      thread: AiThread,
+      proj: AiProject
+    ): Promise<WorkbenchThreadStatus | null> => {
+      const cwd = thread.worktree?.path ?? proj.path;
+      const effectiveAutoApprove =
+        thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove;
       const cur = statusMapRef.current[thread.id];
-      if (cur?.connected) return true;
+      if (
+        cur?.connected &&
+        cur.cwd === cwd &&
+        areRemoteSshConfigsEqual(cur.remote, proj.remote) &&
+        cur.sandbox === thread.sandbox &&
+        cur.provider === thread.provider &&
+        cur.auto_approve === effectiveAutoApprove
+      ) {
+        return cur;
+      }
       setConnecting(true);
       setErrorMsg(null);
       try {
-        const st = await aiWbConnectThread({
+        let st = await aiWbConnectThread({
           threadId: thread.id,
           provider: thread.provider,
-          cwd: thread.worktree?.path ?? proj.path,
+          cwd,
           customBinary: stateRef.current.prefs.customAcpBinary,
           sandbox: thread.sandbox,
-          autoApprove: thread.autoApprove,
+          autoApprove: effectiveAutoApprove,
           remote: proj.remote ?? null,
         });
-        setStatusMap((prev) => {
-          const next = { ...prev, [thread.id]: st };
-          statusMapRef.current = next;
-          return next;
-        });
-        return st.connected;
+        if (
+          !effectiveAutoApprove &&
+          thread.preferredModeId &&
+          thread.preferredModeId !== "default" &&
+          thread.preferredModeId !== st.current_mode_id
+        ) {
+          const modeCfg = st.config_options.find(
+            (c) => c.category === "mode" || c.id === "mode"
+          );
+          try {
+            if (modeCfg) {
+              const updatedOpts = await aiWbSetConfigOption(
+                thread.id,
+                modeCfg.id,
+                thread.preferredModeId
+              );
+              if (updatedOpts.length > 0) {
+                st = {
+                  ...st,
+                  config_options: updatedOpts,
+                  current_mode_id: thread.preferredModeId,
+                };
+              }
+            } else {
+              await aiWbSetMode(thread.id, thread.preferredModeId);
+              st = { ...st, current_mode_id: thread.preferredModeId };
+            }
+          } catch {
+            // Keep connected session even if mode option isn't supported
+          }
+        }
+        applyLiveThreadStatus(thread.id, st);
+        return st;
       } catch (e) {
         setErrorMsg(`连接电脑端 CLI 失败: ${String(e)}`);
-        return false;
+        return null;
       } finally {
         setConnecting(false);
       }
     },
-    []
+    [applyLiveThreadStatus]
   );
+
+  // Query live status of currently viewed thread, and auto-connect once if idle (matching Desktop UX)
+  useEffect(() => {
+    if (!visible || !activeThread || !clientStatus?.connected) return;
+    let cancelled = false;
+    void refreshThreadStatus(activeThread).then((st) => {
+      if (cancelled || !st || st.connected) return;
+      if (manuallyDisconnectedRef.current.has(activeThread.id)) return;
+      const proj = stateRef.current.projects.find(
+        (p) => p.id === activeThread.projectId
+      );
+      if (!proj) return;
+      const cwd = activeThread.worktree?.path ?? proj.path;
+      const attemptKey = `${activeThread.id}|${cwd}|${activeThread.sandbox ? 1 : 0}|${activeThread.provider}`;
+      if (autoConnectAttemptedRef.current.has(attemptKey)) return;
+      autoConnectAttemptedRef.current.add(attemptKey);
+      void ensureConnected(activeThread, proj);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    visible,
+    activeThread?.id,
+    clientStatus?.connected,
+    refreshThreadStatus,
+    ensureConnected,
+  ]);
 
   const updateThreadQueuedTasks = useCallback(
     (
@@ -416,13 +724,17 @@ export default function MobileRemoteWorkbench({
   const handleEnqueueTask = useCallback(
     (threadId: string, rawPrompt: string) => {
       const trimmed = rawPrompt.trim();
-      if (!trimmed) return;
+      const pendingAttachments = attachmentsByThreadRef.current[threadId] ?? [];
+      if (!trimmed && pendingAttachments.length === 0) return;
       const task: QueuedWorkbenchTask = {
-        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        id: makeId("q"),
         prompt: trimmed,
-        attachments: [],
+        attachments: pendingAttachments.map((a) => ({ ...a })),
         createdAt: Date.now(),
       };
+      if (pendingAttachments.length > 0) {
+        setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+      }
       updateThreadQueuedTasks(threadId, (prevTasks) =>
         enqueueTaskForThread(prevTasks, task)
       );
@@ -449,8 +761,10 @@ export default function MobileRemoteWorkbench({
       requeueTaskOnConnectFail?: QueuedWorkbenchTask
     ) => {
       const text = rawPrompt.trim();
+      const rawAttachments =
+        overrideAttachments ?? attachmentsByThreadRef.current[threadId] ?? [];
       const hasImages = Boolean(
-        overrideAttachments?.some(
+        rawAttachments.some(
           (a) => a.kind === "image" && Boolean(a.base64Data)
         )
       );
@@ -488,8 +802,8 @@ export default function MobileRemoteWorkbench({
       manualStopByThreadRef.current.delete(threadId);
       setErrorMsg(null);
 
-      const ok = await ensureConnected(thread, project);
-      if (!ok) {
+      const st = await ensureConnected(thread, project);
+      if (!st?.connected) {
         sendingByThreadRef.current.delete(threadId);
         if (requeueTaskOnConnectFail) {
           dispatchedQueuedTaskIdsRef.current.delete(
@@ -508,12 +822,23 @@ export default function MobileRemoteWorkbench({
       const cwd = thread.worktree?.path ?? project.path;
       const hydratedAttachments: AiContextAttachment[] = [];
       const imageAttachments: AiContextAttachment[] = [];
-      for (const att of overrideAttachments ?? []) {
+      for (const att of rawAttachments) {
         if (att.kind === "image") {
           if (att.base64Data) imageAttachments.push(att);
           continue;
         }
-        if (att.kind === "file" && !att.content) {
+        if (att.kind === "vault_note") {
+          try {
+            const content =
+              att.content ??
+              (activeNotePath && att.relPath === activeNotePath
+                ? activeNoteMarkdown
+                : await readVaultNote(att.relPath));
+            hydratedAttachments.push({ ...att, content });
+          } catch {
+            hydratedAttachments.push(att);
+          }
+        } else if (att.kind === "file" && !att.content) {
           try {
             const content = await aiWbReadContextFile(
               cwd,
@@ -530,14 +855,26 @@ export default function MobileRemoteWorkbench({
         }
       }
 
-      const finalPrompt =
-        hydratedAttachments.length > 0 || imageAttachments.length > 0
-          ? buildWorkbenchPrompt(
-              text,
-              [...hydratedAttachments, ...imageAttachments],
-              ""
-            )
-          : text;
+      const sessionKey = `${threadId}:${st.session_id ?? "live"}`;
+      let continuityPreamble = "";
+      if (
+        !st.has_sent_prompt &&
+        !hydratedCliSessionsRef.current.has(sessionKey)
+      ) {
+        continuityPreamble = buildSessionContinuityPreamble(
+          project.memories,
+          thread.turns
+        );
+        hydratedCliSessionsRef.current.add(sessionKey);
+      } else {
+        hydratedCliSessionsRef.current.add(sessionKey);
+      }
+
+      const finalPrompt = buildWorkbenchPrompt(
+        text,
+        [...hydratedAttachments, ...imageAttachments],
+        continuityPreamble
+      );
       const turnImages: AcpTurnImage[] = imageAttachments
         .filter((img) => Boolean(img.previewDataUrl || img.dataUrl))
         .map((img) => ({
@@ -553,9 +890,8 @@ export default function MobileRemoteWorkbench({
           mimeType: img.mimeType ?? "image/png",
         }));
 
-      const now = Date.now();
       const userTurn: AcpChatTurn = {
-        id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        id: makeId("u"),
         role: "user",
         content: text,
         noteAttached:
@@ -564,7 +900,7 @@ export default function MobileRemoteWorkbench({
             : null,
         images: turnImages.length > 0 ? turnImages : undefined,
       };
-      const assistantTurnId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
+      const assistantTurnId = makeId("a");
       const assistantTurn: AcpChatTurn = {
         id: assistantTurnId,
         role: "assistant",
@@ -573,6 +909,10 @@ export default function MobileRemoteWorkbench({
         toolCalls: [],
       };
       activeTurnIdByThreadRef.current[threadId] = assistantTurnId;
+
+      if (!overrideAttachments) {
+        setAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+      }
 
       const latestThread =
         stateRef.current.threads.find((t) => t.id === threadId) ?? thread;
@@ -639,6 +979,8 @@ export default function MobileRemoteWorkbench({
             streamingByThreadRef.current = next;
             return next;
           });
+          setDiffRefreshNonce((n) => n + 1);
+          void refreshCliQuota(project.remote ?? null, true);
           // Persist completed assistant turn so desktop (even if closed to notes) & reloads keep full history
           const finishedThread = stateRef.current.threads.find(
             (t) => t.id === updatedThread.id
@@ -656,10 +998,13 @@ export default function MobileRemoteWorkbench({
       }
     },
     [
+      activeNoteMarkdown,
+      activeNotePath,
       ensureConnected,
       handleEnqueueTask,
       hydrateFromHost,
       onOpenCompanion,
+      refreshCliQuota,
       updateThreadQueuedTasks,
     ]
   );
@@ -736,9 +1081,7 @@ export default function MobileRemoteWorkbench({
                 const next = {
                   ...prev,
                   threads: prev.threads.map((t) =>
-                    t.id === threadId
-                      ? { ...t, queuedTasks: undefined }
-                      : t
+                    t.id === threadId ? { ...t, queuedTasks: undefined } : t
                   ),
                 };
                 stateRef.current = next;
@@ -805,124 +1148,761 @@ export default function MobileRemoteWorkbench({
     };
   }, []);
 
-  const handleSend = useCallback(
-    async (overridePrompt?: string) => {
-      const text = (overridePrompt ?? input).trim();
-      if (!text || !activeThread || !activeProject) return;
-      if (!clientStatus?.connected) {
-        onOpenCompanion();
-        return;
+  // Unified permission & execution mode selector (100% synced with Desktop AiWorkbenchView)
+  const handleSelectPermissionMode = useCallback(
+    async (threadId: string, selectedValue: string) => {
+      const thread = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      const isFullAuto = selectedValue === FULL_AUTO_MODE_VALUE;
+      const nextPreferredMode = isFullAuto ? "default" : selectedValue;
+      const wasAutoApprove =
+        thread.autoApprove ?? stateRef.current.prefs.defaultAutoApprove;
+
+      const nextThread: AiThread = {
+        ...thread,
+        autoApprove: isFullAuto,
+        preferredModeId: nextPreferredMode,
+        updatedAt: Date.now(),
+      };
+      const project = stateRef.current.projects.find(
+        (p) => p.id === thread.projectId
+      );
+
+      setState((prev) => {
+        const next: AiWorkbenchPersistedState = {
+          ...prev,
+          prefs: { ...prev.prefs, defaultAutoApprove: isFullAuto },
+          threads: prev.threads.map((t) =>
+            t.id === threadId ? nextThread : t
+          ),
+        };
+        stateRef.current = next;
+        return next;
+      });
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(nextThread),
+        defaultAutoApprove: isFullAuto,
+      }).catch(() => {});
+
+      const liveStatus = statusMapRef.current[threadId];
+      const modeCfg = liveStatus?.config_options.find(
+        (c) => c.category === "mode" || c.id === "mode"
+      );
+
+      const applyLiveAcpMode = async (modeId: string) => {
+        if (modeCfg) {
+          const updated = await aiWbSetConfigOption(
+            threadId,
+            modeCfg.id,
+            modeId
+          );
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                config_options:
+                  updated.length > 0 ? updated : cur.config_options,
+                current_mode_id: modeId,
+              },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+        } else {
+          await aiWbSetMode(threadId, modeId);
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: { ...cur, current_mode_id: modeId },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+        }
+      };
+
+      try {
+        if (isFullAuto) {
+          await aiWbSetAutoApprove(threadId, true);
+          if (liveStatus?.connected && liveStatus.current_mode_id === "plan") {
+            await applyLiveAcpMode("default").catch(() => {});
+          }
+          setPermsByThread((prev) => ({ ...prev, [threadId]: [] }));
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: { ...cur, auto_approve: true },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+          onShowToast("已开启全自动模式：自动批准所有工具与命令权限");
+          return;
+        }
+
+        let disconnected = false;
+        if (wasAutoApprove || liveStatus?.auto_approve) {
+          disconnected = await aiWbSetAutoApprove(threadId, false);
+        }
+        if (disconnected) {
+          // Graceful fallback if connected to an older desktop host that still restarts on disable
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: {
+                ...cur,
+                connected: false,
+                auto_approve: false,
+                current_mode_id: nextPreferredMode,
+              },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+          if (project) {
+            void ensureConnected(nextThread, project);
+          }
+        } else if (liveStatus?.connected) {
+          await applyLiveAcpMode(nextPreferredMode);
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: { ...cur, auto_approve: false },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+        }
+        const label =
+          WORKBENCH_MODE_LABELS[nextPreferredMode] ?? nextPreferredMode;
+        onShowToast(
+          disconnected
+            ? `已切换为「${label}」，正在重新连接 CLI…`
+            : `已切换为「${label}」`
+        );
+      } catch (err) {
+        onShowToast(`切换审批模式失败：${String(err)}`);
       }
-      if (!overridePrompt) setInput("");
-      if (
-        activeStreaming ||
-        sendingByThreadRef.current.has(activeThread.id)
-      ) {
-        handleEnqueueTask(activeThread.id, text);
-        return;
-      }
-      await handleSendForThread(activeThread.id, text);
     },
-    [
-      input,
-      activeThread,
-      activeProject,
-      activeStreaming,
-      clientStatus?.connected,
-      handleEnqueueTask,
-      handleSendForThread,
-      onOpenCompanion,
-    ]
+    [ensureConnected, onShowToast]
   );
 
-  const handleEditQueuedTask = useCallback(
-    (threadId: string, task: QueuedWorkbenchTask) => {
-      setInput((prev) =>
-        prev.trim()
-          ? `${prev.trimEnd()}\n\n${task.prompt}`
-          : task.prompt
-      );
-      updateThreadQueuedTasks(threadId, (prevTasks) =>
-        removeQueuedTaskById(prevTasks, task.id) ?? []
+  const handleChangeConfigOption = useCallback(
+    async (threadId: string, configId: string, value: string) => {
+      try {
+        const updated = await aiWbSetConfigOption(threadId, configId, value);
+        if (updated.length > 0) {
+          setStatusMap((prev) => {
+            const cur = prev[threadId];
+            if (!cur) return prev;
+            const next = {
+              ...prev,
+              [threadId]: { ...cur, config_options: updated },
+            };
+            statusMapRef.current = next;
+            return next;
+          });
+        }
+      } catch (err) {
+        onShowToast(`切换配置失败：${String(err)}`);
+      }
+    },
+    [onShowToast]
+  );
+
+  const handleToggleSandbox = useCallback(
+    (threadId: string) => {
+      const target = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!target) return;
+      const nextSandbox = !target.sandbox;
+      const updatedThread: AiThread = {
+        ...target,
+        sandbox: nextSandbox,
+        updatedAt: Date.now(),
+      };
+      setState((prev) => {
+        const next = {
+          ...prev,
+          threads: prev.threads.map((t) =>
+            t.id === threadId ? updatedThread : t
+          ),
+        };
+        stateRef.current = next;
+        return next;
+      });
+      void aiWbPatchState({
+        upsertThread: compactThreadForPersistence(updatedThread),
+      }).catch(() => {});
+      onShowToast(
+        nextSandbox
+          ? "已为此线程启用沙箱（重新连接 CLI 后生效）"
+          : "已为此线程关闭沙箱（重新连接 CLI 后生效）"
       );
     },
-    [updateThreadQueuedTasks]
+    [onShowToast]
   );
 
   const handleCreateNewThread = useCallback(
-    async (proj: AiProject) => {
+    async (proj: AiProject, useWorktree = false) => {
       const now = Date.now();
+      const threadId = makeId("th");
+      let worktree: AiThread["worktree"] = null;
+
+      if (useWorktree) {
+        try {
+          const wt = await aiWbCreateWorktree({
+            repoPath: proj.path,
+            threadId,
+            remote: proj.remote ?? null,
+          });
+          worktree = {
+            path: wt.worktree_path,
+            branch: wt.branch_name,
+            baseBranch: wt.base_branch,
+          };
+        } catch (err) {
+          onShowToast(`创建 Worktree 失败：${String(err)}`);
+          return;
+        }
+      }
+
       const created: AiThread = {
-        id: `th_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        id: threadId,
         projectId: proj.id,
-        title: "新对话",
-        provider: "antigravity",
+        title: useWorktree ? `隔离任务 (${worktree?.branch ?? "worktree"})` : "新对话",
+        provider: stateRef.current.prefs.defaultProvider ?? "antigravity",
         turns: [],
+        worktree,
         sandbox: false,
         autoApprove: stateRef.current.prefs.defaultAutoApprove,
         createdAt: now,
         updatedAt: now,
       };
-      setState((prev) => ({
-        ...prev,
-        threads: [created, ...prev.threads],
-        activeThreadId: created.id,
-      }));
+      setState((prev) => {
+        const next: AiWorkbenchPersistedState = {
+          ...prev,
+          threads: [created, ...prev.threads],
+          activeProjectId: proj.id,
+          activeThreadId: created.id,
+        };
+        stateRef.current = next;
+        return next;
+      });
       setActiveThreadId(created.id);
       setPickerOpen(false);
       void aiWbPatchState({
         upsertThread: created,
         activeThreadId: created.id,
       }).catch(() => {});
+      if (useWorktree) {
+        onShowToast(`已创建 Git Worktree 隔离线程 (${worktree?.branch ?? ""})`);
+      }
+    },
+    [onShowToast]
+  );
+
+  const handleSlashCommand = useCallback(
+    (threadId: string, cmd: WorkbenchSlashCommand) => {
+      const thread = stateRef.current.threads.find((t) => t.id === threadId);
+      if (!thread) return;
+      const project = stateRef.current.projects.find(
+        (p) => p.id === thread.projectId
+      );
+      if (cmd.action === "new_thread" && project) {
+        void handleCreateNewThread(project, false);
+        return;
+      }
+      if (cmd.action === "clear_view") {
+        void aiWbDisconnectThread(threadId);
+        const cleared: AiThread = {
+          ...thread,
+          turns: [],
+          usage: null,
+          updatedAt: Date.now(),
+        };
+        setState((prev) => {
+          const next = {
+            ...prev,
+            threads: prev.threads.map((t) => (t.id === threadId ? cleared : t)),
+          };
+          stateRef.current = next;
+          return next;
+        });
+        void aiWbPatchState({
+          upsertThread: compactThreadForPersistence(cleared),
+        }).catch(() => {});
+        onShowToast("已清空当前线程记录");
+        return;
+      }
+      if (cmd.action === "mode_plan") {
+        void handleSelectPermissionMode(threadId, "plan");
+        return;
+      }
+      if (cmd.promptTemplate) {
+        void handleSendForThread(threadId, cmd.promptTemplate);
+      }
+    },
+    [
+      handleCreateNewThread,
+      handleSelectPermissionMode,
+      handleSendForThread,
+      onShowToast,
+    ]
+  );
+
+  const handleAddProjectMemory = useCallback(
+    (projectId: string, content: string) => {
+      const trimmed = content.trim();
+      if (!trimmed) return;
+      const proj = stateRef.current.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      const item: AiMemoryItem = {
+        id: makeId("mem"),
+        content: trimmed,
+        createdAt: Date.now(),
+      };
+      const nextMemories = [item, ...(proj.memories ?? [])];
+      setState((prev) => {
+        const next = {
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === projectId ? { ...p, memories: nextMemories } : p
+          ),
+        };
+        stateRef.current = next;
+        return next;
+      });
+      void aiWbPatchState({
+        projectIdForMemories: projectId,
+        memories: nextMemories,
+      }).catch(() => {});
+      onShowToast("已添加到项目持久记忆");
+    },
+    [onShowToast]
+  );
+
+  const handleDeleteProjectMemory = useCallback(
+    (projectId: string, memoryId: string) => {
+      const proj = stateRef.current.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      const nextMemories = (proj.memories ?? []).filter(
+        (m) => m.id !== memoryId
+      );
+      setState((prev) => {
+        const next = {
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === projectId ? { ...p, memories: nextMemories } : p
+          ),
+        };
+        stateRef.current = next;
+        return next;
+      });
+      void aiWbPatchState({
+        projectIdForMemories: projectId,
+        memories: nextMemories,
+      }).catch(() => {});
     },
     []
   );
 
-  const handleOpenDiff = useCallback(async () => {
-    if (!activeProject) return;
-    setDiffOpen(true);
-    setDiffLoading(true);
-    setSelectedDiffFile(null);
-    setSelectedDiffText("");
-    try {
-      const cwd = activeThread?.worktree?.path ?? activeProject.path;
-      const snap = await aiWbGitChanges(cwd, activeProject.remote ?? null);
-      setGitChanges(snap);
-    } catch (e) {
-      onShowToast(`读取 Git 变更失败: ${String(e)}`);
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [activeProject, activeThread?.worktree?.path, onShowToast]);
+  const handleWorktreeMerged = useCallback((cleanedUp: boolean) => {
+    if (!activeThread || !cleanedUp) return;
+    void aiWbDisconnectThread(activeThread.id);
+    const updated: AiThread = {
+      ...activeThread,
+      worktree: null,
+      updatedAt: Date.now(),
+    };
+    setState((prev) => {
+      const next = {
+        ...prev,
+        threads: prev.threads.map((t) =>
+          t.id === activeThread.id ? updated : t
+        ),
+      };
+      stateRef.current = next;
+      return next;
+    });
+    void aiWbPatchState({
+      upsertThread: compactThreadForPersistence(updated),
+    }).catch(() => {});
+  }, [activeThread]);
 
-  const handleSelectDiffFile = useCallback(
-    async (relPath: string, untracked: boolean) => {
-      if (!activeProject) return;
-      setSelectedDiffFile(relPath);
-      setSelectedDiffText("正在加载 Diff…");
-      try {
-        const cwd = activeThread?.worktree?.path ?? activeProject.path;
-        const diff = await aiWbGitFileDiff(
-          cwd,
-          relPath,
-          untracked,
-          activeProject.remote ?? null
-        );
-        setSelectedDiffText(diff || "(无文本差异)");
-      } catch (e) {
-        setSelectedDiffText(`读取失败: ${String(e)}`);
-      }
+  const handleTogglePinThread = useCallback((threadId: string) => {
+    const target = stateRef.current.threads.find((t) => t.id === threadId);
+    if (!target) return;
+    const updated: AiThread = {
+      ...target,
+      pinned: !target.pinned,
+      updatedAt: Date.now(),
+    };
+    setState((prev) => {
+      const next = {
+        ...prev,
+        threads: prev.threads.map((t) => (t.id === threadId ? updated : t)),
+      };
+      stateRef.current = next;
+      return next;
+    });
+    void aiWbPatchState({
+      upsertThread: compactThreadForPersistence(updated),
+    }).catch(() => {});
+  }, []);
+
+  const handleCommitRenameThread = useCallback((threadId: string) => {
+    const trimmed = editingTitle.trim();
+    setEditingThreadId(null);
+    if (!trimmed) return;
+    const target = stateRef.current.threads.find((t) => t.id === threadId);
+    if (!target || target.title === trimmed) return;
+    const updated: AiThread = {
+      ...target,
+      title: trimmed,
+      updatedAt: Date.now(),
+    };
+    setState((prev) => {
+      const next = {
+        ...prev,
+        threads: prev.threads.map((t) => (t.id === threadId ? updated : t)),
+      };
+      stateRef.current = next;
+      return next;
+    });
+    void aiWbPatchState({
+      upsertThread: compactThreadForPersistence(updated),
+    }).catch(() => {});
+  }, [editingTitle]);
+
+  const handleDeleteThread = useCallback(
+    (threadId: string) => {
+      setConfirmDeleteThreadId(null);
+      void aiWbDisconnectThread(threadId);
+      const remaining = stateRef.current.threads.filter(
+        (t) => t.id !== threadId
+      );
+      const nextActiveId =
+        activeThread?.id === threadId
+          ? remaining[0]?.id ?? null
+          : activeThreadId;
+      setState((prev) => {
+        const next: AiWorkbenchPersistedState = {
+          ...prev,
+          threads: remaining,
+          activeThreadId: nextActiveId,
+        };
+        stateRef.current = next;
+        return next;
+      });
+      setActiveThreadId(nextActiveId);
+      void aiWbPatchState({
+        deleteThreadId: threadId,
+        activeThreadId: nextActiveId ?? undefined,
+      }).catch(() => {});
+      onShowToast("已删除会话");
     },
-    [activeProject, activeThread?.worktree?.path]
+    [activeThread?.id, activeThreadId, onShowToast]
   );
 
-  const modelConfigOption = useMemo(
-    () =>
-      activeStatus?.config_options.find(
-        (o) => o.category === "model" || o.id.toLowerCase().includes("model")
-      ) ?? null,
-    [activeStatus?.config_options]
-  );
+  // Organize projects by Desktop folder tree in the Picker Drawer
+  const renderProjectCard = (proj: AiProject) => {
+    const projThreads = state.threads
+      .filter((t) => t.projectId === proj.id)
+      .sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) {
+          return a.pinned ? -1 : 1;
+        }
+        return b.updatedAt - a.updatedAt;
+      });
+    const threadIdSet = new Set(projThreads.map((t) => t.id));
+    const rootThreads = projThreads.filter(
+      (t) => !t.forkedFromThreadId || !threadIdSet.has(t.forkedFromThreadId)
+    );
+    const childrenByParent = new Map<string, AiThread[]>();
+    for (const t of projThreads) {
+      if (t.forkedFromThreadId && threadIdSet.has(t.forkedFromThreadId)) {
+        const list = childrenByParent.get(t.forkedFromThreadId) ?? [];
+        list.push(t);
+        childrenByParent.set(t.forkedFromThreadId, list);
+      }
+    }
+
+    const renderThreadRow = (th: AiThread, depth: number): React.ReactNode => {
+      const isStreaming = Boolean(streamingByThread[th.id]);
+      const permCount = permsByThread[th.id]?.length ?? 0;
+      const isEditing = editingThreadId === th.id;
+      const isConfirmDel = confirmDeleteThreadId === th.id;
+      const kids = childrenByParent.get(th.id) ?? [];
+
+      return (
+        <div key={th.id}>
+          <div
+            style={{ paddingLeft: depth > 0 ? `${Math.min(depth, 3) * 14}px` : undefined }}
+            className="flex items-center gap-1"
+          >
+            {isEditing ? (
+              <div className="flex flex-1 items-center gap-1 rounded-lg border border-sky-500/50 bg-slate-900 px-2 py-1">
+                <input
+                  autoFocus
+                  value={editingTitle}
+                  onChange={(e) => setEditingTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleCommitRenameThread(th.id);
+                    if (e.key === "Escape") setEditingThreadId(null);
+                  }}
+                  className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleCommitRenameThread(th.id)}
+                  className="rounded p-1 text-emerald-400 hover:bg-slate-800"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div
+                className={`flex min-w-0 flex-1 items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-xs ${
+                  activeThread?.id === th.id
+                    ? "bg-sky-500/20 text-sky-200"
+                    : "text-slate-300 hover:bg-slate-800/70"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveThreadId(th.id);
+                    setPickerOpen(false);
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  {depth > 0 && (
+                    <span className="shrink-0 font-mono text-[10px] text-slate-600">
+                      └
+                    </span>
+                  )}
+                  {isStreaming && (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                  )}
+                  {th.pinned && (
+                    <Pin className="h-3 w-3 shrink-0 text-amber-400" />
+                  )}
+                  <span className="truncate">{th.title}</span>
+                  {th.worktree && (
+                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1 text-[9.5px] text-emerald-300">
+                      <GitBranch className="h-2.5 w-2.5" />
+                      WT
+                    </span>
+                  )}
+                </button>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {permCount > 0 && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1 text-[9.5px] font-semibold text-amber-300">
+                      <ShieldAlert className="h-2.5 w-2.5" />
+                      {permCount}
+                    </span>
+                  )}
+                  {(th.queuedTasks?.length ?? 0) > 0 && (
+                    <span className="rounded bg-sky-500/15 px-1 text-[9.5px] text-sky-300">
+                      队列 {th.queuedTasks!.length}
+                    </span>
+                  )}
+                  <span className="text-[10px] text-slate-500">
+                    {th.turns.length}
+                  </span>
+
+                  {isConfirmDel ? (
+                    <div className="ml-1 flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteThread(th.id)}
+                        className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white"
+                      >
+                        删除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteThreadId(null)}
+                        className="rounded px-1 py-0.5 text-[10px] text-slate-400"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="ml-0.5 flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePinThread(th.id)}
+                        className={`rounded p-1 hover:bg-slate-800 ${
+                          th.pinned ? "text-amber-400" : "text-slate-500"
+                        }`}
+                        title={th.pinned ? "取消置顶" : "置顶会话"}
+                      >
+                        <Pin className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingThreadId(th.id);
+                          setEditingTitle(th.title);
+                        }}
+                        className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                        title="重命名"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteThreadId(th.id)}
+                        className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-300"
+                        title="删除会话"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+          {kids.map((child) => renderThreadRow(child, depth + 1))}
+        </div>
+      );
+    };
+
+    return (
+      <div
+        key={proj.id}
+        className="rounded-xl border border-slate-800 bg-slate-950/60 p-2.5"
+      >
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              {proj.remote ? (
+                <Server className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+              ) : (
+                <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              )}
+              <span className="truncate text-xs font-semibold text-slate-100">
+                {proj.name}
+              </span>
+              {proj.remote && (
+                <span className="shrink-0 rounded bg-violet-500/20 px-1 text-[9.5px] font-medium text-violet-300">
+                  SSH · {formatRemoteSshLabel(proj.remote)}
+                </span>
+              )}
+            </div>
+            <div className="truncate font-mono text-[10px] text-slate-500">
+              {formatProjectLocation(proj)}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {proj.isGitRepo && (
+              <button
+                type="button"
+                onClick={() => void handleCreateNewThread(proj, true)}
+                className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-1 text-[10px] font-medium text-emerald-300"
+                title="新建 Git Worktree 隔离线程"
+              >
+                +WT
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCreateNewThread(proj, false)}
+              className="rounded-md bg-sky-600/20 px-2 py-1 text-[10.5px] font-medium text-sky-300"
+            >
+              + 新对话
+            </button>
+          </div>
+        </div>
+        <div className="space-y-1">
+          {rootThreads.length === 0 ? (
+            <div className="py-1.5 text-center text-[10.5px] text-slate-600">
+              暂无会话，点击「+ 新对话」开始
+            </div>
+          ) : (
+            rootThreads.map((th) => renderThreadRow(th, 0))
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderFolderTree = (
+    parentId: string | null,
+    depth = 0
+  ): React.ReactNode => {
+    const validFolderIds = new Set((state.folders ?? []).map((f) => f.id));
+    const childFolders = (state.folders ?? []).filter((f: AiFolder) => {
+      const normalizedParent =
+        f.parentId && validFolderIds.has(f.parentId) ? f.parentId : null;
+      return normalizedParent === parentId;
+    });
+    const childProjects = state.projects.filter((p) => {
+      const normalizedFolder =
+        p.folderId && validFolderIds.has(p.folderId) ? p.folderId : null;
+      return normalizedFolder === parentId;
+    });
+
+    return (
+      <>
+        {childFolders.map((folder) => {
+          const isCollapsed = Boolean(
+            collapsedFolders[folder.id] ?? folder.collapsed
+          );
+          return (
+            <div
+              key={folder.id}
+              style={{ marginLeft: depth > 0 ? "10px" : undefined }}
+              className="space-y-2"
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setCollapsedFolders((prev) => ({
+                    ...prev,
+                    [folder.id]: !isCollapsed,
+                  }))
+                }
+                className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-[11px] font-semibold text-slate-300 hover:bg-slate-800/60"
+              >
+                {isCollapsed ? (
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+                )}
+                {isCollapsed ? (
+                  <Folder className="h-3.5 w-3.5 text-amber-400/80" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                )}
+                <span className="truncate">{folder.name}</span>
+              </button>
+              {!isCollapsed && (
+                <div className="space-y-2 pl-2 border-l border-slate-800/80">
+                  {renderFolderTree(folder.id, depth + 1)}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {childProjects.map((proj) => renderProjectCard(proj))}
+      </>
+    );
+  };
 
   if (!visible) return null;
 
@@ -956,13 +1936,18 @@ export default function MobileRemoteWorkbench({
             onClick={() => setPickerOpen(true)}
             className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-left"
           >
-            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            {activeProject?.remote ? (
+              <Server className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+            ) : (
+              <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            )}
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-semibold text-slate-100">
                 {activeThread?.title || activeProject?.name || "选择电脑项目"}
               </div>
               <div className="truncate text-[10px] text-slate-400">
                 {activeProject?.name || clientStatus?.host_name || "远程主机"}
+                {activeThread?.worktree ? ` · ${activeThread.worktree.branch}` : ""}
               </div>
             </div>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
@@ -978,19 +1963,36 @@ export default function MobileRemoteWorkbench({
           >
             {transportBadge}
           </button>
+          {activeProject && (
+            <button
+              type="button"
+              onClick={() => void handleCreateNewThread(activeProject, false)}
+              className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
+              title="在当前项目新建对话"
+            >
+              <MessageSquarePlus className="h-4 w-4 text-sky-400" />
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => void handleOpenDiff()}
+            onClick={() => {
+              setDiffRefreshNonce((n) => n + 1);
+              setInspectorOpen(true);
+            }}
             className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
-            title="查看电脑端 Git 变更"
+            title="打开检查器（Git Diff / 工具活动 / 项目记忆）"
           >
             <FileDiff className="h-4 w-4" />
           </button>
           <button
             type="button"
-            onClick={() => void hydrateFromHost()}
+            onClick={() => {
+              void hydrateFromHost();
+              if (activeThread) void refreshThreadStatus(activeThread);
+              void refreshCliQuota(activeProject?.remote ?? null, true);
+            }}
             className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
-            title="同步最新线程"
+            title="同步最新线程与状态"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loadingState ? "animate-spin" : ""}`}
@@ -1028,22 +2030,38 @@ export default function MobileRemoteWorkbench({
               streaming={activeStreaming}
               pendingPerms={activePerms}
               errorMsg={errorMsg}
-              showInspector={false}
+              showInspector={inspectorOpen}
+              onToggleInspector={() => {
+                setDiffRefreshNonce((n) => n + 1);
+                setInspectorOpen((v) => !v);
+              }}
               onConnect={() => {
                 if (activeThread && activeProject) {
+                  manuallyDisconnectedRef.current.delete(activeThread.id);
                   void ensureConnected(activeThread, activeProject);
                 }
               }}
               onDisconnect={() => {
                 if (activeThread) {
+                  manuallyDisconnectedRef.current.add(activeThread.id);
                   void aiWbDisconnectThread(activeThread.id).then(() =>
                     refreshThreadStatus(activeThread)
                   );
                 }
               }}
-              onQuickPrompt={(p) => void handleSend(p)}
+              onQuickPrompt={(p) => {
+                if (activeThread) {
+                  void handleSendForThread(activeThread.id, p);
+                }
+              }}
               onRespondPermission={(requestId, optionId) => {
                 if (!activeThread) return;
+                setPermsByThread((prev) => ({
+                  ...prev,
+                  [activeThread.id]: (prev[activeThread.id] ?? []).filter(
+                    (p) => p.requestId !== requestId
+                  ),
+                }));
                 void aiWbRespondPermission(
                   activeThread.id,
                   requestId,
@@ -1052,297 +2070,134 @@ export default function MobileRemoteWorkbench({
               }}
               onEnableAutoApproveNow={() => {
                 if (!activeThread) return;
-                void aiWbSetAutoApprove(activeThread.id, true);
+                void handleSelectPermissionMode(
+                  activeThread.id,
+                  FULL_AUTO_MODE_VALUE
+                );
               }}
               onInsertToNote={onInsertToNote}
               onCreateNote={onCreateNote}
+              onSaveMemory={
+                activeProject
+                  ? (content) =>
+                      handleAddProjectMemory(activeProject.id, content)
+                  : undefined
+              }
               onAddProject={() => {
                 onShowToast("请在电脑端添加新项目目录，手机端刷新即可同步");
               }}
             />
           </div>
 
-          {/* Queued Follow-Up Tasks Panel (Mobile Continuous Task Queue) */}
-          {activeThread && activeQueuedTasks.length > 0 && (
-            <div className="shrink-0 border-t border-slate-800/90 bg-slate-950/90 px-3 py-2">
-              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
-                <div className="flex min-w-0 items-center gap-1.5 text-sky-300">
-                  <ListOrdered className="h-3.5 w-3.5 shrink-0" />
-                  <span className="shrink-0 font-medium">
-                    连续任务队列 ({activeQueuedTasks.length})
-                  </span>
-                  <span className="truncate text-[10px] text-slate-500">
-                    {activeStreaming
-                      ? "完成后自动执行"
-                      : "已暂停，点击继续"}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {!activeStreaming && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        scheduleDrainQueuedTask(activeThread.id, {
-                          force: true,
-                        })
+          {/* Unified Desktop-Parity Composer (Model, Effort, Permission Mode, Sandbox, @File, @Note, Images, /Slash, CLI Quota, Queue) */}
+          {activeProject && activeThread && (
+            <div className="shrink-0 border-t border-slate-800/90 bg-slate-950/95">
+              <WorkbenchComposer
+                mobileMode
+                cwd={activeCwd}
+                remote={activeProject.remote}
+                status={activeStatus}
+                usage={activeThread.usage ?? null}
+                cliQuota={cliQuotaByKey[activeRemoteKey] ?? null}
+                cliQuotaLoading={cliQuotaLoadingKey === activeRemoteKey}
+                onRefreshCliQuota={() =>
+                  void refreshCliQuota(activeProject.remote ?? null, true)
+                }
+                streaming={activeStreaming}
+                connecting={connecting}
+                sandbox={activeThread.sandbox}
+                autoApprove={
+                  activeThread.autoApprove ?? state.prefs.defaultAutoApprove
+                }
+                preferredModeId={activeThread.preferredModeId}
+                vaultNotes={vaultNotes}
+                attachments={activeAttachments}
+                queuedTasks={activeThread.queuedTasks ?? []}
+                onAddAttachment={(att) => {
+                  const tid = activeThread.id;
+                  setAttachmentsByThread((prev) => {
+                    const cur = prev[tid] ?? [];
+                    if (cur.some((x) => x.id === att.id)) return prev;
+                    return { ...prev, [tid]: [...cur, att] };
+                  });
+                }}
+                onRemoveAttachment={(id) => {
+                  const tid = activeThread.id;
+                  setAttachmentsByThread((prev) => ({
+                    ...prev,
+                    [tid]: (prev[tid] ?? []).filter((x) => x.id !== id),
+                  }));
+                }}
+                onSend={(prompt) =>
+                  void handleSendForThread(activeThread.id, prompt)
+                }
+                onQueueTask={(prompt) =>
+                  handleEnqueueTask(activeThread.id, prompt)
+                }
+                onRemoveQueuedTask={(taskId) =>
+                  updateThreadQueuedTasks(activeThread.id, (prev) =>
+                    (prev ?? []).filter((t) => t.id !== taskId)
+                  )
+                }
+                onMoveQueuedTaskUp={(taskId) =>
+                  updateThreadQueuedTasks(activeThread.id, (prev) =>
+                    moveQueuedTaskUp(prev, taskId)
+                  )
+                }
+                onClearQueuedTasks={() =>
+                  updateThreadQueuedTasks(activeThread.id, () => [])
+                }
+                onRunQueuedTaskNow={(taskId) =>
+                  scheduleDrainQueuedTask(activeThread.id, {
+                    force: true,
+                    taskId,
+                  })
+                }
+                onRestoreQueuedAttachments={(restored) => {
+                  const tid = activeThread.id;
+                  setAttachmentsByThread((prev) => {
+                    const cur = prev[tid] ?? [];
+                    const seen = new Set(cur.map((a) => a.id));
+                    const merged = [...cur];
+                    for (const att of restored) {
+                      if (!seen.has(att.id)) {
+                        seen.add(att.id);
+                        merged.push(att);
                       }
-                      className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/25"
-                      title="立即继续执行队列中的下一条任务"
-                    >
-                      <Play className="h-2.5 w-2.5 fill-current" />
-                      <span>继续</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateThreadQueuedTasks(activeThread.id, () => [])
                     }
-                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-slate-400 hover:bg-slate-800 hover:text-rose-300"
-                    title="清空全部待执行任务"
-                  >
-                    清空
-                  </button>
-                </div>
-              </div>
-
-              <div className="max-h-28 space-y-1 overflow-y-auto pr-0.5">
-                {activeQueuedTasks.map((task, idx) => {
-                  const imgCount = task.attachments.filter(
-                    (a) => a.kind === "image"
-                  ).length;
-                  const refCount = task.attachments.length - imgCount;
-                  const summary =
-                    task.prompt.trim() ||
-                    (imgCount > 0
-                      ? `图片任务 (${imgCount} 张)`
-                      : "待执行任务");
-                  return (
-                    <div
-                      key={task.id}
-                      className="flex items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/80 px-2 py-1 text-[11px] text-slate-200"
-                    >
-                      <span className="shrink-0 font-mono text-[10px] text-sky-400/90">
-                        #{idx + 1}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {summary}
-                      </span>
-                      {imgCount > 0 && (
-                        <span className="shrink-0 rounded bg-sky-500/15 px-1 text-[9.5px] text-sky-300">
-                          图×{imgCount}
-                        </span>
-                      )}
-                      {refCount > 0 && (
-                        <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[9.5px] text-amber-300">
-                          引×{refCount}
-                        </span>
-                      )}
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        {!activeStreaming && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              scheduleDrainQueuedTask(activeThread.id, {
-                                force: true,
-                                taskId: task.id,
-                              })
-                            }
-                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
-                            title="立即执行此任务"
-                          >
-                            <Play className="h-3 w-3" />
-                          </button>
-                        )}
-                        {idx > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateThreadQueuedTasks(
-                                activeThread.id,
-                                (prev) => moveQueuedTaskUp(prev, task.id)
-                              )
-                            }
-                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                            title="上移优先执行"
-                          >
-                            <ArrowUp className="h-3 w-3" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleEditQueuedTask(activeThread.id, task)
-                          }
-                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                          title="撤回输入框修改"
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateThreadQueuedTasks(
-                              activeThread.id,
-                              (prev) =>
-                                removeQueuedTaskById(prev, task.id) ?? []
-                            )
-                          }
-                          className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-                          title="移除此待执行任务"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    return { ...prev, [tid]: merged };
+                  });
+                }}
+                onStop={() => handleStopThread(activeThread.id)}
+                onSlashCommand={(cmd) =>
+                  handleSlashCommand(activeThread.id, cmd)
+                }
+                onToggleSandbox={() => handleToggleSandbox(activeThread.id)}
+                onSelectPermissionMode={(val) =>
+                  void handleSelectPermissionMode(activeThread.id, val)
+                }
+                onChangeConfigOption={(cid, val) =>
+                  void handleChangeConfigOption(activeThread.id, cid, val)
+                }
+              />
             </div>
           )}
-
-          {/* Bottom Composer */}
-          <div className="shrink-0 border-t border-slate-800/90 bg-slate-900/95 px-3 pb-[max(0.6rem,env(safe-area-inset-bottom))] pt-2">
-            {/* Compact controls strip */}
-            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
-              <div className="flex min-w-0 items-center gap-1.5">
-                {modelConfigOption && (
-                  <select
-                    value={modelConfigOption.current_value}
-                    onChange={(e) => {
-                      if (!activeThread) return;
-                      void aiWbSetConfigOption(
-                        activeThread.id,
-                        modelConfigOption.id,
-                        e.target.value
-                      ).then((opts) => {
-                        setStatusMap((prev) => {
-                          const cur = prev[activeThread.id];
-                          if (!cur) return prev;
-                          return {
-                            ...prev,
-                            [activeThread.id]: {
-                              ...cur,
-                              config_options: opts,
-                            },
-                          };
-                        });
-                      });
-                    }}
-                    className="max-w-[170px] truncate rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200 focus:border-sky-500 focus:outline-none"
-                  >
-                    {modelConfigOption.options.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.name}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {activeThread && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextVal = !(activeStatus?.auto_approve ?? true);
-                      void aiWbSetAutoApprove(activeThread.id, nextVal).then(
-                        () => refreshThreadStatus(activeThread)
-                      );
-                    }}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] ${
-                      activeStatus?.auto_approve
-                        ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                        : "border-amber-500/35 bg-amber-500/15 text-amber-200"
-                    }`}
-                  >
-                    <ShieldCheck className="h-3 w-3" />
-                    <span>
-                      {activeStatus?.auto_approve ? "自动批准" : "手动审批"}
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              {activeProject && (
-                <button
-                  type="button"
-                  onClick={() => void handleCreateNewThread(activeProject)}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10.5px] text-slate-300"
-                >
-                  <MessageSquarePlus className="h-3 w-3 text-sky-400" />
-                  <span>新对话</span>
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-end gap-2">
-              <textarea
-                rows={2}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSend();
-                  }
-                }}
-                placeholder={
-                  activeStreaming
-                    ? "Agent 正在执行… 继续输入将加入连续任务队列"
-                    : activeProject
-                      ? `向电脑端「${activeProject.name}」发送指令…`
-                      : "请先选择电脑端项目…"
-                }
-                className="max-h-32 min-h-[42px] flex-1 resize-none rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              {activeStreaming && activeThread ? (
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {input.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSend()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-600 text-white hover:bg-sky-500"
-                      title="加入连续任务队列，当前任务完成后自动执行"
-                    >
-                      <ListPlus className="h-4 w-4" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleStopThread(activeThread.id)}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white hover:bg-rose-500"
-                    title="中断生成"
-                  >
-                    <Square className="h-4 w-4" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!input.trim() || !activeProject || connecting}
-                  onClick={() => void handleSend()}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-600 text-white hover:bg-sky-500 disabled:opacity-45"
-                  title="发送指令"
-                >
-                  {connecting ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Send className="h-4 w-4" />
-                  )}
-                </button>
-              )}
-            </div>
-          </div>
         </>
       )}
 
-      {/* Project & Thread Picker Drawer */}
+      {/* Project, Folder Tree & Thread Picker Drawer */}
       {pickerOpen && (
         <div
-          onClick={() => setPickerOpen(false)}
+          onClick={() => {
+            setPickerOpen(false);
+            setEditingThreadId(null);
+            setConfirmDeleteThreadId(null);
+          }}
           className="fixed inset-0 z-50 flex items-end bg-slate-950/75 sm:items-center sm:justify-center"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[80vh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-slate-700 bg-slate-900 sm:max-w-md sm:rounded-2xl sm:border"
+            className="flex max-h-[82vh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-slate-700 bg-slate-900 sm:max-w-md sm:rounded-2xl sm:border"
           >
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <span className="text-xs font-semibold text-slate-100">
@@ -1356,147 +2211,71 @@ export default function MobileRemoteWorkbench({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 space-y-3">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain touch-pan-y p-3">
               {state.projects.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500">
                   电脑端 AI 工作台暂无项目，请先在电脑上添加一个项目目录。
                 </div>
               ) : (
-                state.projects.map((proj) => {
-                  const projThreads = state.threads.filter(
-                    (t) => t.projectId === proj.id
-                  );
-                  return (
-                    <div
-                      key={proj.id}
-                      className="rounded-xl border border-slate-800 bg-slate-950/60 p-2.5"
-                    >
-                      <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate text-xs font-semibold text-slate-100">
-                            {proj.name}
-                          </div>
-                          <div className="truncate font-mono text-[10px] text-slate-500">
-                            {proj.path}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleCreateNewThread(proj)}
-                          className="shrink-0 rounded-md bg-sky-600/20 px-2 py-1 text-[10.5px] font-medium text-sky-300"
-                        >
-                          + 新对话
-                        </button>
-                      </div>
-                      <div className="space-y-1">
-                        {projThreads.map((th) => (
-                          <button
-                            key={th.id}
-                            type="button"
-                            onClick={() => {
-                              setActiveThreadId(th.id);
-                              setPickerOpen(false);
-                            }}
-                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs ${
-                              activeThread?.id === th.id
-                                ? "bg-sky-500/20 text-sky-200"
-                                : "text-slate-300 hover:bg-slate-800/70"
-                            }`}
-                          >
-                            <span className="truncate">{th.title}</span>
-                            <span className="ml-2 flex shrink-0 items-center gap-1.5 text-[10px] text-slate-500">
-                              {(th.queuedTasks?.length ?? 0) > 0 && (
-                                <span className="rounded bg-sky-500/15 px-1 text-[9.5px] text-sky-300">
-                                  队列 {th.queuedTasks!.length}
-                                </span>
-                              )}
-                              <span>{th.turns.length} 条</span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })
+                renderFolderTree(null, 0)
               )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Mobile Git Diff Drawer */}
-      {diffOpen && (
+      {/* Full Inspector Drawer (Git Diff + Revert + Worktree Merge + Activity + Project Memory) */}
+      {inspectorOpen && (
         <div
-          onClick={() => setDiffOpen(false)}
+          onClick={() => setInspectorOpen(false)}
           className="fixed inset-0 z-50 flex items-end bg-slate-950/75 sm:items-center sm:justify-center"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[82vh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-slate-700 bg-slate-900 sm:max-w-2xl sm:rounded-2xl sm:border"
+            className="flex h-[84vh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-slate-700 bg-slate-900 sm:max-w-2xl sm:rounded-2xl sm:border"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-4 py-2.5">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
                 <FileDiff className="h-4 w-4 text-sky-400" />
                 <span>
-                  Git 变更审阅
-                  {gitChanges?.branch ? ` (${gitChanges.branch})` : ""}
+                  工作台检查器
+                  {activeProject ? ` · ${activeProject.name}` : ""}
                 </span>
               </div>
               <button
                 type="button"
-                onClick={() => setDiffOpen(false)}
+                onClick={() => setInspectorOpen(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-800"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y p-3 text-xs">
-              {diffLoading ? (
-                <div className="flex items-center justify-center gap-2 py-10 text-slate-400">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>正在检查电脑端 Git 状态…</span>
-                </div>
-              ) : !gitChanges?.is_git_repo ? (
-                <div className="py-8 text-center text-slate-500">
-                  当前项目不是 Git 仓库
-                </div>
-              ) : gitChanges.files.length === 0 ? (
-                <div className="py-8 text-center text-slate-500">
-                  工作区干净，暂无未提交变更
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {gitChanges.files.map((f) => (
-                    <div
-                      key={f.path}
-                      className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70"
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleSelectDiffFile(f.path, f.untracked)
-                        }
-                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-900"
-                      >
-                        <span className="truncate font-mono text-[11px] text-slate-200">
-                          {f.path}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px]">
-                          <span className="text-emerald-400">
-                            +{f.additions}
-                          </span>{" "}
-                          <span className="text-rose-400">-{f.deletions}</span>
-                        </span>
-                      </button>
-                      {selectedDiffFile === f.path && (
-                        <pre className="max-h-72 overflow-auto border-t border-slate-800 bg-slate-950 p-2.5 font-mono text-[10.5px] leading-relaxed text-slate-300">
-                          {selectedDiffText}
-                        </pre>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <WorkbenchInspector
+                repoPath={activeProject?.path ?? null}
+                cwd={activeCwd}
+                remote={activeProject?.remote}
+                worktree={activeThread?.worktree}
+                memories={activeProject?.memories ?? EMPTY_MEMORIES}
+                toolCalls={activeToolCalls}
+                refreshNonce={diffRefreshNonce}
+                onAddMemory={(content) => {
+                  if (activeProject) {
+                    handleAddProjectMemory(activeProject.id, content);
+                  }
+                }}
+                onDeleteMemory={(id) => {
+                  if (activeProject) {
+                    handleDeleteProjectMemory(activeProject.id, id);
+                  }
+                }}
+                onWorktreeMerged={handleWorktreeMerged}
+                onSaveDiffAsNote={(title, content) => {
+                  onCreateNote(title, content);
+                  onShowToast("已将 Diff 保存为新笔记");
+                }}
+                onNotify={onShowToast}
+              />
             </div>
           </div>
         </div>

@@ -22,10 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ai_workbench::{AgentProviderKind, AiPromptImage, RemoteSshConfig, AI_WORKBENCH_EVENT_NAME};
 use crate::commands::ai_workbench::{
-    ai_wb_cli_quota, ai_wb_git_changes, ai_wb_git_file_diff, ai_wb_git_revert_file,
-    ai_wb_inspect_workspace, ai_wb_list_project_files, ai_wb_list_providers, ai_wb_list_ssh_hosts,
-    ai_wb_load_state, ai_wb_patch_state_inner, ai_wb_read_context_file,
-    ai_wb_read_local_file_preview, ai_wb_save_state_inner, AiWorkbenchStatePatch,
+    ai_wb_cli_quota, ai_wb_create_worktree, ai_wb_git_changes, ai_wb_git_file_diff,
+    ai_wb_git_revert_file, ai_wb_inspect_workspace, ai_wb_list_project_files,
+    ai_wb_list_providers, ai_wb_list_ssh_hosts, ai_wb_load_state, ai_wb_merge_worktree,
+    ai_wb_patch_state_inner, ai_wb_read_context_file, ai_wb_read_local_file_preview,
+    ai_wb_remove_worktree, ai_wb_save_state_inner, AiWorkbenchStatePatch,
 };
 use crate::remote_link::crypto::{
     compute_auth_mac, compute_sas_code, derive_shared_secret_b64, generate_pair_code_6,
@@ -1586,6 +1587,96 @@ async fn dispatch_remote_rpc(
                 let _ = (thread_id, enabled);
                 Ok(json!(false))
             }
+        }
+        "ai_wb_create_worktree" => {
+            let repo_path = params
+                .get("repoPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let thread_id = params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let branch_hint = params
+                .get("branchHint")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let remote: Option<RemoteSshConfig> = params
+                .get("remote")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let res =
+                ai_wb_create_worktree(app.clone(), repo_path, thread_id, branch_hint, remote)
+                    .await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "ai_wb_remove_worktree" => {
+            let repo_path = params
+                .get("repoPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let worktree_path = params
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let delete_branch = params.get("deleteBranch").and_then(Value::as_bool);
+            let branch_name = params
+                .get("branchName")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let remote: Option<RemoteSshConfig> = params
+                .get("remote")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let res = ai_wb_remove_worktree(
+                repo_path,
+                worktree_path,
+                delete_branch,
+                branch_name,
+                remote,
+            )
+            .await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "ai_wb_merge_worktree" => {
+            let repo_path = params
+                .get("repoPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let worktree_path = params
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let branch_name = params
+                .get("branchName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let commit_message = params
+                .get("commitMessage")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let cleanup_worktree = params.get("cleanupWorktree").and_then(Value::as_bool);
+            let remote: Option<RemoteSshConfig> = params
+                .get("remote")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let res = ai_wb_merge_worktree(
+                repo_path,
+                worktree_path,
+                branch_name,
+                commit_message,
+                cleanup_worktree,
+                remote,
+            )
+            .await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "ai_wb_git_changes" => {
             let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
