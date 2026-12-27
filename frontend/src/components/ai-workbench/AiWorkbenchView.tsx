@@ -120,6 +120,9 @@ import WorkbenchChatCanvas from "./WorkbenchChatCanvas";
 import WorkbenchComposer, { type VaultNoteRef } from "./WorkbenchComposer";
 import WorkbenchInspector from "./WorkbenchInspector";
 import RemoteProjectModal from "./RemoteProjectModal";
+import CreateProjectModal, {
+  type CreateProjectConfirmPayload,
+} from "./CreateProjectModal";
 
 const EMPTY_MEMORIES: AiMemoryItem[] = [];
 
@@ -621,6 +624,7 @@ export default function AiWorkbenchView({
             prefs: {
               ...prev.prefs,
               defaultAutoApprove: parsed.prefs.defaultAutoApprove,
+              defaultProjectOutputDir: parsed.prefs.defaultProjectOutputDir,
             },
             projects: parsed.projects,
             threads: mergeThreadsPreservingLiveTurns(
@@ -1492,6 +1496,129 @@ export default function AiWorkbenchView({
     },
     [focusedPaneId, onShowToast]
   );
+
+  const [createProjectModal, setCreateProjectModal] = useState<{
+    open: boolean;
+    folderId: string | null;
+  }>({ open: false, folderId: null });
+
+  const handleOpenCreateProject = useCallback(
+    (folderId: string | null = null) => {
+      if (!desktopSupported) {
+        onShowToast("AI 工作台需要在桌面端 Tauri 应用中使用");
+        return;
+      }
+      setCreateProjectModal({ open: true, folderId });
+    },
+    [desktopSupported, onShowToast]
+  );
+
+  const handleConfirmCreateProject = useCallback(
+    (payload: CreateProjectConfirmPayload) => {
+      const { info, outputDir, saveAsDefaultOutputDir, folderId } = payload;
+      const normalized = info.path.replace(/[\\/]+$/, "") || info.path;
+      const now = Date.now();
+      const existing = stateRef.current.projects.find(
+        (p) => !p.remote && p.path === normalized
+      );
+
+      if (existing) {
+        const existingThread = stateRef.current.threads.find(
+          (t) => t.projectId === existing.id
+        );
+        setState((prev) => ({
+          ...prev,
+          prefs: saveAsDefaultOutputDir
+            ? { ...prev.prefs, defaultProjectOutputDir: outputDir }
+            : prev.prefs,
+          projects:
+            folderId && !existing.folderId
+              ? prev.projects.map((p) =>
+                  p.id === existing.id ? { ...p, folderId } : p
+                )
+              : prev.projects,
+          activeProjectId: existing.id,
+          activeThreadId: existingThread?.id ?? prev.activeThreadId,
+        }));
+        if (existingThread) {
+          setSplitRoot((prev) =>
+            setPaneThreadInTree(prev, focusedPaneId, existingThread.id)
+          );
+        }
+        onShowToast(`已打开项目：${existing.name}`);
+        return;
+      }
+
+      const projectId = makeId("proj");
+      const threadId = makeId("thr");
+      const newProject: AiProject = {
+        id: projectId,
+        name: info.name || normalized.split(/[\\/]/).pop() || normalized,
+        path: normalized,
+        folderId,
+        isGitRepo: info.is_git_repo,
+        branch: info.branch,
+        collapsed: false,
+        addedAt: now,
+      };
+      const initialThread: AiThread = {
+        id: threadId,
+        projectId,
+        title: "新对话",
+        provider: stateRef.current.prefs.defaultProvider,
+        sandbox: stateRef.current.prefs.defaultSandbox,
+        autoApprove: stateRef.current.prefs.defaultAutoApprove,
+        worktree: null,
+        turns: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        prefs: saveAsDefaultOutputDir
+          ? { ...prev.prefs, defaultProjectOutputDir: outputDir }
+          : prev.prefs,
+        folders: folderId
+          ? prev.folders.map((f) =>
+              f.id === folderId ? { ...f, collapsed: false } : f
+            )
+          : prev.folders,
+        projects: [newProject, ...prev.projects],
+        threads: [initialThread, ...prev.threads],
+        activeProjectId: projectId,
+        activeThreadId: threadId,
+      }));
+      setSplitRoot((prev) =>
+        setPaneThreadInTree(prev, focusedPaneId, threadId)
+      );
+      onShowToast(`已新建项目：${newProject.name}`);
+    },
+    [focusedPaneId, onShowToast]
+  );
+
+  const handlePickDefaultProjectOutputDir = useCallback(async () => {
+    if (!desktopSupported) return;
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath:
+          stateRef.current.prefs.defaultProjectOutputDir.trim() || undefined,
+        title: "设置新建项目默认输出目录",
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        const clean = picked.trim();
+        setState((prev) => ({
+          ...prev,
+          prefs: { ...prev.prefs, defaultProjectOutputDir: clean },
+        }));
+        onShowToast(`已设置默认输出目录：${clean}`);
+      }
+    } catch (err) {
+      onShowToast(`打开目录选择器失败：${String(err)}`);
+    }
+  }, [desktopSupported, onShowToast]);
 
   const handleAddProject = useCallback(
     async (folderId: string | null = null) => {
@@ -3273,6 +3400,7 @@ export default function AiWorkbenchView({
               ? (content) => handleAddProjectMemory(project.id, content)
               : undefined
           }
+          onCreateProject={() => handleOpenCreateProject(null)}
           onAddProject={() => void handleAddProject()}
           onAddRemoteProject={() => handleOpenAddRemoteProject(null)}
         />
@@ -3586,6 +3714,7 @@ export default function AiWorkbenchView({
           providers={providers}
           defaultProvider={state.prefs.defaultProvider}
           customAcpBinary={state.prefs.customAcpBinary}
+          defaultProjectOutputDir={state.prefs.defaultProjectOutputDir}
           cliQuota={cliQuotaByKey[activeRemoteKey] ?? null}
           cliQuotaLoading={cliQuotaLoadingKey === activeRemoteKey}
           activeModelName={activeModelName}
@@ -3593,6 +3722,7 @@ export default function AiWorkbenchView({
             void refreshCliQuota(activeProject?.remote ?? null, true)
           }
           threadRuntime={sidebarRuntimeSummary}
+          onCreateProject={(fid) => handleOpenCreateProject(fid ?? null)}
           onAddProject={(fid) => void handleAddProject(fid ?? null)}
           onAddRemoteProject={(fid) => handleOpenAddRemoteProject(fid ?? null)}
           onEditRemoteProject={handleOpenEditRemoteProject}
@@ -3670,6 +3800,15 @@ export default function AiWorkbenchView({
               ...prev,
               prefs: { ...prev.prefs, customAcpBinary: bin },
             }))
+          }
+          onChangeDefaultProjectOutputDir={(dir: string) =>
+            setState((prev) => ({
+              ...prev,
+              prefs: { ...prev.prefs, defaultProjectOutputDir: dir },
+            }))
+          }
+          onPickDefaultProjectOutputDir={() =>
+            void handlePickDefaultProjectOutputDir()
           }
         />
       </aside>
@@ -4002,6 +4141,17 @@ export default function AiWorkbenchView({
 
       {/* Right-Click Context Menu for Split / Float / Close */}
       <ContextMenu menu={paneCtxMenu} onClose={() => setPaneCtxMenu(null)} />
+
+      {/* Create Local Project Modal */}
+      <CreateProjectModal
+        open={createProjectModal.open}
+        initialFolderId={createProjectModal.folderId}
+        folders={state.folders}
+        defaultOutputDir={state.prefs.defaultProjectOutputDir}
+        canBrowseDirectory={desktopSupported}
+        onClose={() => setCreateProjectModal({ open: false, folderId: null })}
+        onConfirm={handleConfirmCreateProject}
+      />
 
       {/* Add / Edit SSH Remote Linux Project Modal */}
       <RemoteProjectModal

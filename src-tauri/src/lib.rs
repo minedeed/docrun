@@ -351,6 +351,8 @@ pub fn run() {
             ai_wb_list_providers,
             ai_wb_cli_quota,
             ai_wb_list_ssh_hosts,
+            ai_wb_default_projects_dir,
+            ai_wb_create_project_workspace,
             ai_wb_inspect_workspace,
             ai_wb_thread_status,
             ai_wb_connect_thread,

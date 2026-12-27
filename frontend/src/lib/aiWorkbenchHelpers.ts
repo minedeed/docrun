@@ -256,6 +256,7 @@ export interface AiThread {
 export interface AiWorkbenchPrefs {
   defaultProvider: AgentProviderKind;
   customAcpBinary: string;
+  defaultProjectOutputDir: string;
   defaultSandbox: boolean;
   defaultAutoApprove: boolean;
   showInspector: boolean;
@@ -592,12 +593,42 @@ export const WORKBENCH_SLASH_COMMANDS: WorkbenchSlashCommand[] = [
 export const DEFAULT_WORKBENCH_PREFS: AiWorkbenchPrefs = {
   defaultProvider: "antigravity",
   customAcpBinary: "",
+  defaultProjectOutputDir: "",
   defaultSandbox: false,
   defaultAutoApprove: true,
   showInspector: true,
   sidebarWidth: 264,
   inspectorWidth: 360,
 };
+
+/** Validate a new local project directory name; returns an error message or null when valid. */
+export function validateNewProjectName(raw: string): string | null {
+  const name = raw.trim();
+  if (!name) return "请输入项目名称";
+  if (name === "." || name === "..") return "项目名称不能为 . 或 ..";
+  if (/[\\/]/.test(name)) return "项目名称不能包含路径分隔符 / 或 \\";
+  if (/[<>:"|?*\x00-\x1f]/.test(name)) {
+    return "项目名称不能包含 < > : \" | ? * 等非法字符";
+  }
+  if (/[. ]$/.test(name)) return "项目名称末尾不能是点号或空格";
+  return null;
+}
+
+/** Preview the full output path for a newly created project under `outputDir`. */
+export function joinProjectOutputPath(
+  outputDir: string,
+  projectName: string
+): string {
+  const dir = outputDir.trim();
+  const name = projectName.trim();
+  if (!dir) return name;
+  if (!name) return dir;
+  const usesBackslash = dir.includes("\\") && !dir.includes("/");
+  const sep = usesBackslash ? "\\" : "/";
+  const trimmedDir = dir.replace(/[\\/]+$/, "");
+  if (!trimmedDir) return `${sep}${name}`;
+  return `${trimmedDir}${sep}${name}`;
+}
 
 export const LOCAL_STORAGE_FALLBACK_KEY = "docrun_ai_workbench_state_v1";
 
@@ -776,6 +807,10 @@ export function parsePersistedWorkbenchState(
     const prefs: AiWorkbenchPrefs = {
       ...DEFAULT_WORKBENCH_PREFS,
       ...(parsed.prefs ?? {}),
+      defaultProjectOutputDir:
+        typeof parsed.prefs?.defaultProjectOutputDir === "string"
+          ? parsed.prefs.defaultProjectOutputDir
+          : DEFAULT_WORKBENCH_PREFS.defaultProjectOutputDir,
     };
     const validThreadIds = new Set(threads.map((t) => t.id));
     const activeThreadId =

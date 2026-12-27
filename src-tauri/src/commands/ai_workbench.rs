@@ -16,10 +16,11 @@ use crate::state::AppState;
 
 #[cfg(desktop)]
 use crate::ai_workbench::{
-    create_git_worktree, fetch_cli_quota, get_git_file_diff, inspect_workspace,
-    list_available_providers, list_git_changes, list_project_files_remote, list_ssh_config_hosts,
-    load_workbench_state, merge_git_worktree, read_clipboard_images_native,
-    read_context_file_remote, remove_git_worktree, revert_git_file, save_workbench_state,
+    create_git_worktree, create_project_workspace, default_projects_dir, fetch_cli_quota,
+    get_git_file_diff, inspect_workspace, list_available_providers, list_git_changes,
+    list_project_files_remote, list_ssh_config_hosts, load_workbench_state, merge_git_worktree,
+    read_clipboard_images_native, read_context_file_remote, remove_git_worktree, revert_git_file,
+    save_workbench_state,
 };
 
 #[tauri::command]
@@ -69,6 +70,35 @@ pub async fn ai_wb_list_providers(
     {
         let _ = custom_binary;
         Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_default_projects_dir() -> Result<String, String> {
+    #[cfg(desktop)]
+    {
+        Ok(default_projects_dir())
+    }
+    #[cfg(not(desktop))]
+    {
+        Ok(String::new())
+    }
+}
+
+#[tauri::command]
+pub async fn ai_wb_create_project_workspace(
+    parent_dir: String,
+    project_name: String,
+    init_git: Option<bool>,
+) -> Result<WorkspaceInfo, String> {
+    #[cfg(desktop)]
+    {
+        create_project_workspace(&parent_dir, &project_name, init_git.unwrap_or(true)).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (parent_dir, project_name, init_git);
+        Err("AI 工作台新建本地项目需要在桌面端或已联机主机上执行".to_string())
     }
 }
 
@@ -677,11 +707,14 @@ pub(crate) fn floating_window_label(win_id: &str) -> String {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiWorkbenchStatePatch {
+    pub upsert_project: Option<serde_json::Value>,
     pub upsert_thread: Option<serde_json::Value>,
     pub delete_thread_id: Option<String>,
     pub floating_chats: Option<serde_json::Value>,
+    pub active_project_id: Option<String>,
     pub active_thread_id: Option<String>,
     pub default_auto_approve: Option<bool>,
+    pub default_project_output_dir: Option<String>,
     pub project_id_for_memories: Option<String>,
     pub memories: Option<serde_json::Value>,
 }
@@ -863,6 +896,22 @@ pub(crate) async fn ai_wb_patch_state_inner(
                 root = serde_json::json!({});
             }
             if let Some(obj) = root.as_object_mut() {
+                if let Some(project_val) = patch.upsert_project {
+                    if let Some(pid) = project_val.get("id").and_then(|v| v.as_str()) {
+                        let projects = obj
+                            .entry("projects")
+                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                        if let Some(arr) = projects.as_array_mut() {
+                            if let Some(slot) = arr.iter_mut().find(|item| {
+                                item.get("id").and_then(|v| v.as_str()) == Some(pid)
+                            }) {
+                                *slot = project_val;
+                            } else {
+                                arr.insert(0, project_val);
+                            }
+                        }
+                    }
+                }
                 if let Some(thread_val) = patch.upsert_thread {
                     if let Some(tid) = thread_val.get("id").and_then(|v| v.as_str()) {
                         let threads = obj
@@ -902,8 +951,25 @@ pub(crate) async fn ai_wb_patch_state_inner(
                         );
                     }
                 }
+                if let Some(output_dir) = patch.default_project_output_dir {
+                    let prefs = obj
+                        .entry("prefs")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(prefs_obj) = prefs.as_object_mut() {
+                        prefs_obj.insert(
+                            "defaultProjectOutputDir".to_string(),
+                            serde_json::Value::String(output_dir),
+                        );
+                    }
+                }
                 if let Some(floats) = patch.floating_chats {
                     obj.insert("floatingChats".to_string(), floats);
+                }
+                if let Some(active_pid) = patch.active_project_id {
+                    obj.insert(
+                        "activeProjectId".to_string(),
+                        serde_json::Value::String(active_pid),
+                    );
                 }
                 if let Some(active_tid) = patch.active_thread_id {
                     obj.insert(

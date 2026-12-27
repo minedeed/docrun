@@ -8,6 +8,7 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   Loader2,
   MessageSquarePlus,
@@ -85,6 +86,9 @@ import {
 import WorkbenchChatCanvas from "./WorkbenchChatCanvas";
 import WorkbenchComposer, { type VaultNoteRef } from "./WorkbenchComposer";
 import WorkbenchInspector from "./WorkbenchInspector";
+import CreateProjectModal, {
+  type CreateProjectConfirmPayload,
+} from "./CreateProjectModal";
 
 const EMPTY_MEMORIES: AiMemoryItem[] = [];
 const EMPTY_ATTACHMENTS: AiContextAttachment[] = [];
@@ -150,6 +154,7 @@ export default function MobileRemoteWorkbench({
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
 
@@ -2147,8 +2152,9 @@ export default function MobileRemoteWorkbench({
                       handleAddProjectMemory(activeProject.id, content)
                   : undefined
               }
+              onCreateProject={() => setCreateProjectOpen(true)}
               onAddProject={() => {
-                onShowToast("请在电脑端添加新项目目录，手机端刷新即可同步");
+                setCreateProjectOpen(true);
               }}
             />
           </div>
@@ -2268,6 +2274,20 @@ export default function MobileRemoteWorkbench({
                 电脑端项目与会话（{clientStatus?.host_name}）
               </span>
               <div className="flex shrink-0 items-center gap-1.5">
+                {clientStatus?.connected && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPickerOpen(false);
+                      setCreateProjectOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[10.5px] font-medium text-sky-200"
+                    title="在电脑端输出目录下新建项目"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                    <span>新建项目</span>
+                  </button>
+                )}
                 {activeThread && activeProject && (
                   activeStatus?.connected ? (
                     <button
@@ -2311,8 +2331,21 @@ export default function MobileRemoteWorkbench({
             </div>
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain touch-pan-y p-3">
               {state.projects.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-500">
-                  电脑端 AI 工作台暂无项目，请先在电脑上添加一个项目目录。
+                <div className="flex flex-col items-center gap-3 py-8 text-center text-xs text-slate-500">
+                  <div>电脑端 AI 工作台暂无项目，可直接新建一个项目。</div>
+                  {clientStatus?.connected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPickerOpen(false);
+                        setCreateProjectOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>在电脑端新建项目</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 renderFolderTree(null, 0)
@@ -2321,6 +2354,67 @@ export default function MobileRemoteWorkbench({
           </div>
         </div>
       )}
+
+      {/* Create Project on Connected Desktop Host */}
+      <CreateProjectModal
+        open={createProjectOpen}
+        initialFolderId={null}
+        folders={state.folders}
+        defaultOutputDir={state.prefs.defaultProjectOutputDir}
+        canBrowseDirectory={false}
+        hostHint={clientStatus?.host_name ?? null}
+        onClose={() => setCreateProjectOpen(false)}
+        onConfirm={(payload: CreateProjectConfirmPayload) => {
+          const { info, outputDir, saveAsDefaultOutputDir, folderId } = payload;
+          const normalized = info.path.replace(/[\\/]+$/, "") || info.path;
+          const now = Date.now();
+          const projectId = makeId("proj");
+          const threadId = makeId("thr");
+          const newProject: AiProject = {
+            id: projectId,
+            name: info.name || normalized.split(/[\\/]/).pop() || normalized,
+            path: normalized,
+            folderId,
+            isGitRepo: info.is_git_repo,
+            branch: info.branch,
+            collapsed: false,
+            addedAt: now,
+          };
+          const initialThread: AiThread = {
+            id: threadId,
+            projectId,
+            title: "新对话",
+            provider: stateRef.current.prefs.defaultProvider,
+            sandbox: stateRef.current.prefs.defaultSandbox,
+            autoApprove: stateRef.current.prefs.defaultAutoApprove,
+            worktree: null,
+            turns: [],
+            createdAt: now,
+            updatedAt: now,
+          };
+          setState((prev) => ({
+            ...prev,
+            prefs: saveAsDefaultOutputDir
+              ? { ...prev.prefs, defaultProjectOutputDir: outputDir }
+              : prev.prefs,
+            projects: [newProject, ...prev.projects],
+            threads: [initialThread, ...prev.threads],
+            activeProjectId: projectId,
+            activeThreadId: threadId,
+          }));
+          setActiveThreadId(threadId);
+          void aiWbPatchState({
+            upsertProject: newProject,
+            upsertThread: compactThreadForPersistence(initialThread),
+            activeProjectId: projectId,
+            activeThreadId: threadId,
+            ...(saveAsDefaultOutputDir
+              ? { defaultProjectOutputDir: outputDir }
+              : {}),
+          }).catch(() => {});
+          onShowToast(`已在电脑端新建项目：${newProject.name}`);
+        }}
+      />
 
       {/* Full Inspector Drawer (Git Diff + Revert + Worktree Merge + Activity + Project Memory) */}
       {inspectorOpen && (

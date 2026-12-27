@@ -2260,7 +2260,15 @@ pub async fn inspect_workspace(path: &Path, remote: Option<&RemoteSshConfig>) ->
         let b = br_out.trim().to_string();
         if b.is_empty() { None } else { Some(b) }
     } else {
-        None
+        let (ok_sym, sym_out, _) = run_git(path, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap_or((false, String::new(), String::new()));
+        if ok_sym {
+            let b = sym_out.trim().to_string();
+            if b.is_empty() { None } else { Some(b) }
+        } else {
+            None
+        }
     };
 
     let (ok_st, st_out, _) = run_git(path, &["status", "--porcelain=v1", "-uall"])
@@ -2283,6 +2291,119 @@ pub async fn inspect_workspace(path: &Path, remote: Option<&RemoteSshConfig>) ->
         remote_agy_path: None,
         error: None,
     }
+}
+
+/// Expand leading `~` or `~/` (or `~\` on Windows) into the current user's home directory.
+pub(crate) fn expand_local_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Validate a single directory name for creating a new project folder.
+pub(crate) fn validate_project_folder_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("请输入项目名称".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("项目名称不能为 . 或 ..".to_string());
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("项目名称不能包含路径分隔符 / 或 \\".to_string());
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("项目名称包含非法字符（如 < > : \" | ? *）".to_string());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("项目名称末尾不能是点号或空格".to_string());
+    }
+    Ok(name.to_string())
+}
+
+/// Return a sensible default parent directory for newly created local projects.
+#[cfg(desktop)]
+pub fn default_projects_dir() -> String {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = PathBuf::from(home);
+        for candidate in ["projects", "Projects", "workspace", "Workspace"] {
+            let p = home_path.join(candidate);
+            if p.is_dir() {
+                return p.to_string_lossy().to_string();
+            }
+        }
+        return home_path.join("projects").to_string_lossy().to_string();
+    }
+    String::new()
+}
+
+/// Create a brand-new local project directory under `parent_dir/project_name` and optionally run `git init`.
+#[cfg(desktop)]
+pub async fn create_project_workspace(
+    parent_dir: &str,
+    project_name: &str,
+    init_git: bool,
+) -> Result<WorkspaceInfo, String> {
+    let clean_name = validate_project_folder_name(project_name)?;
+    let trimmed_parent = parent_dir.trim();
+    if trimmed_parent.is_empty() {
+        return Err("请先设置或选择项目输出目录".to_string());
+    }
+    let resolved_parent = expand_local_tilde_path(trimmed_parent);
+    if resolved_parent.exists() && !resolved_parent.is_dir() {
+        return Err(format!(
+            "输出目录路径不是文件夹：{}",
+            resolved_parent.display()
+        ));
+    }
+    std::fs::create_dir_all(&resolved_parent).map_err(|e| {
+        format!(
+            "无法创建输出目录 {}：{e}",
+            resolved_parent.display()
+        )
+    })?;
+
+    let target_dir = resolved_parent.join(&clean_name);
+    if target_dir.exists() {
+        if !target_dir.is_dir() {
+            return Err(format!(
+                "目标路径已存在且不是文件夹：{}",
+                target_dir.display()
+            ));
+        }
+        let mut entries = std::fs::read_dir(&target_dir)
+            .map_err(|e| format!("无法读取目标目录 {}：{e}", target_dir.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "目标目录已存在且非空：{}。请更换项目名称，或直接“打开已有项目”。",
+                target_dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("无法创建项目目录 {}：{e}", target_dir.display()))?;
+    }
+
+    if init_git && !target_dir.join(".git").exists() {
+        let _ = run_git(&target_dir, &["init"]).await;
+    }
+
+    let canonical = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    Ok(inspect_workspace(&canonical, None).await)
 }
 
 #[cfg(desktop)]
@@ -4682,5 +4803,49 @@ __DOCRUN_SEC_STAGED__
         assert_eq!(gemini.buckets[1].used_percent, 13);
         assert_eq!(snap.groups[1].buckets[0].used_percent, 0);
         assert_eq!(snap.groups[1].buckets[0].remaining_percent, 100);
+    }
+
+    #[test]
+    fn test_validate_project_folder_name() {
+        assert_eq!(validate_project_folder_name("  my-app_01 ").unwrap(), "my-app_01");
+        assert!(validate_project_folder_name("").is_err());
+        assert!(validate_project_folder_name(".").is_err());
+        assert!(validate_project_folder_name("..").is_err());
+        assert!(validate_project_folder_name("../escape").is_err());
+        assert!(validate_project_folder_name("a/b").is_err());
+        assert!(validate_project_folder_name("a\\b").is_err());
+        assert!(validate_project_folder_name("bad:name").is_err());
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn test_create_project_workspace_and_non_empty_guard() {
+        let tmp_root = std::env::temp_dir()
+            .join(format!("docrun-new-proj-test-{}", uuid::Uuid::new_v4()));
+        let output_dir = tmp_root.join("nested-output");
+
+        let info = create_project_workspace(
+            output_dir.to_str().unwrap(),
+            "demo-project",
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(info.exists);
+        assert_eq!(info.name, "demo-project");
+        assert!(PathBuf::from(&info.path).is_dir());
+
+        // Write a file inside the created project and ensure re-creating fails safely
+        std::fs::write(PathBuf::from(&info.path).join("README.md"), "# demo\n").unwrap();
+        let dup_err = create_project_workspace(
+            output_dir.to_str().unwrap(),
+            "demo-project",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_err.contains("非空"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

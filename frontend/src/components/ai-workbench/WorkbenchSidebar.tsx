@@ -38,6 +38,7 @@ import {
   SidebarCliQuotaMinimizedPill,
 } from "./CliQuotaBadge";
 import CreateFolderModal from "./CreateFolderModal";
+import { DefaultOutputDirSettingRow } from "./CreateProjectModal";
 import {
   countProjectsInFolderSubtree,
   formatProjectLocation,
@@ -57,6 +58,7 @@ interface WorkbenchSidebarProps {
   providers: AgentProviderInfo[];
   defaultProvider: AgentProviderKind;
   customAcpBinary: string;
+  defaultProjectOutputDir: string;
   cliQuota?: CliQuotaSnapshot | null;
   cliQuotaLoading?: boolean;
   activeModelName?: string | null;
@@ -70,6 +72,7 @@ interface WorkbenchSidebarProps {
       unread?: boolean;
     }
   >;
+  onCreateProject: (folderId?: string | null) => void;
   onAddProject: (folderId?: string | null) => void;
   onAddRemoteProject: (folderId?: string | null) => void;
   onEditRemoteProject?: (project: AiProject) => void;
@@ -91,6 +94,8 @@ interface WorkbenchSidebarProps {
   onDeleteThread: (threadId: string) => void;
   onChangeDefaultProvider: (provider: AgentProviderKind) => void;
   onChangeCustomAcpBinary: (binary: string) => void;
+  onChangeDefaultProjectOutputDir: (dir: string) => void;
+  onPickDefaultProjectOutputDir?: () => void;
 }
 
 type DragPayload =
@@ -106,11 +111,13 @@ function WorkbenchSidebarImpl({
   providers,
   defaultProvider,
   customAcpBinary,
+  defaultProjectOutputDir,
   cliQuota,
   cliQuotaLoading,
   activeModelName,
   onRefreshCliQuota,
   threadRuntime,
+  onCreateProject,
   onAddProject,
   onAddRemoteProject,
   onEditRemoteProject,
@@ -132,6 +139,8 @@ function WorkbenchSidebarImpl({
   onDeleteThread,
   onChangeDefaultProvider,
   onChangeCustomAcpBinary,
+  onChangeDefaultProjectOutputDir,
+  onPickDefaultProjectOutputDir,
 }: WorkbenchSidebarProps) {
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -180,23 +189,29 @@ function WorkbenchSidebarImpl({
     e.preventDefault();
     const items: ContextMenuItem[] = [
       {
-        id: "new-root-folder",
-        label: "新建分组目录…",
-        icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
-        onClick: () => openCreateFolderModal(null),
+        id: "create-root-project",
+        label: "新建本地项目…",
+        icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
+        onClick: () => onCreateProject(null),
       },
       {
         id: "add-root-project",
-        label: "添加本地项目…",
-        icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
+        label: "打开已有本地项目…",
+        icon: <FolderOpen className="h-3.5 w-3.5 text-sky-300" />,
         onClick: () => onAddProject(null),
       },
       {
         id: "add-root-remote-project",
         label: "连接 SSH 远程项目…",
         icon: <Server className="h-3.5 w-3.5 text-emerald-400" />,
-        dividerAfter: Boolean(onSetAllCollapsed && (folders.length > 0 || projects.length > 0)),
         onClick: () => onAddRemoteProject(null),
+      },
+      {
+        id: "new-root-folder",
+        label: "新建分组目录…",
+        icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
+        dividerAfter: Boolean(onSetAllCollapsed && (folders.length > 0 || projects.length > 0)),
+        onClick: () => openCreateFolderModal(null),
       },
     ];
     if (onSetAllCollapsed && (folders.length > 0 || projects.length > 0)) {
@@ -246,19 +261,28 @@ function WorkbenchSidebarImpl({
       y: e.clientY,
       items: [
         {
-          id: "new-subfolder",
-          label: "新建子目录…",
-          icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
-          onClick: () => openCreateFolderModal(folder.id),
+          id: "create-project-in-folder",
+          label: "在此分组下新建项目…",
+          icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
+          onClick: () => {
+            if (folder.collapsed) onToggleFolderCollapsed(folder.id);
+            onCreateProject(folder.id);
+          },
         },
         {
           id: "add-project-in-folder",
-          label: "添加本地项目到此目录…",
-          icon: <Plus className="h-3.5 w-3.5 text-sky-400" />,
+          label: "打开已有项目到此目录…",
+          icon: <FolderOpen className="h-3.5 w-3.5 text-sky-300" />,
           onClick: () => {
             if (folder.collapsed) onToggleFolderCollapsed(folder.id);
             onAddProject(folder.id);
           },
+        },
+        {
+          id: "new-subfolder",
+          label: "新建子目录…",
+          icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
+          onClick: () => openCreateFolderModal(folder.id),
         },
         {
           id: "add-remote-project-in-folder",
@@ -967,12 +991,23 @@ function WorkbenchSidebarImpl({
                 type="button"
                 onClick={() => {
                   if (folder.collapsed) onToggleFolderCollapsed(folder.id);
+                  onCreateProject(folder.id);
+                }}
+                className="rounded p-1 text-slate-400 hover:bg-slate-700/80 hover:text-sky-300"
+                title="在此分组下新建本地项目"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (folder.collapsed) onToggleFolderCollapsed(folder.id);
                   onAddProject(folder.id);
                 }}
                 className="rounded p-1 text-slate-400 hover:bg-slate-700/80 hover:text-sky-300"
-                title="添加本地项目到此目录"
+                title="打开已有本地项目到此目录"
               >
-                <Plus className="h-3 w-3" />
+                <FolderOpen className="h-3 w-3" />
               </button>
               <button
                 type="button"
@@ -1061,11 +1096,19 @@ function WorkbenchSidebarImpl({
           <button
             type="button"
             onClick={() => onAddProject(null)}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 text-[11px] font-medium text-slate-200 transition hover:border-sky-400/50 hover:bg-sky-500/15 hover:text-sky-200"
-            title="选择任意本地项目目录添加到工作台"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-700/80 bg-slate-800/70 text-slate-300 transition hover:border-sky-400/50 hover:bg-sky-500/15 hover:text-sky-200"
+            title="打开已有本地项目目录"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onCreateProject(null)}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/15 px-2 text-[11px] font-medium text-sky-200 transition hover:border-sky-400/70 hover:bg-sky-500/25 hover:text-sky-100"
+            title="在输出目录下新建本地项目"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>项目</span>
+            <span>新建</span>
           </button>
         </div>
       </div>
@@ -1101,11 +1144,19 @@ function WorkbenchSidebarImpl({
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => onAddProject(null)}
+                onClick={() => onCreateProject(null)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-200 ring-1 ring-sky-500/40 transition hover:bg-sky-500/30"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>添加本地项目</span>
+                <span>新建项目</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddProject(null)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-400/50 hover:text-sky-200"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>打开已有项目</span>
               </button>
               <button
                 type="button"
@@ -1244,6 +1295,13 @@ function WorkbenchSidebarImpl({
                 className="w-full rounded border border-slate-700/80 bg-slate-950 px-2 py-1 font-mono text-[10.5px] text-slate-200 placeholder:text-slate-600 focus:border-sky-500/60 focus:outline-none"
               />
             </div>
+
+            <DefaultOutputDirSettingRow
+              value={defaultProjectOutputDir}
+              canBrowse={Boolean(onPickDefaultProjectOutputDir)}
+              onChange={onChangeDefaultProjectOutputDir}
+              onBrowse={onPickDefaultProjectOutputDir}
+            />
           </div>
         )}
       </div>
@@ -1295,6 +1353,7 @@ const WorkbenchSidebar = memo(WorkbenchSidebarImpl, (prev, next) => {
     prev.providers === next.providers &&
     prev.defaultProvider === next.defaultProvider &&
     prev.customAcpBinary === next.customAcpBinary &&
+    prev.defaultProjectOutputDir === next.defaultProjectOutputDir &&
     prev.cliQuota === next.cliQuota &&
     prev.cliQuotaLoading === next.cliQuotaLoading &&
     prev.activeModelName === next.activeModelName &&

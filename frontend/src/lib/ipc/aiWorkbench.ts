@@ -251,6 +251,23 @@ export async function aiWbListSshHosts(): Promise<SshHostEntry[]> {
   return callAiWb<SshHostEntry[]>("ai_wb_list_ssh_hosts");
 }
 
+export async function aiWbDefaultProjectsDir(): Promise<string> {
+  if (!isAiWorkbenchAvailable()) return "";
+  return callAiWb<string>("ai_wb_default_projects_dir");
+}
+
+export async function aiWbCreateProjectWorkspace(opts: {
+  parentDir: string;
+  projectName: string;
+  initGit?: boolean;
+}): Promise<WorkspaceInfo> {
+  return callAiWb<WorkspaceInfo>("ai_wb_create_project_workspace", {
+    parentDir: opts.parentDir,
+    projectName: opts.projectName,
+    initGit: opts.initGit ?? true,
+  });
+}
+
 export async function aiWbInspectWorkspace(
   path: string,
   remote?: RemoteSshConfig | null
@@ -579,11 +596,14 @@ export async function aiWbSaveState(jsonPayload: string): Promise<void> {
 }
 
 export interface AiWorkbenchStatePatch {
+  upsertProject?: unknown;
   upsertThread?: unknown;
   deleteThreadId?: string;
   floatingChats?: unknown;
+  activeProjectId?: string;
   activeThreadId?: string;
   defaultAutoApprove?: boolean;
+  defaultProjectOutputDir?: string;
   projectIdForMemories?: string;
   memories?: unknown;
 }

@@ -77,6 +77,7 @@ interface WorkbenchChatCanvasProps {
   onInsertToNote: (markdown: string) => void;
   onCreateNote: (title: string, content: string) => void;
   onSaveMemory?: (content: string) => void;
+  onCreateProject?: () => void;
   onAddProject: () => void;
   onAddRemoteProject?: () => void;
 }
@@ -816,6 +817,7 @@ export default function WorkbenchChatCanvas({
   onInsertToNote,
   onCreateNote,
   onSaveMemory,
+  onCreateProject,
   onAddProject,
   onAddRemoteProject,
 }: WorkbenchChatCanvasProps) {
@@ -980,13 +982,27 @@ export default function WorkbenchChatCanvas({
           独立于笔记库的 Codex 风格本地/远程 Agent 窗口。添加本地目录或通过 SSH 连接另一台 Linux 项目，开启多条并行线程、Git Worktree 隔离与实时 Diff 审阅。
         </p>
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          {onCreateProject && (
+            <button
+              type="button"
+              onClick={onCreateProject}
+              className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span>新建项目</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onAddProject}
-            className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+            className={
+              onCreateProject
+                ? "inline-flex items-center gap-2 rounded-xl border border-sky-500/45 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 shadow-md transition hover:bg-sky-500/25"
+                : "inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+            }
           >
             <FolderGit2 className="h-4 w-4" />
-            <span>添加本地项目</span>
+            <span>{onCreateProject ? "打开已有项目" : "添加本地项目"}</span>
           </button>
           {onAddRemoteProject && (
             <button

@@ -33,6 +33,7 @@ import {
   isImageFileUriText,
   isLikelyImageFile,
   isProviderAutoConnectable,
+  joinProjectOutputPath,
   listLeafPaneLayouts,
   listLeafPanes,
   mergeFloatingChatWindows,
@@ -48,6 +49,7 @@ import {
   removeThreadsFromAllFloatingWindows,
   replaceDeletedThreadInTree,
   sanitizeRemoteSshConfig,
+  validateNewProjectName,
   selectPrimaryCliQuota,
   serializeWorkbenchStateForDisk,
   setPaneThreadInTree,
@@ -1130,5 +1132,36 @@ describe("aiWorkbenchHelpers", () => {
       "Intro",
       "```rust\nfn main() {\n\n  println!(\"hi\");",
     ]);
+  });
+
+  it("validates new project names, previews output paths, and persists defaultProjectOutputDir", () => {
+    expect(validateNewProjectName("my-new-app")).toBeNull();
+    expect(validateNewProjectName("  docrun_cli  ")).toBeNull();
+    expect(validateNewProjectName("")).toBeTruthy();
+    expect(validateNewProjectName("..")).toBeTruthy();
+    expect(validateNewProjectName("a/b")).toBeTruthy();
+    expect(validateNewProjectName("bad:name")).toBeTruthy();
+    expect(validateNewProjectName("trailing.")).toBeTruthy();
+
+    expect(joinProjectOutputPath("/home/deed/projects/", "demo")).toBe(
+      "/home/deed/projects/demo"
+    );
+    expect(joinProjectOutputPath("C:\\Users\\deed\\Projects\\", "demo")).toBe(
+      "C:\\Users\\deed\\Projects\\demo"
+    );
+    expect(joinProjectOutputPath("~/projects", "my-app")).toBe(
+      "~/projects/my-app"
+    );
+
+    const parsed = parsePersistedWorkbenchState(
+      JSON.stringify({
+        version: 1,
+        folders: [],
+        projects: [],
+        threads: [],
+        prefs: { defaultProjectOutputDir: "/home/deed/projects" },
+      })
+    );
+    expect(parsed.prefs.defaultProjectOutputDir).toBe("/home/deed/projects");
   });
 });
