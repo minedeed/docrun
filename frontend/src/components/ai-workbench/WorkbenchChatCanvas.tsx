@@ -58,6 +58,7 @@ interface WorkbenchChatCanvasProps {
   pendingPerms: AcpPendingPermission[];
   errorMsg: string | null;
   showInspector: boolean;
+  hideHeader?: boolean;
   isMultiPane?: boolean;
   isFocused?: boolean;
   scrollToTurn?: { threadId: string; turnId: string; nonce: number } | null;
@@ -782,6 +783,7 @@ export default function WorkbenchChatCanvas({
   pendingPerms,
   errorMsg,
   showInspector,
+  hideHeader = false,
   isMultiPane = false,
   isFocused = true,
   scrollToTurn = null,
@@ -1001,6 +1003,7 @@ export default function WorkbenchChatCanvas({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Thread Top Sub-header */}
+      {!hideHeader && (
       <div
         className={`flex shrink-0 items-center justify-between gap-2 border-b px-3.5 py-2 transition ${
           isMultiPane && isFocused
@@ -1153,6 +1156,7 @@ export default function WorkbenchChatCanvas({
           )}
         </div>
       </div>
+      )}
 
       {/* Error Banner */}
       {errorMsg && (

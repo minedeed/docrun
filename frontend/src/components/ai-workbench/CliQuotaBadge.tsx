@@ -236,7 +236,7 @@ export function ComposerCliQuotaPill({
         <div
           role="dialog"
           aria-label="CLI 配额使用详情"
-          className="docrun-popover absolute bottom-full right-0 z-40 mb-1.5 w-[264px] rounded-xl border border-slate-700/90 bg-slate-900/95 p-3 shadow-2xl backdrop-blur"
+          className="docrun-popover absolute bottom-full right-0 z-40 mb-1.5 w-[min(264px,calc(100vw-1.5rem))] rounded-xl border border-slate-700/90 bg-slate-900/95 p-3 shadow-2xl backdrop-blur"
         >
           <QuotaBreakdownList
             quota={quota}

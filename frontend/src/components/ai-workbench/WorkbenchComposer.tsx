@@ -479,8 +479,10 @@ export default function WorkbenchComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
-  }, [input]);
+    const minH = mobileMode ? 36 : 44;
+    const maxH = mobileMode ? 128 : 180;
+    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+  }, [input, mobileMode]);
 
   const applyMentionItem = useCallback(
     (item: MentionItem) => {
@@ -1059,10 +1061,10 @@ export default function WorkbenchComposer({
         )}
 
         {/* Textarea */}
-        <div className="px-3.5 pt-2.5 pb-1.5">
+        <div className={mobileMode ? "px-3 pt-2 pb-1" : "px-3.5 pt-2.5 pb-1.5"}>
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={mobileMode ? 1 : 2}
             value={input}
             disabled={!cwd}
             onChange={(e) => {
@@ -1083,17 +1085,252 @@ export default function WorkbenchComposer({
                   : "请先在左侧添加一个本地项目目录…"
                 : streaming && onQueueTask
                   ? mobileMode
-                    ? "Agent 正在执行… 继续输入将加入连续任务队列"
+                    ? "正在执行… 继续输入加入任务队列"
                     : "Agent 正在执行… 继续输入下一条任务将自动加入连续队列（Enter 排队，Shift+Enter 换行）"
                   : mobileMode
-                    ? "给电脑端 Agent 下达任务… 输入 @ 引用文件/笔记，点图标选图，/ 查看指令"
+                    ? "给 Agent 下达任务… @ 引用，/ 指令"
                     : "给 Agent 下达任务… 输入 @ 引用文件、@笔记 引用笔记、Ctrl+V 粘贴图片，/ 查看指令（Enter 发送，Shift+Enter 换行）"
             }
-            className="w-full resize-none bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
+            className={`w-full resize-none bg-transparent leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50 ${
+              mobileMode ? "text-[13px]" : "text-sm"
+            }`}
           />
         </div>
 
         {/* Bottom Controls Toolbar */}
+        {mobileMode ? (
+          <div className="space-y-1.5 px-2.5 pb-2 pt-0.5 text-[11px]">
+            {/* Row 1: Model + Reasoning Effort + Approval Mode + Quota (single balanced line) */}
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                {modelOption && modelOption.options.length > 0 && (
+                  <CompactToolbarSelect
+                    value={modelOption.current_value}
+                    options={modelOption.options.map((opt) => ({
+                      value: opt.value,
+                      label: opt.name,
+                    }))}
+                    onChange={(val) => onChangeConfigOption(modelOption.id, val)}
+                    title="切换模型"
+                    maxLabelWidthClass="max-w-[98px]"
+                    menuAlign="left"
+                    buttonClassName="border-slate-800 bg-slate-950/80 text-slate-200 hover:border-slate-700"
+                    isOpen={openToolbarMenu === "model"}
+                    onToggle={() =>
+                      setOpenToolbarMenu((cur) => (cur === "model" ? null : "model"))
+                    }
+                    onClose={() =>
+                      setOpenToolbarMenu((cur) => (cur === "model" ? null : cur))
+                    }
+                  />
+                )}
+
+                {effortOption && effortOption.options.length > 0 && (
+                  <CompactToolbarSelect
+                    value={effortOption.current_value}
+                    options={effortOption.options.map((opt) => ({
+                      value: opt.value,
+                      label: opt.name,
+                    }))}
+                    onChange={(val) => onChangeConfigOption(effortOption.id, val)}
+                    title="推理深度"
+                    maxLabelWidthClass="max-w-[54px]"
+                    menuAlign="left"
+                    buttonClassName="border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700"
+                    isOpen={openToolbarMenu === "effort"}
+                    onToggle={() =>
+                      setOpenToolbarMenu((cur) => (cur === "effort" ? null : "effort"))
+                    }
+                    onClose={() =>
+                      setOpenToolbarMenu((cur) => (cur === "effort" ? null : cur))
+                    }
+                  />
+                )}
+
+                <CompactToolbarSelect
+                  value={currentPermissionValue}
+                  options={unifiedPermissionOptions.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                  }))}
+                  onChange={(val) => onSelectPermissionMode(val)}
+                  title={
+                    currentPermissionValue === FULL_AUTO_MODE_VALUE
+                      ? "全自动模式：自动批准所有工具与命令权限"
+                      : "切换审批与执行权限模式"
+                  }
+                  maxLabelWidthClass="max-w-[80px]"
+                  menuAlign="right"
+                  buttonClassName={
+                    currentPermissionValue === FULL_AUTO_MODE_VALUE
+                      ? "border-amber-400/50 bg-amber-500/15 font-medium text-amber-200 hover:border-amber-400"
+                      : currentPermissionValue === "plan"
+                        ? "border-sky-500/40 bg-sky-500/12 font-medium text-sky-200 hover:border-sky-400"
+                        : "border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700"
+                  }
+                  isOpen={openToolbarMenu === "mode"}
+                  onToggle={() =>
+                    setOpenToolbarMenu((cur) => (cur === "mode" ? null : "mode"))
+                  }
+                  onClose={() =>
+                    setOpenToolbarMenu((cur) => (cur === "mode" ? null : cur))
+                  }
+                />
+              </div>
+
+              <div className="flex shrink-0 items-center">
+                <ComposerCliQuotaPill
+                  quota={cliQuota ?? null}
+                  loading={cliQuotaLoading}
+                  activeModelName={activeModelName}
+                  isOpen={openToolbarMenu === "quota"}
+                  onToggle={() =>
+                    setOpenToolbarMenu((cur) => (cur === "quota" ? null : "quota"))
+                  }
+                  onClose={() =>
+                    setOpenToolbarMenu((cur) => (cur === "quota" ? null : cur))
+                  }
+                  onRefresh={onRefreshCliQuota}
+                />
+              </div>
+            </div>
+
+            {/* Row 2: Attachment/Context Tools (left) + Primary Send/Stop Action (right) */}
+            <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-1.5">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!cwd}
+                  onClick={() => {
+                    const next = input ? `${input} @` : "@";
+                    setInput(next);
+                    setCaretPos(next.length);
+                    textareaRef.current?.focus();
+                  }}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-950/60 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
+                  title="引用项目文件"
+                >
+                  <AtSign className="h-3.5 w-3.5" />
+                </button>
+
+                {vaultNotes.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={!cwd}
+                    onClick={() => {
+                      const prefix =
+                        input && !/\s$/.test(input) ? `${input} ` : input;
+                      const next = `${prefix}@笔记:`;
+                      setInput(next);
+                      setCaretPos(next.length);
+                      textareaRef.current?.focus();
+                    }}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
+                    title="引用 DocRun 笔记库文档"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!cwd || imageBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-lg border px-1.5 transition disabled:opacity-40 ${
+                    imageAttachments.length > 0
+                      ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                      : "w-7 border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                  title="选择图片"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 shrink-0" />
+                  {imageAttachments.length > 0 && (
+                    <span className="text-[10px] font-medium">
+                      {imageAttachments.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!cwd}
+                  onClick={() => {
+                    setInput("/");
+                    setCaretPos(1);
+                    textareaRef.current?.focus();
+                  }}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-950/60 text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-40"
+                  title="快捷指令"
+                >
+                  <Slash className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleSandbox}
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition ${
+                    sandbox
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                  title="开启/关闭 CLI 终端沙箱"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                </button>
+
+                {usageText && (
+                  <span
+                    className="ml-1 truncate font-mono text-[10px] text-slate-500"
+                    title="上下文 Token 占用"
+                  >
+                    {usageText}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {streaming ? (
+                  <>
+                    {onQueueTask && hasSubmittableContent && (
+                      <button
+                        type="button"
+                        onClick={handleSubmit}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xl bg-sky-500 px-2.5 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-sky-400"
+                        title="加入连续任务队列"
+                      >
+                        <ListPlus className="h-3.5 w-3.5" />
+                        <span>排队</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onStop}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xl bg-rose-500/20 px-2.5 text-xs font-medium text-rose-200 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
+                      title="停止当前生成"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      <span>停止</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canSubmit}
+                    onClick={handleSubmit}
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-xl bg-sky-500 px-3 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {connecting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    <span>发送</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
         <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 border-t border-slate-800/70 px-2.5 py-1.5 text-[11px] @[440px]:flex-nowrap">
           <div className="flex min-w-0 flex-wrap items-center gap-1 @[440px]:flex-nowrap">
             {/* Quick @File, @VaultNote & Image triggers */}
@@ -1327,6 +1564,7 @@ export default function WorkbenchComposer({
             )}
           </div>
         </div>
+        )}
       </div>
 
       {/* Composer Image Lightbox Preview */}

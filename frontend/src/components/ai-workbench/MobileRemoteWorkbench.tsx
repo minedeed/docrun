@@ -13,10 +13,12 @@ import {
   MessageSquarePlus,
   Pencil,
   Pin,
+  Plug,
   RefreshCw,
   Server,
   ShieldAlert,
   Trash2,
+  Unplug,
   Wifi,
   X,
 } from "lucide-react";
@@ -1919,13 +1921,13 @@ export default function MobileRemoteWorkbench({
 
   return (
     <div className="fixed inset-0 z-50 flex h-[100dvh] flex-col overflow-hidden bg-slate-950 text-slate-100">
-      {/* Top Bar */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/95 px-2.5 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      {/* Unified Single-Row Mobile Top Bar (respects safe-area-inset-top) */}
+      <header className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-800/90 bg-slate-900/95 px-2 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
+        <div className="flex min-w-0 flex-1 items-center gap-1">
           <button
             type="button"
             onClick={onExit}
-            className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
+            className="shrink-0 rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
             title="返回笔记"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -1934,31 +1936,53 @@ export default function MobileRemoteWorkbench({
           <button
             type="button"
             onClick={() => setPickerOpen(true)}
-            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-left"
+            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-left"
           >
-            {activeProject?.remote ? (
-              <Server className="h-3.5 w-3.5 shrink-0 text-violet-400" />
-            ) : (
-              <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-            )}
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                connecting
+                  ? "animate-pulse bg-sky-400"
+                  : activeStatus?.connected
+                    ? "bg-emerald-400"
+                    : "bg-slate-500"
+              }`}
+              title={
+                connecting
+                  ? "正在连接 CLI"
+                  : activeStatus?.connected
+                    ? "CLI 已连接"
+                    : "CLI 未连接"
+              }
+            />
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-semibold text-slate-100">
                 {activeThread?.title || activeProject?.name || "选择电脑项目"}
               </div>
-              <div className="truncate text-[10px] text-slate-400">
-                {activeProject?.name || clientStatus?.host_name || "远程主机"}
-                {activeThread?.worktree ? ` · ${activeThread.worktree.branch}` : ""}
+              <div className="flex items-center gap-1 truncate text-[10px] text-slate-400">
+                <span className="truncate">
+                  {activeProject?.name || clientStatus?.host_name || "远程主机"}
+                </span>
+                {activeThread?.forkedFromThreadId && (
+                  <span className="shrink-0 rounded bg-sky-500/15 px-1 text-[9px] text-sky-300">
+                    分支
+                  </span>
+                )}
+                {activeThread?.worktree && (
+                  <span className="shrink-0 truncate rounded bg-emerald-500/15 px-1 font-mono text-[9px] text-emerald-300">
+                    {activeThread.worktree.branch}
+                  </span>
+                )}
               </div>
             </div>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
           </button>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={onOpenCompanion}
-            className="rounded-full border border-slate-700/80 bg-slate-950/80 px-2 py-1 text-[10.5px] font-medium text-slate-200"
+            className="mr-0.5 rounded-full border border-slate-700/80 bg-slate-950/80 px-2 py-1 text-[10px] font-medium text-slate-200"
             title="远程联机状态"
           >
             {transportBadge}
@@ -1980,7 +2004,7 @@ export default function MobileRemoteWorkbench({
               setInspectorOpen(true);
             }}
             className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
-            title="打开检查器（Git Diff / 工具活动 / 项目记忆）"
+            title="Git Diff / 工具活动 / 项目记忆"
           >
             <FileDiff className="h-4 w-4" />
           </button>
@@ -2000,6 +2024,41 @@ export default function MobileRemoteWorkbench({
           </button>
         </div>
       </header>
+
+      {/* Slim conditional CLI connection banner (only shown when disconnected or connecting) */}
+      {clientStatus?.connected &&
+        activeThread &&
+        activeProject &&
+        (!activeStatus?.connected || connecting) && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/70 bg-slate-900/60 px-3 py-1.5 text-[11px]">
+            <div className="flex min-w-0 items-center gap-1.5 text-slate-400">
+              {connecting ? (
+                <>
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                  <span className="truncate">正在连接电脑端 CLI…</span>
+                </>
+              ) : (
+                <>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" />
+                  <span className="truncate">当前线程 CLI 未连接</span>
+                </>
+              )}
+            </div>
+            {!connecting && (
+              <button
+                type="button"
+                onClick={() => {
+                  manuallyDisconnectedRef.current.delete(activeThread.id);
+                  void ensureConnected(activeThread, activeProject);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10.5px] font-medium text-sky-300"
+              >
+                <Plug className="h-3 w-3" />
+                <span>连接 CLI</span>
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Main Chat Area */}
       {!clientStatus?.connected ? (
@@ -2031,6 +2090,7 @@ export default function MobileRemoteWorkbench({
               pendingPerms={activePerms}
               errorMsg={errorMsg}
               showInspector={inspectorOpen}
+              hideHeader
               onToggleInspector={() => {
                 setDiffRefreshNonce((n) => n + 1);
                 setInspectorOpen((v) => !v);
@@ -2089,9 +2149,9 @@ export default function MobileRemoteWorkbench({
             />
           </div>
 
-          {/* Unified Desktop-Parity Composer (Model, Effort, Permission Mode, Sandbox, @File, @Note, Images, /Slash, CLI Quota, Queue) */}
+          {/* Unified Desktop-Parity Composer (floating card without double outer border) */}
           {activeProject && activeThread && (
-            <div className="shrink-0 border-t border-slate-800/90 bg-slate-950/95">
+            <div className="shrink-0 bg-slate-950/95">
               <WorkbenchComposer
                 mobileMode
                 cwd={activeCwd}
@@ -2199,17 +2259,51 @@ export default function MobileRemoteWorkbench({
             onClick={(e) => e.stopPropagation()}
             className="flex max-h-[82vh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-slate-700 bg-slate-900 sm:max-w-md sm:rounded-2xl sm:border"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-              <span className="text-xs font-semibold text-slate-100">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+              <span className="truncate text-xs font-semibold text-slate-100">
                 电脑端项目与会话（{clientStatus?.host_name}）
               </span>
-              <button
-                type="button"
-                onClick={() => setPickerOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {activeThread && activeProject && (
+                  activeStatus?.connected ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        manuallyDisconnectedRef.current.add(activeThread.id);
+                        void aiWbDisconnectThread(activeThread.id).then(() =>
+                          refreshThreadStatus(activeThread)
+                        );
+                        onShowToast("已断开当前线程 CLI");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-1 text-[10.5px] text-emerald-300"
+                      title="断开当前线程 CLI 进程"
+                    >
+                      <Unplug className="h-3 w-3" />
+                      <span>断开 CLI</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        manuallyDisconnectedRef.current.delete(activeThread.id);
+                        void ensureConnected(activeThread, activeProject);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[10.5px] text-sky-300"
+                      title="连接当前线程 CLI 进程"
+                    >
+                      <Plug className="h-3 w-3" />
+                      <span>连接 CLI</span>
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain touch-pan-y p-3">
               {state.projects.length === 0 ? (
