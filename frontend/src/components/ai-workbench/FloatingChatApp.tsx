@@ -1530,12 +1530,16 @@ function FloatingChatAppInner({
         sessionPreamble
       );
       const turnImages: AcpTurnImage[] = imageAtts
-        .filter((img) => Boolean(img.previewDataUrl || img.dataUrl))
+        .filter((img) => Boolean(img.dataUrl || img.previewDataUrl))
         .map((img) => ({
           id: img.id,
           name: img.label,
           mimeType: img.mimeType ?? "image/png",
-          dataUrl: img.previewDataUrl || img.dataUrl || "",
+          dataUrl: img.dataUrl || img.previewDataUrl || "",
+          previewDataUrl:
+            img.previewDataUrl && img.previewDataUrl !== img.dataUrl
+              ? img.previewDataUrl
+              : undefined,
         }));
       const imagesPayload: AiPromptImage[] = imageAtts
         .filter((img) => Boolean(img.base64Data))

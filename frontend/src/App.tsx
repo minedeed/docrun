@@ -57,6 +57,10 @@ import {
 
 import TtsPlayerBar from "./components/TtsPlayerBar";
 import LookupPopover from "./components/LookupPopover";
+import ImageLightbox, {
+  onGlobalImageLightbox,
+  type ImageLightboxPayload,
+} from "./components/ImageLightbox";
 import { ttsController } from "./lib/tts";
 import {
   getCachedSecret,
@@ -825,6 +829,8 @@ export default function App() {
   const lastUpdateCheckAtRef = useRef<number>(0);
 
   // Phone / narrow-tablet layout (< lg) where the bottom tab bar drives navigation.
+  const isDesktopApp =
+    isTauriRuntime() && !isMobilePlatform(status?.sandbox?.platform);
   const isCompactLayout = useIsCompactLayout();
   // In compact/mobile layout, the desktop sidebar switcher is hidden because the bottom
   // nav bar provides dedicated 书架 / RSS tabs, so the 文件 tab must always render the file tree.
@@ -2105,12 +2111,14 @@ export default function App() {
         !e.altKey &&
         (e.key === "=" || e.key === "+")
       ) {
+        if (document.querySelector('[data-docrun-image-lightbox="true"]')) return;
         e.preventDefault();
         const cur = useDocRunStore.getState().settings.uiZoom;
         const next = stepUiZoom(cur, 5);
         useDocRunStore.getState().updateSettings({ uiZoom: next });
         showToast(`界面缩放：${next}%`);
       } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "-") {
+        if (document.querySelector('[data-docrun-image-lightbox="true"]')) return;
         e.preventDefault();
         const cur = useDocRunStore.getState().settings.uiZoom;
         const next = stepUiZoom(cur, -5);
@@ -2122,6 +2130,7 @@ export default function App() {
         !e.altKey &&
         e.key === "0"
       ) {
+        if (document.querySelector('[data-docrun-image-lightbox="true"]')) return;
         e.preventDefault();
         useDocRunStore.getState().updateSettings({ uiZoom: UI_ZOOM_DEFAULT });
         showToast("界面缩放：100%（已还原默认）");
@@ -2147,6 +2156,15 @@ export default function App() {
     handleImportMarkdownFiles,
   ]);
 
+  const [globalLightboxImage, setGlobalLightboxImage] =
+    useState<ImageLightboxPayload | null>(null);
+
+  useEffect(() => {
+    return onGlobalImageLightbox((payload) => {
+      setGlobalLightboxImage(payload);
+    });
+  }, []);
+
   // Global Ctrl/Cmd + Mouse Wheel (and trackpad pinch) interface zoom
   useEffect(() => {
     let accum = 0;
@@ -2155,6 +2173,8 @@ export default function App() {
     const onWheelZoom = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (e.deltaY === 0) return;
+      // Never hijack zoom when an ImageLightbox is open (the lightbox zooms ONLY the image)
+      if (document.querySelector('[data-docrun-image-lightbox="true"]')) return;
 
       // Prevent browser/WebView untracked zoom and block child E-Ink wheel page-turn handlers
       e.preventDefault();
@@ -4269,10 +4289,14 @@ export default function App() {
         splitMode={splitMode}
         focusMode={focusMode}
         appTheme={appTheme}
-        mobileHidden={mobileImmersiveBook && mobileTab === "books"}
+        mobileHidden={!isDesktopApp && mobileImmersiveBook && mobileTab === "books"}
         fullscreenHidden={mobileFullscreen}
         editorModeToggleClassName={
-          workspaceView === "reader" ? "hidden" : "hidden lg:flex"
+          workspaceView === "reader"
+            ? "hidden"
+            : isDesktopApp
+              ? "flex"
+              : "hidden lg:flex"
         }
         onNewNote={() => {
           setShowSidebar(true);
@@ -4484,27 +4508,44 @@ export default function App() {
               "--dr-sidebar-w": showSidebar ? `${sidebarWidth}px` : "0px",
             } as React.CSSProperties
           }
-          aria-hidden={mobileTab !== "files" && !showSidebar}
+          aria-hidden={isDesktopApp ? !showSidebar : mobileTab !== "files" && !showSidebar}
           className={`docrun-no-print docrun-sidebar ${
             draggingPane === "sidebar" ? "" : "docrun-sidebar-anim"
           } ${
             mobileFullscreen
               ? "hidden"
-              : mobileTab === "files"
-                ? "flex w-full"
-                : "hidden lg:flex"
-          } shrink-0 flex-col overflow-hidden bg-slate-900/75 lg:w-[var(--dr-sidebar-w)] ${
+              : isDesktopApp
+                ? "flex w-[var(--dr-sidebar-w)]"
+                : mobileTab === "files"
+                  ? "flex w-full lg:w-[var(--dr-sidebar-w)]"
+                  : "hidden lg:flex lg:w-[var(--dr-sidebar-w)]"
+          } shrink-0 flex-col overflow-hidden bg-slate-900/75 ${
             showSidebar
               ? "border-r border-slate-800/80 opacity-100"
-              : "border-r border-slate-800/80 opacity-100 lg:pointer-events-none lg:border-r-0 lg:opacity-0"
+              : isDesktopApp
+                ? "pointer-events-none border-r-0 opacity-0"
+                : "border-r border-slate-800/80 opacity-100 lg:pointer-events-none lg:border-r-0 lg:opacity-0"
           }`}
         >
           {/* Vault Header + Actions (Clean 2-button mobile header + ⋯ tray, spacious 2-row header on desktop so Vault name never truncates to 1 letter) */}
-          <div className="relative flex items-center justify-between border-b border-slate-800/80 px-3 py-2 lg:flex-col lg:items-stretch lg:gap-1.5">
+          <div
+            className={`relative flex border-b border-slate-800/80 px-3 py-2 ${
+              isDesktopApp
+                ? "flex-col items-stretch gap-1.5"
+                : "items-center justify-between lg:flex-col lg:items-stretch lg:gap-1.5"
+            }`}
+          >
             <div className="flex min-w-0 items-center justify-between gap-1.5">
               <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
-                <FolderTree className="h-4 w-4 shrink-0 text-sky-400 lg:h-3.5 lg:w-3.5" />
-                <span className="truncate text-sm lg:text-xs" title={vault?.root}>
+                <FolderTree
+                  className={`shrink-0 text-sky-400 ${
+                    isDesktopApp ? "h-3.5 w-3.5" : "h-4 w-4 lg:h-3.5 lg:w-3.5"
+                  }`}
+                />
+                <span
+                  className={`truncate ${isDesktopApp ? "text-xs" : "text-sm lg:text-xs"}`}
+                  title={vault?.root}
+                >
                   {vault?.name ?? "Vault"}
                 </span>
               </div>
@@ -4524,11 +4565,15 @@ export default function App() {
                   setSidebarTab("files");
                   setCreatingMode((m) => (m === "note" ? null : "note"));
                 }}
-                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25 lg:min-h-0 lg:rounded lg:bg-transparent lg:p-1 lg:text-slate-400 lg:ring-0 lg:hover:bg-slate-800 lg:hover:text-slate-100"
+                className={
+                  isDesktopApp
+                    ? "inline-flex items-center rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                    : "inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25 lg:min-h-0 lg:rounded lg:bg-transparent lg:p-1 lg:text-slate-400 lg:ring-0 lg:hover:bg-slate-800 lg:hover:text-slate-100"
+                }
                 title="新建 Markdown 笔记"
               >
                 <FilePlus2 className="h-3.5 w-3.5" />
-                <span className="lg:hidden">新建</span>
+                {!isDesktopApp && <span className="lg:hidden">新建</span>}
               </button>
               <button
                 type="button"
@@ -4536,7 +4581,7 @@ export default function App() {
                   setSidebarTab("files");
                   setCreatingMode((m) => (m === "folder" ? null : "folder"));
                 }}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100`}
                 title="新建子文件夹"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -4544,7 +4589,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleOpenLocalMarkdown()}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300`}
                 title="打开本地 Markdown 文档（原地编辑）"
               >
                 <FolderInput className="h-3.5 w-3.5" />
@@ -4552,7 +4597,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleImportMarkdownFiles()}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-emerald-300`}
                 title="导入 Markdown 文档到当前笔记库"
               >
                 <FileUp className="h-3.5 w-3.5" />
@@ -4560,7 +4605,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTemplatesOpen(true)}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300`}
                 title="从模板库新建笔记"
               >
                 <LayoutTemplate className="h-3.5 w-3.5" />
@@ -4571,7 +4616,7 @@ export default function App() {
                   setHistoryTrashTab("trash");
                   setHistoryTrashOpen(true);
                 }}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100`}
                 title="文档版本历史与回收站"
               >
                 <History className="h-3.5 w-3.5" />
@@ -4579,7 +4624,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleOpenDailyNote()}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300`}
                 title="打开/新建今日学习日记"
               >
                 <Calendar className="h-3.5 w-3.5" />
@@ -4587,7 +4632,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setGraphOpen(true)}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300`}
                 title="查看双链知识图谱"
               >
                 <Network className="h-3.5 w-3.5" />
@@ -4595,13 +4640,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handlePickVault()}
-                className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 lg:inline-flex"
+                className={`${isDesktopApp ? "inline-flex" : "hidden lg:inline-flex"} rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100`}
                 title="打开其他本地文件夹"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
               </button>
 
               {/* Phone ⋯ actions menu for secondary vault operations */}
+              {!isDesktopApp && (
               <div className="relative lg:hidden">
                 <button
                   type="button"
@@ -4679,11 +4725,16 @@ export default function App() {
                   </>
                 )}
               </div>
+              )}
             </div>
           </div>
 
           {/* Sidebar Mode Switcher: Desktop only (mobile has dedicated 书架 / RSS tabs on bottom bar) */}
-          <div className="hidden items-center gap-1 border-b border-slate-800/80 px-2 py-1.5 lg:flex">
+          <div
+            className={`${
+              isDesktopApp ? "flex" : "hidden lg:flex"
+            } items-center gap-1 border-b border-slate-800/80 px-2 py-1.5`}
+          >
             <button
               type="button"
               onClick={() => {
@@ -5228,7 +5279,11 @@ export default function App() {
 
               {/* Vault Tags (Desktop only to keep mobile note list calm & spacious) */}
               {tags.length > 0 && (
-                <div className="hidden max-h-28 overflow-y-auto border-t border-slate-800/80 px-3 py-2 lg:block">
+                <div
+                  className={`${
+                    isDesktopApp ? "block" : "hidden lg:block"
+                  } max-h-28 overflow-y-auto border-t border-slate-800/80 px-3 py-2`}
+                >
                   <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     <Hash className="h-3.5 w-3.5 text-amber-400" />
                     <span>标签 ({tags.length})</span>
@@ -5257,7 +5312,11 @@ export default function App() {
 
               {/* Document Outline (Desktop only) */}
               {outline.length > 0 && (
-                <div className="hidden max-h-48 overflow-y-auto border-t border-slate-800/80 px-3 py-2 lg:block">
+                <div
+                  className={`${
+                    isDesktopApp ? "block" : "hidden lg:block"
+                  } max-h-48 overflow-y-auto border-t border-slate-800/80 px-3 py-2`}
+                >
                   <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     <ListTree className="h-3.5 w-3.5" />
                     <span>大纲</span>
@@ -5304,7 +5363,9 @@ export default function App() {
                 localStorage.setItem("docrun_sidebar_width_v1", "256");
               }
             }}
-            className="docrun-no-print group relative z-20 -mx-[3px] hidden w-[6px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
+            className={`docrun-no-print group relative z-20 -mx-[3px] ${
+              isDesktopApp ? "flex" : "hidden lg:flex"
+            } w-[6px] shrink-0 cursor-col-resize items-center justify-center`}
           >
             <div
               className={`h-full w-[2px] transition-colors ${
@@ -5325,17 +5386,21 @@ export default function App() {
               ? "hidden"
               : fullscreenPane === "editor"
                 ? "flex"
-                : mobileTab === "editor"
+                : isDesktopApp
                   ? workspaceView === "reader"
-                    ? "flex lg:hidden"
-                    : "flex"
-                  : workspaceView === "reader"
                     ? "hidden"
-                    : "hidden lg:flex"
+                    : "flex"
+                  : mobileTab === "editor"
+                    ? workspaceView === "reader"
+                      ? "flex lg:hidden"
+                      : "flex"
+                    : workspaceView === "reader"
+                      ? "hidden"
+                      : "hidden lg:flex"
           } min-w-0 flex-1 flex-col overflow-hidden`}
         >
-          {/* Mobile Back-to-Notes Bar (< lg only) */}
-          {!mobileFullscreen && (
+          {/* Mobile Back-to-Notes Bar (< lg only, never on desktop app) */}
+          {!isDesktopApp && !mobileFullscreen && (
           <div className="docrun-no-print flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5 text-xs lg:hidden">
             <button
               type="button"
@@ -5386,7 +5451,11 @@ export default function App() {
 
           {/* Open Note Tabs Bar (Desktop only — mobile switches notes via the Files tab) */}
           {!mobileFullscreen && openTabs.length > 0 && (
-            <div className="docrun-no-print hidden min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1 lg:flex">
+            <div
+              className={`docrun-no-print ${
+                isDesktopApp ? "flex" : "hidden lg:flex"
+              } min-h-[34px] shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-800/80 bg-slate-900/75 px-2 pt-1`}
+            >
               {openTabs.map((tabPath) => {
                 const isActive = tabPath === activeNotePath;
                 const isExt = isExternalNotePath(tabPath);
@@ -5564,13 +5633,17 @@ export default function App() {
               ? "hidden"
               : fullscreenPane === "reader"
                 ? "flex"
-                : mobileTab === "books" || mobileTab === "rss"
+                : isDesktopApp
                   ? showReader
                     ? "flex"
-                    : "flex lg:hidden"
-                  : showReader
-                    ? "hidden lg:flex"
                     : "hidden"
+                  : mobileTab === "books" || mobileTab === "rss"
+                    ? showReader
+                      ? "flex"
+                      : "flex lg:hidden"
+                    : showReader
+                      ? "hidden lg:flex"
+                      : "hidden"
           } min-h-0 w-full flex-1 flex-col overflow-hidden`}
         >
           <ReaderPane
@@ -5580,11 +5653,13 @@ export default function App() {
             jumpTarget={readerJumpTarget}
             isFullWidth
             mobileSection={
-              mobileTab === "books"
-                ? "books"
-                : mobileTab === "rss"
-                  ? "rss"
-                  : undefined
+              isDesktopApp
+                ? undefined
+                : mobileTab === "books"
+                  ? "books"
+                  : mobileTab === "rss"
+                    ? "rss"
+                    : undefined
             }
             onMobileImmersiveChange={setMobileImmersiveBook}
             mobileFullscreen={fullscreenPane === "reader"}
@@ -5625,7 +5700,9 @@ export default function App() {
                 localStorage.setItem("docrun_ai_panel_w_v1", "400");
               }
             }}
-            className="docrun-no-print group relative z-20 -mx-[4px] hidden w-[8px] shrink-0 cursor-col-resize items-center justify-center lg:flex"
+            className={`docrun-no-print group relative z-20 -mx-[4px] ${
+              isDesktopApp ? "flex" : "hidden lg:flex"
+            } w-[8px] shrink-0 cursor-col-resize items-center justify-center`}
           >
             <div
               className={`h-full w-[2px] transition-colors ${
@@ -5643,7 +5720,11 @@ export default function App() {
             style={
               { "--dr-ai-w": `${aiPanelWidth}px` } as React.CSSProperties
             }
-            className="docrun-no-print fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-800/80 bg-slate-900 shadow-2xl lg:static lg:z-auto lg:h-full lg:w-[var(--dr-ai-w)] lg:max-w-none lg:shrink-0 lg:shadow-none"
+            className={`docrun-no-print flex flex-col border-l border-slate-800/80 bg-slate-900 ${
+              isDesktopApp
+                ? "static z-auto h-full w-[var(--dr-ai-w)] max-w-none shrink-0 shadow-none"
+                : "fixed inset-y-0 right-0 z-40 w-full max-w-md shadow-2xl lg:static lg:z-auto lg:h-full lg:w-[var(--dr-ai-w)] lg:max-w-none lg:shrink-0 lg:shadow-none"
+            }`}
           >
             <Suspense
               fallback={
@@ -6222,8 +6303,10 @@ export default function App() {
       {/* Global Sidebar & Tab Context Menu */}
       <ContextMenu menu={appCtxMenu} onClose={() => setAppCtxMenu(null)} />
 
-      {/* Mobile Bottom Tab Bar (< 1024px): Focused on 3 Core Pillars — 笔记 · 书架 · 订阅 */}
-      {!mobileFullscreen &&
+      {/* Mobile Bottom Tab Bar (< 1024px, never on desktop app or AI workbench): 笔记 · 书架 · 订阅 */}
+      {!isDesktopApp &&
+        !aiWorkbenchMode &&
+        !mobileFullscreen &&
         !(mobileImmersiveBook && mobileTab === "books") &&
         !(mobileKeyboardOpen && mobileTab === "editor") && (
         <nav className="docrun-no-print grid min-h-14 shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900 pb-[env(safe-area-inset-bottom)] lg:hidden">
@@ -6275,6 +6358,13 @@ export default function App() {
           </button>
         </nav>
       )}
+
+      {/* Global Interactive Image Lightbox (Markdown notes, charts, previews) */}
+      <ImageLightbox
+        src={globalLightboxImage?.src ?? null}
+        alt={globalLightboxImage?.alt}
+        onClose={() => setGlobalLightboxImage(null)}
+      />
     </div>
   );
 }

@@ -8,6 +8,7 @@ import {
 } from "../lib/settings";
 import { APP_THEMES, THEME_BY_ID } from "../lib/themes";
 import { useDocRunStore } from "../store/docrunStore";
+import { isMobilePlatform, isTauriRuntime } from "../lib/ipc";
 
 interface StatusBarProps {
   docStats: { chars: number; codeBlocks: number; readMins: number };
@@ -32,9 +33,15 @@ export default function StatusBar({
   const isEn = lang === "en";
   const { settings, appTheme, setAppTheme, notebookContextMode, status } =
     useDocRunStore();
+  const isDesktopApp =
+    isTauriRuntime() && !isMobilePlatform(status?.sandbox?.platform);
 
   return (
-    <footer className="docrun-no-print hidden h-6 shrink-0 items-center justify-between border-t border-slate-800/80 bg-slate-900 px-3 text-[11px] text-slate-400 lg:flex">
+    <footer
+      className={`docrun-no-print ${
+        isDesktopApp ? "flex" : "hidden lg:flex"
+      } h-6 shrink-0 items-center justify-between border-t border-slate-800/80 bg-slate-900 px-3 text-[11px] text-slate-400`}
+    >
       <div className="flex items-center gap-3">
         <span>
           {docStats.chars} {t("status.chars")}

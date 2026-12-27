@@ -37,6 +37,8 @@ export interface AcpTurnImage {
   name: string;
   mimeType: string;
   dataUrl: string;
+  /** Optional persistence-safe high-res fallback used only when full dataUrl exceeds disk budget */
+  previewDataUrl?: string;
 }
 
 export interface AcpChatTurn {

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { LocalFilePreview } from "../../lib/ipc";
 import { openExternalUrl } from "../../lib/ipc";
+import { openGlobalImageLightbox } from "../ImageLightbox";
 
 interface LocalFilePreviewModalProps {
   open: boolean;
@@ -155,6 +156,17 @@ export default function LocalFilePreviewModal({
             }, 1500);
           });
         }
+        return;
+      }
+
+      const imgEl = target?.closest<HTMLImageElement>("img");
+      if (imgEl && imgEl.src) {
+        e.preventDefault();
+        e.stopPropagation();
+        openGlobalImageLightbox({
+          src: imgEl.currentSrc || imgEl.src,
+          alt: imgEl.alt || "图片预览",
+        });
         return;
       }
 

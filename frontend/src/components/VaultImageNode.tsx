@@ -3,6 +3,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { NodeView } from "@tiptap/pm/view";
 import { loadVaultAssetBlobUrl } from "../lib/ipc";
 import { useDocRunStore } from "../store/docrunStore";
+import { openGlobalImageLightbox } from "./ImageLightbox";
 
 const resolvedBlobCache = new Map<string, string>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
@@ -227,8 +228,8 @@ class VaultImageDomNodeView implements NodeView, RecyclableImageView {
   private applySelectionStyle(): void {
     if (!this.imgEl) return;
     this.imgEl.className = this.selected
-      ? "max-w-full rounded-lg border border-sky-400 ring-2 ring-sky-400/40"
-      : "max-w-full rounded-lg border border-slate-700/60";
+      ? "max-w-full cursor-zoom-in rounded-lg border border-sky-400 ring-2 ring-sky-400/40"
+      : "max-w-full cursor-zoom-in rounded-lg border border-slate-700/60";
   }
 
   private renderPlaceholder(label: string): void {
@@ -340,8 +341,16 @@ class VaultImageDomNodeView implements NodeView, RecyclableImageView {
       img.decoding = "async";
       img.loading = "eager";
       img.alt = this.alt;
-      if (this.title) img.title = this.title;
+      img.title = this.title ? `${this.title}（双击查看大图）` : "双击查看大图";
       img.src = srcUrl;
+      img.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openGlobalImageLightbox({
+          src: img.currentSrc || img.src,
+          alt: this.alt || safeDecodePath(this.rawSrc),
+        });
+      });
 
       if (typeof img.decode === "function") {
         await img.decode().catch(() => {});

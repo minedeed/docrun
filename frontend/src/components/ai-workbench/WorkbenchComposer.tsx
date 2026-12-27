@@ -29,6 +29,7 @@ import {
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import { ComposerCliQuotaPill } from "./CliQuotaBadge";
+import ImageLightbox from "../ImageLightbox";
 import { formatUsageSummary } from "../../lib/acpHelpers";
 import {
   base64ClipboardImageToFile,
@@ -1568,27 +1569,11 @@ export default function WorkbenchComposer({
       </div>
 
       {/* Composer Image Lightbox Preview */}
-      {previewImageUrl && (
-        <div
-          onClick={() => setPreviewImageUrl(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6 backdrop-blur-sm"
-        >
-          <button
-            type="button"
-            onClick={() => setPreviewImageUrl(null)}
-            className="absolute right-5 top-5 rounded-full border border-slate-700 bg-slate-900/90 p-2 text-slate-200 transition hover:bg-slate-800"
-            title="关闭预览"
-          >
-            <X className="h-4 w-4" />
-          </button>
-          <img
-            src={previewImageUrl}
-            alt="附件预览"
-            onClick={(e) => e.stopPropagation()}
-            className="max-h-[85vh] max-w-[90vw] rounded-2xl border border-slate-700/80 object-contain shadow-2xl"
-          />
-        </div>
-      )}
+      <ImageLightbox
+        src={previewImageUrl}
+        alt="附件预览"
+        onClose={() => setPreviewImageUrl(null)}
+      />
     </div>
   );
 }

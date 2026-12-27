@@ -1,5 +1,6 @@
 import { useState } from "react";
 import DOMPurify from "dompurify";
+import { openGlobalImageLightbox } from "./ImageLightbox";
 import { Check, ChevronDown, ChevronRight, Copy, Download, Image as ImageIcon } from "lucide-react";
 import type { RichOutputItem } from "../lib/notebook";
 
@@ -133,7 +134,14 @@ export default function RichOutputPanel({ items }: { items: RichOutputItem[] }) 
                 <img
                   src={src}
                   alt={item.caption || "Sandbox output"}
-                  className="max-h-[420px] max-w-full rounded object-contain"
+                  title="点击放大查看图片"
+                  onClick={() =>
+                    openGlobalImageLightbox({
+                      src,
+                      alt: item.caption || "图表输出",
+                    })
+                  }
+                  className="max-h-[420px] max-w-full cursor-zoom-in rounded object-contain"
                 />
               </div>
             </div>

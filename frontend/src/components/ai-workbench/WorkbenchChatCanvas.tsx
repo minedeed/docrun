@@ -36,6 +36,7 @@ import {
   type WorkbenchThreadStatus,
 } from "../../lib/ipc";
 import LocalFilePreviewModal from "./LocalFilePreviewModal";
+import ImageLightbox from "../ImageLightbox";
 import type {
   AcpChatTurn,
   AcpPendingPermission,
@@ -218,10 +219,12 @@ const MarkdownMessage = memo(function MarkdownMessage({
   content,
   isStreaming = false,
   onOpenLocalLink,
+  onOpenImage,
 }: {
   content: string;
   isStreaming?: boolean;
   onOpenLocalLink?: (rawHref: string, withCtrl: boolean) => void;
+  onOpenImage?: (img: { src: string; alt: string }) => void;
 }) {
   const visibleContent = useThrottledStreamValue(content, isStreaming, 75);
   const streamingBlocks = useMemo(
@@ -253,6 +256,17 @@ const MarkdownMessage = memo(function MarkdownMessage({
         return;
       }
 
+      const imgEl = target?.closest<HTMLImageElement>("img");
+      if (imgEl && imgEl.src) {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenImage?.({
+          src: imgEl.currentSrc || imgEl.src,
+          alt: imgEl.alt || "图片预览",
+        });
+        return;
+      }
+
       const anchor = target?.closest<HTMLAnchorElement>("a");
       if (!anchor) return;
       const localHref = anchor.getAttribute("data-local-href");
@@ -270,7 +284,7 @@ const MarkdownMessage = memo(function MarkdownMessage({
         onOpenLocalLink?.(href, Boolean(e.ctrlKey || e.metaKey));
       }
     },
-    [onOpenLocalLink]
+    [onOpenLocalLink, onOpenImage]
   );
 
   return (
@@ -689,6 +703,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
             content={turn.content}
             isStreaming={isStreamingTurn}
             onOpenLocalLink={onOpenLocalLink}
+            onOpenImage={onOpenLightbox}
           />
         ) : isStreamingTurn ? (
           <div className="flex items-center gap-2.5 py-1 text-xs text-slate-400">
@@ -902,15 +917,6 @@ export default function WorkbenchChatCanvas({
         });
       });
   }, []);
-
-  useEffect(() => {
-    if (!lightboxImage) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxImage(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxImage]);
 
   const turns: AcpChatTurn[] = thread?.turns ?? [];
   const effectiveCwd = thread?.worktree?.path ?? project?.path ?? null;
@@ -1308,28 +1314,12 @@ export default function WorkbenchChatCanvas({
         </div>
       </div>
 
-      {/* Click-to-zoom Image Lightbox */}
-      {lightboxImage && (
-        <div
-          onClick={() => setLightboxImage(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6 backdrop-blur-sm"
-        >
-          <button
-            type="button"
-            onClick={() => setLightboxImage(null)}
-            className="absolute right-5 top-5 rounded-full border border-slate-700 bg-slate-900/90 p-2 text-slate-200 transition hover:bg-slate-800"
-            title="关闭预览 (Esc)"
-          >
-            <X className="h-4 w-4" />
-          </button>
-          <img
-            src={lightboxImage.src}
-            alt={lightboxImage.alt}
-            onClick={(e) => e.stopPropagation()}
-            className="max-h-[86vh] max-w-[92vw] rounded-2xl border border-slate-700/80 object-contain shadow-2xl"
-          />
-        </div>
-      )}
+      {/* Click-to-zoom Interactive Image Lightbox */}
+      <ImageLightbox
+        src={lightboxImage?.src ?? null}
+        alt={lightboxImage?.alt}
+        onClose={() => setLightboxImage(null)}
+      />
 
       {/* Ctrl+Click / Click Local Markdown & Code File Preview Dialog */}
       <LocalFilePreviewModal

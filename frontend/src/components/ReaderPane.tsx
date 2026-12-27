@@ -58,6 +58,7 @@ import {
   isDoubleTapExcludedTarget,
   isDoubleTapFullscreenContext,
 } from "../lib/doubleTap";
+import { openGlobalImageLightbox } from "./ImageLightbox";
 import {
   ebookListBooks,
   isTauriRuntime,
@@ -1343,7 +1344,18 @@ const ReaderPane = memo(function ReaderPane({
     }
 
     const anchor = targetEl?.closest("a");
-    if (!anchor) return;
+    if (!anchor) {
+      const imgEl = targetEl?.closest<HTMLImageElement>("img");
+      if (imgEl && (imgEl.currentSrc || imgEl.src)) {
+        e.preventDefault();
+        e.stopPropagation();
+        openGlobalImageLightbox({
+          src: imgEl.currentSrc || imgEl.src,
+          alt: imgEl.alt || "文章图片",
+        });
+      }
+      return;
+    }
     const href = anchor.getAttribute("href")?.trim();
     if (!href) return;
 

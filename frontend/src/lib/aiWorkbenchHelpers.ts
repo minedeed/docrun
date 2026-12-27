@@ -416,8 +416,9 @@ export function base64ClipboardImageToFile(payload: {
 }
 
 const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_IMAGE_SEND_DIM = 1920;
-const MAX_IMAGE_PREVIEW_DIM = 480;
+const MAX_IMAGE_SEND_DIM = 2560;
+const MAX_IMAGE_PREVIEW_DIM = 1920;
+const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 2_400_000;
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -482,15 +483,23 @@ export async function processImageFileForWorkbench(
         parsedRaw.mimeType === "image/png" || parsedRaw.mimeType === "image/webp"
           ? parsedRaw.mimeType
           : "image/jpeg";
-      if (maxSide > MAX_IMAGE_SEND_DIM || file.size > 2.5 * 1024 * 1024) {
-        finalDataUrl = resizeImageToDataUrl(img, MAX_IMAGE_SEND_DIM, targetMime, 0.88);
+      if (maxSide > MAX_IMAGE_SEND_DIM || file.size > 4 * 1024 * 1024) {
+        finalDataUrl = resizeImageToDataUrl(img, MAX_IMAGE_SEND_DIM, targetMime, 0.92);
       }
-      previewDataUrl = resizeImageToDataUrl(
-        img,
-        MAX_IMAGE_PREVIEW_DIM,
-        "image/jpeg",
-        0.78
-      );
+      // Keep original crisp pixels for chat & lightbox whenever within persistence budget;
+      // only generate an HD compressed fallback for unusually huge images (never a blurry 480px thumb).
+      previewDataUrl = finalDataUrl;
+      if (previewDataUrl.length > MAX_PERSISTED_IMAGE_DATA_URL_CHARS) {
+        previewDataUrl = resizeImageToDataUrl(
+          img,
+          MAX_IMAGE_PREVIEW_DIM,
+          "image/jpeg",
+          0.9
+        );
+      }
+      if (previewDataUrl.length > MAX_PERSISTED_IMAGE_DATA_URL_CHARS) {
+        previewDataUrl = resizeImageToDataUrl(img, 1440, "image/jpeg", 0.84);
+      }
     }
   } catch {
     // Fallback to raw data URL if Image decode is unavailable (e.g. jsdom / unusual codec)
@@ -1087,7 +1096,24 @@ export function compactThreadForPersistence(thread: AiThread): AiThread {
       thought: turn.thought ? turn.thought.slice(0, maxThoughtLen) : undefined,
       images: turn.images
         ?.slice(0, 6)
-        .filter((img) => Boolean(img.dataUrl && img.dataUrl.length <= 800_000)),
+        .map((img) => {
+          const chosenUrl =
+            img.dataUrl && img.dataUrl.length <= MAX_PERSISTED_IMAGE_DATA_URL_CHARS
+              ? img.dataUrl
+              : img.previewDataUrl &&
+                  img.previewDataUrl.length <= MAX_PERSISTED_IMAGE_DATA_URL_CHARS
+                ? img.previewDataUrl
+                : "";
+          return chosenUrl
+            ? {
+                id: img.id,
+                name: img.name,
+                mimeType: img.mimeType,
+                dataUrl: chosenUrl,
+              }
+            : null;
+        })
+        .filter((img): img is NonNullable<typeof img> => img !== null),
       toolCalls: compactedTools,
     };
   });
