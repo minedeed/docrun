@@ -2098,6 +2098,8 @@ export default function MobileRemoteWorkbench({
               streaming={activeStreaming}
               pendingPerms={activePerms}
               errorMsg={errorMsg}
+              loadingState={loadingState}
+              onRetryLoad={() => void hydrateFromHost()}
               showInspector={inspectorOpen}
               hideHeader
               onToggleInspector={() => {

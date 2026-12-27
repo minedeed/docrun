@@ -53,11 +53,13 @@ const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 const MAX_CHUNK_PLAINTEXT: usize = 1080; // Safe MTU on 5G / PPPoE / IPv6 without IP fragmentation
-const MAX_REASSEMBLY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REASSEMBLY_BYTES: usize = 8 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_MS: u64 = 4000;
 const PEER_DEAD_TIMEOUT_MS: u64 = 11000;
 const CHUNK_RETRANSMIT_MS: u64 = 240;
 const CHUNK_MAX_RETRIES: u8 = 6;
+const BURST_PACING_CHUNKS: usize = 24;
+const BURST_PACING_MS: u64 = 2;
 
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
@@ -562,7 +564,7 @@ pub struct P2pTunnelHandle {
     pub is_ipv6: bool,
     pub rtt_ms: Arc<AtomicU64>,
     pub alive: Arc<AtomicBool>,
-    pub send_tx: mpsc::UnboundedSender<AppEnvelope>,
+    pub send_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub cancel: CancellationToken,
 }
 
@@ -579,7 +581,16 @@ impl P2pTunnelHandle {
         if !self.is_alive() {
             return Err(env);
         }
-        self.send_tx.send(env).map_err(|e| e.0)
+        let Ok(raw) = serde_json::to_vec(&env) else {
+            return Err(env);
+        };
+        if raw.len() > MAX_REASSEMBLY_BYTES {
+            return Err(env);
+        }
+        if self.send_tx.send(raw).is_err() {
+            return Err(env);
+        }
+        Ok(())
     }
 }
 
@@ -734,7 +745,7 @@ where
     let is_ipv6 = peer_addr.is_ipv6();
     let rtt_ms = Arc::new(AtomicU64::new(initial_rtt));
     let alive = Arc::new(AtomicBool::new(true));
-    let (send_tx, mut send_rx) = mpsc::unbounded_channel::<AppEnvelope>();
+    let (send_tx, mut send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let tunnel_cancel = parent_cancel.child_token();
 
     let rtt_loop = Arc::clone(&rtt_ms);
@@ -763,9 +774,8 @@ where
         loop {
             tokio::select! {
                 _ = cancel_loop.cancelled() => break,
-                maybe_env = send_rx.recv() => {
-                    let Some(env) = maybe_env else { break; };
-                    let Ok(raw) = serde_json::to_vec(&env) else { continue; };
+                maybe_raw = send_rx.recv() => {
+                    let Some(raw) = maybe_raw else { break; };
                     if raw.len() > MAX_REASSEMBLY_BYTES {
                         continue;
                     }
@@ -776,6 +786,9 @@ where
                     } else {
                         raw.chunks(MAX_CHUNK_PLAINTEXT).collect()
                     };
+                    if chunks.len() > u16::MAX as usize {
+                        continue;
+                    }
                     let total = chunks.len() as u16;
                     for (idx, slice) in chunks.iter().enumerate() {
                         let seq = next_nonce_seq;
@@ -799,6 +812,9 @@ where
                                     retries: 0,
                                 },
                             );
+                            if idx > 0 && idx % BURST_PACING_CHUNKS == 0 {
+                                tokio::time::sleep(Duration::from_millis(BURST_PACING_MS)).await;
+                            }
                         }
                     }
                 }

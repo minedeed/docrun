@@ -619,6 +619,7 @@ html[data-theme="light"] {
   --color-blue-500: #2563eb;
   --color-blue-600: #1d4ed8;
 
+  --color-emerald-100: #064e3b;
   --color-emerald-200: #065f46;
   --color-emerald-300: #047857;
   --color-emerald-400: #059669;
@@ -694,6 +695,7 @@ html[data-theme="sepia"] {
   --color-blue-600: #8f3e17;
 
   /* Moss / Pine Sage */
+  --color-emerald-100: #1b4332;
   --color-emerald-200: #24543a;
   --color-emerald-300: #2d6a49;
   --color-emerald-400: #357a55;
@@ -772,6 +774,7 @@ html[data-theme="matcha"] {
   --color-blue-600: #1c5c39;
 
   /* Cypress Teal */
+  --color-emerald-100: #0f3d37;
   --color-emerald-200: #14534a;
   --color-emerald-300: #1a6b5f;
   --color-emerald-400: #218072;
@@ -850,6 +853,7 @@ html[data-theme="rose"] {
   --color-blue-600: #85344d;
 
   /* Pine Teal */
+  --color-emerald-100: #164047;
   --color-emerald-200: #1e565e;
   --color-emerald-300: #266b75;
   --color-emerald-400: #2f7f8a;
@@ -1730,6 +1734,7 @@ html[data-theme="eink"] {
   --color-blue-500: #111111;
   --color-blue-600: #000000;
 
+  --color-emerald-100: #000000;
   --color-emerald-200: #000000;
   --color-emerald-300: #000000;
   --color-emerald-400: #111111;

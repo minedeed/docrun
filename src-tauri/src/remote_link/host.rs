@@ -40,6 +40,7 @@ use crate::remote_link::p2p::{
 use crate::remote_link::protocol::{
     http_to_ws_url, normalize_relay_url, AppEnvelope, AuthAckPayload, AuthHelloPayload,
     EventCoalescer, PairDecisionPayload, PairRequestPayload, RelayWireMsg, COALESCE_WINDOW_MS,
+    DEFAULT_RELAY_URL,
 };
 use crate::remote_link::{
     detect_lan_ipv4_hints, load_authorized_peers, load_or_create_identity, load_prefs, now_ms,
@@ -244,16 +245,25 @@ pub async fn create_pairing_session(
         }
     }
 
-    let lan_joined = lan_hints.join(",");
-    let qr_uri = format!(
-        "docrun://pair?v=1&id={}&name={}&pk={}&n={}&r={}&lan={}",
+    // Keep QR URI compact so the pairing QR stays low-density (Version 6-7) and scans
+    // instantaneously on mobile cameras. Full relay URL & all LAN hints are sent back in
+    // `pair_decision` after approval.
+    let short_name: String = identity.device_name.chars().take(20).collect();
+    let mut qr_uri = format!(
+        "docrun://pair?v=1&id={}&name={}&pk={}&n={}",
         url_encode_component(&identity.device_id),
-        url_encode_component(&identity.device_name),
+        url_encode_component(&short_name),
         url_encode_component(&identity.keypair.public_b64),
         url_encode_component(&pair_nonce),
-        url_encode_component(&relay_url),
-        url_encode_component(&lan_joined),
     );
+    if relay_url != DEFAULT_RELAY_URL {
+        qr_uri.push_str("&r=");
+        qr_uri.push_str(&url_encode_component(&relay_url));
+    }
+    if let Some(primary_lan) = lan_hints.first() {
+        qr_uri.push_str("&lan=");
+        qr_uri.push_str(&url_encode_component(primary_lan));
+    }
 
     let session = ActivePairingSession {
         code,
@@ -1357,7 +1367,8 @@ async fn dispatch_remote_rpc(
         }
         "ai_wb_load_state" => {
             let res = ai_wb_load_state(app.clone()).await?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            let compacted = res.map(|raw| compact_workbench_state_for_remote(&raw));
+            serde_json::to_value(compacted).map_err(|e| e.to_string())
         }
         "ai_wb_save_state" => {
             let json_payload = params
@@ -1781,5 +1792,254 @@ async fn dispatch_remote_rpc(
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         _ => Err(format!("不支持的远程 RPC 方法: {method}")),
+    }
+}
+
+/// Target ceiling for `ai_wb_load_state` JSON returned over Remote Link (P2P / CF Relay).
+/// Must remain safely below Cloudflare Workers' 1 MiB WebSocket frame ceiling even after
+/// JSON string escaping + AES-GCM + Base64 overhead (~1.4x expansion).
+const REMOTE_STATE_TARGET_BYTES: usize = 520 * 1024;
+const REMOTE_STATE_HARD_CAP_BYTES: usize = 680 * 1024;
+const REMOTE_OMITTED_SUFFIX: &str = "\n…[远程预览已省略，桌面端保留完整内容]";
+
+fn truncate_utf8_with_suffix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{REMOTE_OMITTED_SUFFIX}", &s[..end])
+}
+
+/// Compact desktop `ai_workbench_state.json` for fast, reliable delivery to mobile clients.
+///
+/// Guarantees:
+/// - Never drops any `project`, `folder`, `memory`, `pref`, or `thread` entry.
+/// - Strips large inline base64 chat images (`dataUrl > 24 KB`), marking them `remoteOmitted: true`
+///   so desktop's `ai_wb_patch_state_inner` preserves full-res images on later mobile edits.
+/// - Progressively trims oversized tool outputs/diffs and older turn windows only if needed to
+///   stay within the 5G/Relay frame budget.
+pub(crate) fn compact_workbench_state_for_remote(raw: &str) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return raw.to_string();
+    };
+    let active_tid = root_obj
+        .get("activeThreadId")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    // Pass 1: Strip large inline base64 image dataUrls (> 24 KB) so mobile doesn't pull
+    // megabytes of historical desktop screenshots over 5G/Relay on initial load.
+    if let Some(threads) = root_obj.get_mut("threads").and_then(Value::as_array_mut) {
+        for thread in threads.iter_mut() {
+            if let Some(turns) = thread.get_mut("turns").and_then(Value::as_array_mut) {
+                for turn in turns.iter_mut() {
+                    if let Some(imgs) = turn.get_mut("images").and_then(Value::as_array_mut) {
+                        for img in imgs.iter_mut() {
+                            if let Some(img_obj) = img.as_object_mut() {
+                                let dlen = img_obj
+                                    .get("dataUrl")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.len())
+                                    .unwrap_or(0);
+                                if dlen > 24 * 1024 {
+                                    img_obj.insert("dataUrl".to_string(), Value::String(String::new()));
+                                    img_obj.insert("remoteOmitted".to_string(), Value::Bool(true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(s) = serde_json::to_string(root_obj) {
+        if s.len() <= REMOTE_STATE_TARGET_BYTES {
+            return s;
+        }
+    }
+
+    // Pass 2: Trim oversized tool outputs / rawInput / diff text / thoughts on historical turns.
+    if let Some(threads) = root_obj.get_mut("threads").and_then(Value::as_array_mut) {
+        for thread in threads.iter_mut() {
+            let is_active = thread.get("id").and_then(Value::as_str) == active_tid.as_deref();
+            let keep_full_tail = if is_active { 4usize } else { 2usize };
+            if let Some(turns) = thread.get_mut("turns").and_then(Value::as_array_mut) {
+                let total = turns.len();
+                for (idx, turn) in turns.iter_mut().enumerate() {
+                    let is_recent = idx + keep_full_tail >= total;
+                    let text_limit = if is_recent { 8 * 1024 } else { 2 * 1024 };
+                    if let Some(t_obj) = turn.as_object_mut() {
+                        if let Some(thought) = t_obj.get("thought").and_then(Value::as_str) {
+                            if thought.len() > text_limit {
+                                t_obj.insert(
+                                    "thought".to_string(),
+                                    Value::String(truncate_utf8_with_suffix(thought, text_limit)),
+                                );
+                            }
+                        }
+                        if let Some(tcs) = t_obj.get_mut("toolCalls").and_then(Value::as_array_mut) {
+                            for tc in tcs.iter_mut() {
+                                if let Some(tc_obj) = tc.as_object_mut() {
+                                    for field in ["rawInput", "outputText"] {
+                                        if let Some(v) = tc_obj.get(field).and_then(Value::as_str) {
+                                            if v.len() > text_limit {
+                                                tc_obj.insert(
+                                                    field.to_string(),
+                                                    Value::String(truncate_utf8_with_suffix(
+                                                        v,
+                                                        text_limit,
+                                                    )),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(diff_obj) =
+                                        tc_obj.get_mut("diff").and_then(Value::as_object_mut)
+                                    {
+                                        for dfield in ["oldText", "newText"] {
+                                            if let Some(v) =
+                                                diff_obj.get(dfield).and_then(Value::as_str)
+                                            {
+                                                if v.len() > text_limit {
+                                                    diff_obj.insert(
+                                                        dfield.to_string(),
+                                                        Value::String(truncate_utf8_with_suffix(
+                                                            v,
+                                                            text_limit,
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(s) = serde_json::to_string(root_obj) {
+        if s.len() <= REMOTE_STATE_TARGET_BYTES {
+            return s;
+        }
+    }
+
+    // Pass 3: Keep a generous recent turn window per thread (older turns stay intact on desktop).
+    if let Some(threads) = root_obj.get_mut("threads").and_then(Value::as_array_mut) {
+        for thread in threads.iter_mut() {
+            let is_active = thread.get("id").and_then(Value::as_str) == active_tid.as_deref();
+            let max_turns = if is_active { 24usize } else { 10usize };
+            if let Some(turns) = thread.get_mut("turns").and_then(Value::as_array_mut) {
+                if turns.len() > max_turns {
+                    let drop_n = turns.len() - max_turns;
+                    turns.drain(0..drop_n);
+                }
+            }
+        }
+    }
+
+    if let Ok(s) = serde_json::to_string(root_obj) {
+        if s.len() <= REMOTE_STATE_HARD_CAP_BYTES {
+            return s;
+        }
+    }
+
+    // Pass 4 (emergency hard cap): keep 12 turns on active thread, 4 turns on others, and
+    // cap individual turn content so the RPC response can NEVER exceed Relay limits.
+    if let Some(threads) = root_obj.get_mut("threads").and_then(Value::as_array_mut) {
+        for thread in threads.iter_mut() {
+            let is_active = thread.get("id").and_then(Value::as_str) == active_tid.as_deref();
+            let max_turns = if is_active { 12usize } else { 4usize };
+            let content_cap = if is_active { 12 * 1024 } else { 4 * 1024 };
+            if let Some(turns) = thread.get_mut("turns").and_then(Value::as_array_mut) {
+                if turns.len() > max_turns {
+                    let drop_n = turns.len() - max_turns;
+                    turns.drain(0..drop_n);
+                }
+                for turn in turns.iter_mut() {
+                    if let Some(t_obj) = turn.as_object_mut() {
+                        if let Some(content) = t_obj.get("content").and_then(Value::as_str) {
+                            if content.len() > content_cap {
+                                t_obj.insert(
+                                    "content".to_string(),
+                                    Value::String(truncate_utf8_with_suffix(content, content_cap)),
+                                );
+                            }
+                        }
+                        if let Some(imgs) = t_obj.get_mut("images").and_then(Value::as_array_mut) {
+                            for img in imgs.iter_mut() {
+                                if let Some(img_obj) = img.as_object_mut() {
+                                    img_obj.insert("dataUrl".to_string(), Value::String(String::new()));
+                                    img_obj.insert("remoteOmitted".to_string(), Value::Bool(true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    serde_json::to_string(&root).unwrap_or_else(|_| raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compact_workbench_state_for_remote_handles_multi_megabyte_state() {
+        let huge_img = format!("data:image/png;base64,{}", "A".repeat(400_000));
+        let huge_out = "log line\n".repeat(4000);
+        let turns: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "id": format!("turn_{i}"),
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": format!("message {i}"),
+                    "images": if i % 5 == 0 {
+                        vec![json!({ "id": format!("img_{i}"), "name": "shot.png", "mimeType": "image/png", "dataUrl": huge_img })]
+                    } else {
+                        vec![]
+                    },
+                    "toolCalls": [{
+                        "id": format!("tc_{i}"),
+                        "name": "bash",
+                        "outputText": huge_out,
+                    }]
+                })
+            })
+            .collect();
+
+        let state = json!({
+            "version": 1,
+            "activeProjectId": "p1",
+            "activeThreadId": "t1",
+            "projects": [{ "id": "p1", "name": "note", "path": "/tmp/note" }],
+            "threads": [{ "id": "t1", "projectId": "p1", "title": "Main", "turns": turns }]
+        });
+        let raw = serde_json::to_string(&state).unwrap();
+        assert!(raw.len() > 4 * 1024 * 1024);
+
+        let compacted = compact_workbench_state_for_remote(&raw);
+        assert!(
+            compacted.len() <= REMOTE_STATE_HARD_CAP_BYTES,
+            "compacted size {} exceeds hard cap",
+            compacted.len()
+        );
+        let parsed: Value = serde_json::from_str(&compacted).unwrap();
+        assert_eq!(parsed["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["projects"][0]["name"], "note");
     }
 }

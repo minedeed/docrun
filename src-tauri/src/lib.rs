@@ -146,6 +146,35 @@ pub fn run() {
                     let _ = prewarm_standby_floating_window_inner(&prewarm_handle);
                 }
             });
+
+            // Auto-start Desktop 5G Remote Link host when enabled (default on)
+            let remote_link_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let prefs = crate::remote_link::load_prefs(&remote_link_handle);
+                if !prefs.auto_start_host {
+                    return;
+                }
+                let Some(state) = remote_link_handle.try_state::<AppState>() else {
+                    return;
+                };
+                let already_running = state
+                    .remote_link
+                    .host
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if already_running {
+                    return;
+                }
+                let _ = crate::remote_link::host::start_host(
+                    &remote_link_handle,
+                    &state.remote_link,
+                    None,
+                    None,
+                )
+                .await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

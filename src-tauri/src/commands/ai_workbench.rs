@@ -885,6 +885,7 @@ pub(crate) async fn ai_wb_patch_state_inner(
     #[cfg(desktop)]
     {
         let app_for_io = app.clone();
+        let is_remote_source = source_label == "remote";
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let _guard = state_file_lock()
                 .lock()
@@ -921,7 +922,13 @@ pub(crate) async fn ai_wb_patch_state_inner(
                             if let Some(slot) = arr.iter_mut().find(|item| {
                                 item.get("id").and_then(|v| v.as_str()) == Some(tid)
                             }) {
-                                *slot = thread_val;
+                                if is_remote_source {
+                                    *slot = merge_remote_thread_preserving_desktop_history(
+                                        slot, thread_val,
+                                    );
+                                } else {
+                                    *slot = thread_val;
+                                }
                             } else {
                                 arr.push(thread_val);
                             }
@@ -1339,5 +1346,211 @@ pub async fn ai_wb_dock_thread_to_main(
     {
         let _ = (app, thread_id, source_win_id);
         Ok(false)
+    }
+}
+
+#[cfg(any(desktop, test))]
+const REMOTE_OMITTED_MARKER: &str = "…[远程预览已省略，桌面端保留完整内容]";
+
+/// Merge an incoming thread patch from a remote mobile client into the existing desktop thread
+/// without losing full-resolution images, verbose tool outputs/diffs, or older historical turns
+/// that were compacted out of the lightweight mobile snapshot.
+#[cfg(any(desktop, test))]
+fn merge_remote_thread_preserving_desktop_history(
+    existing: &serde_json::Value,
+    mut incoming: serde_json::Value,
+) -> serde_json::Value {
+    let Some(existing_turns) = existing.get("turns").and_then(|v| v.as_array()) else {
+        return incoming;
+    };
+    let Some(incoming_turns) = incoming
+        .get_mut("turns")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return incoming;
+    };
+    if existing_turns.is_empty() || incoming_turns.is_empty() {
+        return incoming;
+    }
+
+    let existing_by_id: std::collections::HashMap<&str, &serde_json::Value> = existing_turns
+        .iter()
+        .filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(|id| (id, t)))
+        .collect();
+
+    // 1. Restore omitted images & truncated fields on turns present in both desktop & remote
+    for inc_turn in incoming_turns.iter_mut() {
+        let Some(tid) = inc_turn.get("id").and_then(|v| v.as_str()).map(String::from) else {
+            continue;
+        };
+        let Some(ex_turn) = existing_by_id.get(tid.as_str()) else {
+            continue;
+        };
+        let Some(inc_obj) = inc_turn.as_object_mut() else {
+            continue;
+        };
+
+        // Restore truncated content / thought
+        for field in ["content", "thought"] {
+            if inc_obj
+                .get(field)
+                .and_then(|v| v.as_str())
+                .map(|s| s.contains(REMOTE_OMITTED_MARKER))
+                .unwrap_or(false)
+            {
+                if let Some(ex_val) = ex_turn.get(field) {
+                    inc_obj.insert(field.to_string(), ex_val.clone());
+                }
+            }
+        }
+
+        // Restore omitted high-res images
+        if let (Some(inc_imgs), Some(ex_imgs)) = (
+            inc_obj.get_mut("images").and_then(|v| v.as_array_mut()),
+            ex_turn.get("images").and_then(|v| v.as_array()),
+        ) {
+            for (idx, inc_img) in inc_imgs.iter_mut().enumerate() {
+                let omitted = inc_img
+                    .get("remoteOmitted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || inc_img
+                        .get("dataUrl")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.is_empty())
+                        .unwrap_or(false);
+                if !omitted {
+                    continue;
+                }
+                let inc_img_id = inc_img.get("id").and_then(|v| v.as_str());
+                let matched = inc_img_id
+                    .and_then(|iid| {
+                        ex_imgs
+                            .iter()
+                            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(iid))
+                    })
+                    .or_else(|| ex_imgs.get(idx));
+                if let Some(orig) = matched {
+                    *inc_img = orig.clone();
+                }
+            }
+        }
+
+        // Restore truncated tool call outputs / diffs
+        if let (Some(inc_tcs), Some(ex_tcs)) = (
+            inc_obj.get_mut("toolCalls").and_then(|v| v.as_array_mut()),
+            ex_turn.get("toolCalls").and_then(|v| v.as_array()),
+        ) {
+            for (idx, inc_tc) in inc_tcs.iter_mut().enumerate() {
+                let inc_tc_id = inc_tc.get("id").and_then(|v| v.as_str());
+                let matched = inc_tc_id
+                    .and_then(|cid| {
+                        ex_tcs
+                            .iter()
+                            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(cid))
+                    })
+                    .or_else(|| ex_tcs.get(idx));
+                let Some(ex_tc) = matched else {
+                    continue;
+                };
+                let Some(tc_obj) = inc_tc.as_object_mut() else {
+                    continue;
+                };
+                for field in ["rawInput", "outputText"] {
+                    if tc_obj
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.contains(REMOTE_OMITTED_MARKER))
+                        .unwrap_or(false)
+                    {
+                        if let Some(ex_val) = ex_tc.get(field) {
+                            tc_obj.insert(field.to_string(), ex_val.clone());
+                        }
+                    }
+                }
+                if let (Some(inc_diff), Some(ex_diff)) = (
+                    tc_obj.get_mut("diff").and_then(|v| v.as_object_mut()),
+                    ex_tc.get("diff").and_then(|v| v.as_object()),
+                ) {
+                    for dfield in ["oldText", "newText"] {
+                        if inc_diff
+                            .get(dfield)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.contains(REMOTE_OMITTED_MARKER))
+                            .unwrap_or(false)
+                        {
+                            if let Some(ex_val) = ex_diff.get(dfield) {
+                                inc_diff.insert(dfield.to_string(), ex_val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Preserve older desktop turns preceding the remote compacted turn window
+    let first_inc_id = incoming_turns
+        .first()
+        .and_then(|t| t.get("id"))
+        .and_then(|v| v.as_str());
+    if let Some(first_id) = first_inc_id {
+        if let Some(pos) = existing_turns
+            .iter()
+            .position(|t| t.get("id").and_then(|v| v.as_str()) == Some(first_id))
+        {
+            if pos > 0 {
+                let mut merged = Vec::with_capacity(pos + incoming_turns.len());
+                merged.extend_from_slice(&existing_turns[..pos]);
+                merged.append(incoming_turns);
+                *incoming_turns = merged;
+            }
+        }
+    }
+
+    incoming
+}
+
+#[cfg(test)]
+mod remote_merge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_merge_remote_thread_preserves_older_turns_and_full_res_images() {
+        let existing = json!({
+            "id": "t1",
+            "turns": [
+                { "id": "turn_0", "role": "user", "content": "oldest turn" },
+                {
+                    "id": "turn_1",
+                    "role": "user",
+                    "content": "with image",
+                    "images": [{ "id": "img_1", "name": "a.png", "dataUrl": "data:image/png;base64,FULLRES" }],
+                    "toolCalls": [{ "id": "tc_1", "outputText": "full verbose output" }]
+                }
+            ]
+        });
+        let incoming = json!({
+            "id": "t1",
+            "turns": [
+                {
+                    "id": "turn_1",
+                    "role": "user",
+                    "content": "with image",
+                    "images": [{ "id": "img_1", "name": "a.png", "dataUrl": "", "remoteOmitted": true }],
+                    "toolCalls": [{ "id": "tc_1", "outputText": format!("full\n{REMOTE_OMITTED_MARKER}") }]
+                },
+                { "id": "turn_2", "role": "assistant", "content": "new reply from mobile" }
+            ]
+        });
+
+        let merged = merge_remote_thread_preserving_desktop_history(&existing, incoming);
+        let turns = merged["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0]["id"], "turn_0");
+        assert_eq!(turns[1]["images"][0]["dataUrl"], "data:image/png;base64,FULLRES");
+        assert_eq!(turns[1]["toolCalls"][0]["outputText"], "full verbose output");
+        assert_eq!(turns[2]["id"], "turn_2");
     }
 }

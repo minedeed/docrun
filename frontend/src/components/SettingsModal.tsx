@@ -185,7 +185,12 @@ export default function SettingsModal({
 
           <div className="min-w-0 flex-1 overflow-y-auto p-3.5 text-xs sm:p-5">
             {tab === "general" && (
-              <GeneralTab isEn={isEn} onShowToast={onShowToast} />
+              <GeneralTab
+                isEn={isEn}
+                onShowToast={onShowToast}
+                onClose={onClose}
+                onOpenCompanion={onOpenCompanion}
+              />
             )}
             {tab === "appearance" && (
               <AppearanceTab isEn={isEn} onShowToast={onShowToast} />

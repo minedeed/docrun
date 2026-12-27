@@ -14,11 +14,13 @@ import {
   FileText,
   FolderGit2,
   GitBranch,
+  Image as ImageIcon,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
   PictureInPicture2,
   Plug,
+  RefreshCw,
   Rows2,
   Server,
   ShieldAlert,
@@ -58,6 +60,8 @@ interface WorkbenchChatCanvasProps {
   streaming: boolean;
   pendingPerms: AcpPendingPermission[];
   errorMsg: string | null;
+  loadingState?: boolean;
+  onRetryLoad?: () => void;
   showInspector: boolean;
   hideHeader?: boolean;
   isMultiPane?: boolean;
@@ -529,26 +533,38 @@ const ChatTurnItem = memo(function ChatTurnItem({
           )}
           {turn.images && turn.images.length > 0 && (
             <div className={`flex flex-wrap gap-2 ${turn.content ? "mb-2" : ""}`}>
-              {turn.images.map((img) => (
-                <button
-                  key={img.id}
-                  type="button"
-                  onClick={() =>
-                    onOpenLightbox({
-                      src: img.dataUrl,
-                      alt: img.name,
-                    })
-                  }
-                  className="group/img relative overflow-hidden rounded-xl border border-sky-400/25 bg-slate-950/60 transition hover:border-sky-400/60"
-                  title={`${img.name} · 点击查看大图`}
-                >
-                  <img
-                    src={img.dataUrl}
-                    alt={img.name}
-                    className="max-h-44 max-w-[220px] cursor-zoom-in object-cover"
-                  />
-                </button>
-              ))}
+              {turn.images.map((img) =>
+                img.dataUrl ? (
+                  <button
+                    key={img.id}
+                    type="button"
+                    onClick={() =>
+                      onOpenLightbox({
+                        src: img.dataUrl,
+                        alt: img.name,
+                      })
+                    }
+                    className="group/img relative overflow-hidden rounded-xl border border-sky-400/25 bg-slate-950/60 transition hover:border-sky-400/60"
+                    title={`${img.name} · 点击查看大图`}
+                  >
+                    <img
+                      src={img.dataUrl}
+                      alt={img.name}
+                      className="max-h-44 max-w-[220px] cursor-zoom-in object-cover"
+                    />
+                  </button>
+                ) : (
+                  <div
+                    key={img.id}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/25 bg-slate-950/50 px-2.5 py-1.5 text-[11px] text-slate-300"
+                    title="历史图片原图保留在电脑端，远程预览已省略以节省流量"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                    <span className="max-w-[180px] truncate">{img.name}</span>
+                    <span className="text-[10px] text-slate-500">· 电脑原图</span>
+                  </div>
+                )
+              )}
             </div>
           )}
           {turn.content && (
@@ -798,6 +814,8 @@ export default function WorkbenchChatCanvas({
   streaming,
   pendingPerms,
   errorMsg,
+  loadingState = false,
+  onRetryLoad,
   showInspector,
   hideHeader = false,
   isMultiPane = false,
@@ -973,48 +991,71 @@ export default function WorkbenchChatCanvas({
         className="flex h-full flex-1 flex-col items-center justify-center px-6 text-center"
       >
         <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-sky-500/35 bg-sky-500/15 text-sky-300 shadow-lg">
-          <Sparkles className="h-7 w-7" />
+          {loadingState ? (
+            <Loader2 className="h-7 w-7 animate-spin" />
+          ) : (
+            <Sparkles className="h-7 w-7" />
+          )}
         </div>
         <h2 className="text-lg font-semibold text-slate-100">
-          DocRun AI 工作台
+          {loadingState ? "正在同步项目与对话…" : "DocRun AI 工作台"}
         </h2>
         <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400">
-          独立于笔记库的 Codex 风格本地/远程 Agent 窗口。添加本地目录或通过 SSH 连接另一台 Linux 项目，开启多条并行线程、Git Worktree 隔离与实时 Diff 审阅。
+          {loadingState
+            ? "正在从电脑端拉取项目列表与线程状态，请稍候…"
+            : "独立于笔记库的 Codex 风格本地/远程 Agent 窗口。添加本地目录或通过 SSH 连接另一台 Linux 项目，开启多条并行线程、Git Worktree 隔离与实时 Diff 审阅。"}
         </p>
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-          {onCreateProject && (
+        {errorMsg && (
+          <div className="mt-4 w-full max-w-md rounded-xl border border-rose-500/40 bg-rose-500/12 px-3.5 py-2.5 text-left text-xs text-rose-200">
+            <div className="break-words">{errorMsg}</div>
+            {onRetryLoad && (
+              <button
+                type="button"
+                onClick={onRetryLoad}
+                className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-rose-500/25 px-3 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/35"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>重新同步</span>
+              </button>
+            )}
+          </div>
+        )}
+        {!loadingState && (
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            {onCreateProject && (
+              <button
+                type="button"
+                onClick={onCreateProject}
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>新建项目</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={onCreateProject}
-              className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+              onClick={onAddProject}
+              className={
+                onCreateProject
+                  ? "inline-flex items-center gap-2 rounded-xl border border-sky-500/45 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 shadow-md transition hover:bg-sky-500/25"
+                  : "inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
+              }
             >
-              <Sparkles className="h-4 w-4" />
-              <span>新建项目</span>
+              <FolderGit2 className="h-4 w-4" />
+              <span>{onCreateProject ? "打开已有项目" : "添加本地项目"}</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onAddProject}
-            className={
-              onCreateProject
-                ? "inline-flex items-center gap-2 rounded-xl border border-sky-500/45 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 shadow-md transition hover:bg-sky-500/25"
-                : "inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-md transition hover:bg-sky-400"
-            }
-          >
-            <FolderGit2 className="h-4 w-4" />
-            <span>{onCreateProject ? "打开已有项目" : "添加本地项目"}</span>
-          </button>
-          {onAddRemoteProject && (
-            <button
-              type="button"
-              onClick={onAddRemoteProject}
-              className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 shadow-md transition hover:bg-emerald-500/25"
-            >
-              <Server className="h-4 w-4" />
-              <span>连接 SSH 远程 Linux</span>
-            </button>
-          )}
-        </div>
+            {onAddRemoteProject && (
+              <button
+                type="button"
+                onClick={onAddRemoteProject}
+                className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 shadow-md transition hover:bg-emerald-500/25"
+              >
+                <Server className="h-4 w-4" />
+                <span>连接 SSH 远程 Linux</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }

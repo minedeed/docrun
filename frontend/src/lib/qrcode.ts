@@ -27,6 +27,10 @@ const QR_SPECS_L: QrSpec[] = [
   { version: 8, size: 49, totalDataBytes: 194, ecBytesPerBlock: 24, blocksGroup1: 2, dataBytesGroup1: 97, blocksGroup2: 0, dataBytesGroup2: 0, alignCenters: [6, 24, 42] },
   { version: 9, size: 53, totalDataBytes: 232, ecBytesPerBlock: 30, blocksGroup1: 2, dataBytesGroup1: 116, blocksGroup2: 0, dataBytesGroup2: 0, alignCenters: [6, 26, 46] },
   { version: 10, size: 57, totalDataBytes: 274, ecBytesPerBlock: 18, blocksGroup1: 2, dataBytesGroup1: 68, blocksGroup2: 2, dataBytesGroup2: 69, alignCenters: [6, 28, 50] },
+  { version: 11, size: 61, totalDataBytes: 324, ecBytesPerBlock: 20, blocksGroup1: 4, dataBytesGroup1: 81, blocksGroup2: 0, dataBytesGroup2: 0, alignCenters: [6, 30, 54] },
+  { version: 12, size: 65, totalDataBytes: 370, ecBytesPerBlock: 24, blocksGroup1: 2, dataBytesGroup1: 92, blocksGroup2: 2, dataBytesGroup2: 93, alignCenters: [6, 32, 58] },
+  { version: 13, size: 69, totalDataBytes: 428, ecBytesPerBlock: 26, blocksGroup1: 4, dataBytesGroup1: 107, blocksGroup2: 0, dataBytesGroup2: 0, alignCenters: [6, 34, 62] },
+  { version: 14, size: 73, totalDataBytes: 461, ecBytesPerBlock: 30, blocksGroup1: 3, dataBytesGroup1: 115, blocksGroup2: 1, dataBytesGroup2: 116, alignCenters: [6, 26, 46, 66] },
 ];
 
 // GF(256) with primitive polynomial 0x11D
@@ -252,8 +256,7 @@ export function generateQrMatrix(text: string): boolean[][] {
     }
   }
 
-  // Place data bits (zigzag upward/downward) + apply Mask 0 `(r + c) % 2 === 0`
-  const mask = 0;
+  // Place unmasked data bits first (zigzag upward/downward)
   let bitPos = 0;
   const totalBits = finalBytes.length * 8;
   let upward = true;
@@ -269,23 +272,110 @@ export function generateQrMatrix(text: string): boolean[][] {
           dark = ((finalBytes[bitPos >> 3] >> (7 - (bitPos & 7))) & 1) === 1;
           bitPos++;
         }
-        if ((r + c) % 2 === 0) dark = !dark;
         modules[r][c] = dark;
       }
     }
     upward = !upward;
   }
 
-  // Write Format Info bits for Mask 0
-  const fmt = buildFormatBits(mask);
-  for (let i = 0; i <= 5; i++) modules[8][i] = ((fmt >> (14 - i)) & 1) === 1;
-  modules[8][7] = ((fmt >> 8) & 1) === 1;
-  modules[8][8] = ((fmt >> 7) & 1) === 1;
-  modules[7][8] = ((fmt >> 6) & 1) === 1;
-  for (let i = 9; i < 15; i++) modules[14 - i][8] = ((fmt >> (14 - i)) & 1) === 1;
+  // Evaluate all 8 ISO/IEC 18004 mask patterns and pick the lowest-penalty pattern
+  // so phone cameras lock onto finder/timing patterns reliably even on high-density QR codes.
+  const maskBit = (mask: number, r: number, c: number): boolean => {
+    switch (mask) {
+      case 0:
+        return (r + c) % 2 === 0;
+      case 1:
+        return r % 2 === 0;
+      case 2:
+        return c % 3 === 0;
+      case 3:
+        return (r + c) % 3 === 0;
+      case 4:
+        return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5:
+        return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6:
+        return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default:
+        return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+    }
+  };
 
-  for (let i = 0; i < 8; i++) modules[8][size - 1 - i] = ((fmt >> i) & 1) === 1;
-  for (let i = 0; i < 7; i++) modules[size - 7 + i][8] = ((fmt >> (14 - i)) & 1) === 1;
+  const applyFormat = (grid: boolean[][], mask: number) => {
+    const fmt = buildFormatBits(mask);
+    for (let i = 0; i <= 5; i++) grid[8][i] = ((fmt >> (14 - i)) & 1) === 1;
+    grid[8][7] = ((fmt >> 8) & 1) === 1;
+    grid[8][8] = ((fmt >> 7) & 1) === 1;
+    grid[7][8] = ((fmt >> 6) & 1) === 1;
+    for (let i = 9; i < 15; i++) grid[14 - i][8] = ((fmt >> (14 - i)) & 1) === 1;
 
-  return modules;
+    // Second copy per ISO/IEC 18004:
+    // bits 0..7 at (8, size-1) .. (8, size-8); bits 14..8 at (size-1, 8) .. (size-7, 8)
+    for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = ((fmt >> i) & 1) === 1;
+    for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = ((fmt >> (14 - i)) & 1) === 1;
+  };
+
+  const penaltyScore = (grid: boolean[][]): number => {
+    let score = 0;
+    // Rule 1: 5+ consecutive same-color modules in row/col
+    for (let r = 0; r < size; r++) {
+      let runLen = 1;
+      for (let c = 1; c < size; c++) {
+        if (grid[r][c] === grid[r][c - 1]) {
+          runLen++;
+          if (runLen === 5) score += 3;
+          else if (runLen > 5) score += 1;
+        } else {
+          runLen = 1;
+        }
+      }
+    }
+    for (let c = 0; c < size; c++) {
+      let runLen = 1;
+      for (let r = 1; r < size; r++) {
+        if (grid[r][c] === grid[r - 1][c]) {
+          runLen++;
+          if (runLen === 5) score += 3;
+          else if (runLen > 5) score += 1;
+        } else {
+          runLen = 1;
+        }
+      }
+    }
+    // Rule 2: 2x2 same-color blocks
+    for (let r = 0; r < size - 1; r++) {
+      for (let c = 0; c < size - 1; c++) {
+        const v = grid[r][c];
+        if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) {
+          score += 3;
+        }
+      }
+    }
+    // Rule 4: dark/light balance
+    let darkCount = 0;
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        if (grid[r][c]) darkCount++;
+      }
+    }
+    const pct = (darkCount * 100) / (size * size);
+    score += Math.floor(Math.abs(pct - 50) / 5) * 10;
+    return score;
+  };
+
+  let bestGrid = modules;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let mask = 0; mask < 8; mask++) {
+    const cand = modules.map((row, r) =>
+      row.map((val, c) => (isFunc[r][c] ? val : maskBit(mask, r, c) ? !val : val))
+    );
+    applyFormat(cand, mask);
+    const sc = penaltyScore(cand);
+    if (sc < bestScore) {
+      bestScore = sc;
+      bestGrid = cand;
+    }
+  }
+
+  return bestGrid;
 }

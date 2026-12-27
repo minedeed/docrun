@@ -114,7 +114,7 @@ export async function remoteLinkGetPrefs(): Promise<RemoteLinkPrefs> {
     return {
       relay_url: "https://docrun.ink/relay",
       lan_port: 17396,
-      auto_start_host: false,
+      auto_start_host: true,
       p2p_enabled: true,
       stun_servers: [],
     };

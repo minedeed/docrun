@@ -34,12 +34,17 @@ const STORE_KEY_SAVED_HOSTS: &str = "remote_link_saved_hosts_v1";
 const STORE_KEY_PREFS: &str = "remote_link_prefs_v1";
 
 pub const DEFAULT_REMOTE_LAN_PORT: u16 = 17396;
+const CURRENT_PREFS_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteLinkIdentity {
     pub device_id: String,
     pub device_name: String,
     pub keypair: DeviceKeyPair,
+}
+
+fn default_auto_start_host() -> bool {
+    true
 }
 
 fn default_p2p_enabled() -> bool {
@@ -50,12 +55,17 @@ fn default_p2p_enabled() -> bool {
 pub struct RemoteLinkPrefs {
     pub relay_url: String,
     pub lan_port: u16,
-    #[serde(default)]
+    #[serde(default = "default_auto_start_host")]
     pub auto_start_host: bool,
     #[serde(default = "default_p2p_enabled")]
     pub p2p_enabled: bool,
     #[serde(default)]
     pub stun_servers: Vec<String>,
+    /// Internal migration marker: prefs saved before v2 had no UI toggle for `auto_start_host`
+    /// and persisted `false` by default; upgrading to v2 enables auto-start once while respecting
+    /// every subsequent explicit user toggle.
+    #[serde(default)]
+    pub prefs_version: u8,
 }
 
 impl Default for RemoteLinkPrefs {
@@ -63,9 +73,10 @@ impl Default for RemoteLinkPrefs {
         Self {
             relay_url: DEFAULT_RELAY_URL.to_string(),
             lan_port: DEFAULT_REMOTE_LAN_PORT,
-            auto_start_host: false,
+            auto_start_host: true,
             p2p_enabled: true,
             stun_servers: Vec::new(),
+            prefs_version: CURRENT_PREFS_VERSION,
         }
     }
 }
@@ -345,6 +356,28 @@ pub fn update_device_name(app: &AppHandle, name: &str) -> Result<RemoteLinkIdent
     Ok(id)
 }
 
+pub(crate) fn parse_prefs_json(raw: &str) -> RemoteLinkPrefs {
+    let mut prefs = serde_json::from_str::<RemoteLinkPrefs>(raw).unwrap_or_default();
+    prefs.relay_url = normalize_relay_url(Some(&prefs.relay_url));
+    if prefs.lan_port == 0 {
+        prefs.lan_port = DEFAULT_REMOTE_LAN_PORT;
+    }
+    if prefs.prefs_version < CURRENT_PREFS_VERSION {
+        prefs.auto_start_host = true;
+        prefs.prefs_version = CURRENT_PREFS_VERSION;
+    }
+    prefs
+}
+
+pub(crate) fn normalize_prefs_for_save(mut prefs: RemoteLinkPrefs) -> RemoteLinkPrefs {
+    prefs.relay_url = normalize_relay_url(Some(&prefs.relay_url));
+    if prefs.lan_port == 0 {
+        prefs.lan_port = DEFAULT_REMOTE_LAN_PORT;
+    }
+    prefs.prefs_version = CURRENT_PREFS_VERSION;
+    prefs
+}
+
 pub fn load_prefs(app: &AppHandle) -> RemoteLinkPrefs {
     let Ok(dir) = resolve_data_dir(app) else {
         return RemoteLinkPrefs::default();
@@ -352,19 +385,11 @@ pub fn load_prefs(app: &AppHandle) -> RemoteLinkPrefs {
     let Ok(Some(raw)) = secure_store::get_secret(&dir, STORE_KEY_PREFS) else {
         return RemoteLinkPrefs::default();
     };
-    let mut prefs = serde_json::from_str::<RemoteLinkPrefs>(&raw).unwrap_or_default();
-    prefs.relay_url = normalize_relay_url(Some(&prefs.relay_url));
-    if prefs.lan_port == 0 {
-        prefs.lan_port = DEFAULT_REMOTE_LAN_PORT;
-    }
-    prefs
+    parse_prefs_json(&raw)
 }
 
-pub fn save_prefs(app: &AppHandle, mut prefs: RemoteLinkPrefs) -> Result<RemoteLinkPrefs, String> {
-    prefs.relay_url = normalize_relay_url(Some(&prefs.relay_url));
-    if prefs.lan_port == 0 {
-        prefs.lan_port = DEFAULT_REMOTE_LAN_PORT;
-    }
+pub fn save_prefs(app: &AppHandle, prefs: RemoteLinkPrefs) -> Result<RemoteLinkPrefs, String> {
+    let prefs = normalize_prefs_for_save(prefs);
     let dir = resolve_data_dir(app)?;
     let encoded = serde_json::to_string(&prefs).map_err(|e| e.to_string())?;
     secure_store::set_secret(&dir, STORE_KEY_PREFS, Some(encoded))?;
@@ -560,5 +585,47 @@ impl RemoteLinkManager {
     pub fn emit_client_status(&self, app: &AppHandle) {
         let st = self.client_status(app);
         let _ = app.emit(REMOTE_LINK_CLIENT_STATUS_EVENT, &st);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_prefs_enables_auto_start_host() {
+        let prefs = RemoteLinkPrefs::default();
+        assert!(prefs.auto_start_host);
+        assert_eq!(prefs.prefs_version, CURRENT_PREFS_VERSION);
+    }
+
+    #[test]
+    fn legacy_prefs_without_version_migrates_auto_start_host_to_true() {
+        let legacy_json = r#"{
+            "relay_url": "https://docrun.ink/relay",
+            "lan_port": 17396,
+            "auto_start_host": false,
+            "p2p_enabled": true,
+            "stun_servers": []
+        }"#;
+        let parsed = parse_prefs_json(legacy_json);
+        assert!(parsed.auto_start_host);
+        assert_eq!(parsed.prefs_version, CURRENT_PREFS_VERSION);
+    }
+
+    #[test]
+    fn explicit_v2_auto_start_host_false_is_preserved() {
+        let saved = normalize_prefs_for_save(RemoteLinkPrefs {
+            auto_start_host: false,
+            prefs_version: 0,
+            ..RemoteLinkPrefs::default()
+        });
+        assert_eq!(saved.prefs_version, CURRENT_PREFS_VERSION);
+        assert!(!saved.auto_start_host);
+
+        let encoded = serde_json::to_string(&saved).expect("serialize prefs");
+        let reloaded = parse_prefs_json(&encoded);
+        assert!(!reloaded.auto_start_host);
+        assert_eq!(reloaded.prefs_version, CURRENT_PREFS_VERSION);
     }
 }

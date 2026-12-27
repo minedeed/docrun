@@ -129,7 +129,15 @@
             </intent-filter>
         </activity>
 
-        <!-- Override zxing-android-embedded default sensorLandscape so QR scanning stays portrait -->
+        <!-- Dedicated portrait QR scanner activity with inset-safe overlay, torch, and gallery fallback -->
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:windowSoftInputMode="stateAlwaysHidden" />
+
+        <!-- Override zxing-android-embedded default sensorLandscape as fallback -->
         <activity
             android:name="com.journeyapps.barcodescanner.CaptureActivity"
             android:screenOrientation="portrait"

@@ -1,3 +1,12 @@
+import { useEffect, useState } from "react";
+import {
+  isMobilePlatform,
+  isTauriRuntime,
+  remoteLinkGetPrefs,
+  remoteLinkHostStart,
+  remoteLinkHostStatus,
+  remoteLinkSavePrefs,
+} from "../../lib/ipc";
 import { DEFAULT_GITHUB_MIRROR_URL } from "../../lib/settings";
 import { useDocRunStore } from "../../store/docrunStore";
 import { UpdateCheckCard } from "../UpdatePanel";
@@ -6,10 +15,71 @@ import { SettingRow, ToggleSwitch } from "./SettingsPrimitives";
 interface GeneralTabProps {
   isEn: boolean;
   onShowToast: (msg: string) => void;
+  onClose?: () => void;
+  onOpenCompanion?: () => void;
 }
 
-export default function GeneralTab({ isEn, onShowToast }: GeneralTabProps) {
+export default function GeneralTab({
+  isEn,
+  onShowToast,
+  onClose,
+  onOpenCompanion,
+}: GeneralTabProps) {
   const { settings, updateSettings } = useDocRunStore();
+  const showDesktopRemoteLink = isTauriRuntime() && !isMobilePlatform();
+  const [autoStartRemoteLink, setAutoStartRemoteLink] = useState(true);
+  const [autoStartBusy, setAutoStartBusy] = useState(false);
+
+  useEffect(() => {
+    if (!showDesktopRemoteLink) return;
+    let active = true;
+    void remoteLinkGetPrefs()
+      .then((prefs) => {
+        if (active) setAutoStartRemoteLink(prefs.auto_start_host ?? true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [showDesktopRemoteLink]);
+
+  const handleToggleAutoStartRemoteLink = async (next: boolean) => {
+    if (autoStartBusy) return;
+    setAutoStartBusy(true);
+    const prev = autoStartRemoteLink;
+    setAutoStartRemoteLink(next);
+    try {
+      const cur = await remoteLinkGetPrefs();
+      const saved = await remoteLinkSavePrefs({
+        ...cur,
+        auto_start_host: next,
+      });
+      setAutoStartRemoteLink(saved.auto_start_host);
+      if (next) {
+        const hs = await remoteLinkHostStatus().catch(() => null);
+        if (!hs?.running) {
+          await remoteLinkHostStart(saved.relay_url).catch(() => {});
+        }
+        onShowToast(
+          isEn
+            ? "Auto-start 5G Remote Link enabled"
+            : "已开启启动时自动运行 5G 远程联机"
+        );
+      } else {
+        onShowToast(
+          isEn
+            ? "Auto-start 5G Remote Link disabled"
+            : "已关闭启动时自动运行 5G 远程联机"
+        );
+      }
+    } catch (err) {
+      setAutoStartRemoteLink(prev);
+      onShowToast(String(err));
+    } finally {
+      setAutoStartBusy(false);
+    }
+  };
+
   return (
               <div className="space-y-5">
                 <SettingRow
@@ -87,6 +157,40 @@ export default function GeneralTab({ isEn, onShowToast }: GeneralTabProps) {
                     onChange={(v) => updateSettings({ restoreLastNote: v })}
                   />
                 </SettingRow>
+
+                {showDesktopRemoteLink && (
+                  <SettingRow
+                    title={
+                      isEn
+                        ? "Auto-start 5G Remote Link"
+                        : "启动时自动开启 5G 远程联机"
+                    }
+                    desc={
+                      isEn
+                        ? "Keep Desktop Remote Link online automatically on launch so your phone can connect anytime."
+                        : "默认开启；每次打开桌面端自动启动远程联机服务，手机 5G 随时一键直连无需手动开启。"
+                    }
+                  >
+                    <div className="flex items-center gap-2.5">
+                      {onOpenCompanion && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose?.();
+                            onOpenCompanion();
+                          }}
+                          className="rounded-md border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
+                        >
+                          {isEn ? "Manage Link" : "管理联机"}
+                        </button>
+                      )}
+                      <ToggleSwitch
+                        checked={autoStartRemoteLink}
+                        onChange={(v) => void handleToggleAutoStartRemoteLink(v)}
+                      />
+                    </div>
+                  </SettingRow>
+                )}
 
                 <SettingRow
                   title={isEn ? "Show Bottom Status Bar" : "显示底部状态栏"}

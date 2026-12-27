@@ -42,8 +42,6 @@ import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -114,25 +112,72 @@ class MainActivity : TauriActivity() {
   private var pendingCameraFile: File? = null
   private var pendingQrRequestId: String? = null
 
-  private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+  private val qrScanLauncher = registerForActivityResult(
+    ActivityResultContracts.StartActivityForResult()
+  ) { result ->
     val reqId = pendingQrRequestId
     pendingQrRequestId = null
     if (reqId == null) return@registerForActivityResult
-    val contents = result?.contents?.trim()
-    if (contents.isNullOrEmpty()) {
+    when (result.resultCode) {
+      RESULT_OK -> {
+        val contents = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_TEXT)?.trim()
+        if (contents.isNullOrEmpty()) {
+          dispatchMediaResult(
+            reqId,
+            JSONObject().apply {
+              put("ok", false)
+              put("cancelled", true)
+            }
+          )
+        } else {
+          dispatchMediaResult(
+            reqId,
+            JSONObject().apply {
+              put("ok", true)
+              put("text", contents)
+            }
+          )
+        }
+      }
+      QrScanActivity.RESULT_ERROR -> {
+        val err = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_ERROR)
+          ?: "相机初始化失败，请改用 6 位配对码连接"
+        dispatchMediaResult(
+          reqId,
+          JSONObject().apply {
+            put("ok", false)
+            put("cancelled", false)
+            put("error", err)
+          }
+        )
+      }
+      else -> {
+        dispatchMediaResult(
+          reqId,
+          JSONObject().apply {
+            put("ok", false)
+            put("cancelled", true)
+          }
+        )
+      }
+    }
+  }
+
+  private val qrCameraPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    val reqId = pendingQrRequestId
+    if (reqId == null) return@registerForActivityResult
+    if (granted) {
+      launchQrScanner(reqId)
+    } else {
+      pendingQrRequestId = null
       dispatchMediaResult(
         reqId,
         JSONObject().apply {
           put("ok", false)
-          put("cancelled", true)
-        }
-      )
-    } else {
-      dispatchMediaResult(
-        reqId,
-        JSONObject().apply {
-          put("ok", true)
-          put("text", contents)
+          put("cancelled", false)
+          put("error", "未授予相机权限，请在系统设置中允许 DocRun 使用相机（或改用 6 位配对码）")
         }
       )
     }
@@ -485,6 +530,22 @@ class MainActivity : TauriActivity() {
         packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA)
     } catch (_: Throwable) {
       false
+    }
+  }
+
+  private fun launchQrScanner(requestId: String) {
+    try {
+      qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+    } catch (e: Throwable) {
+      pendingQrRequestId = null
+      dispatchMediaResult(
+        requestId,
+        JSONObject().apply {
+          put("ok", false)
+          put("cancelled", false)
+          put("error", "无法启动原生扫码器: ${e.message ?: "unknown"}")
+        }
+      )
     }
   }
 
@@ -1704,26 +1765,14 @@ class MainActivity : TauriActivity() {
           return@runOnUiThread
         }
         pendingQrRequestId = requestId
-        try {
-          val options = ScanOptions().apply {
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("请将电脑端 DocRun 配对二维码对准取景框")
-            setCameraId(0)
-            setBeepEnabled(false)
-            setBarcodeImageEnabled(false)
-            setOrientationLocked(true)
-          }
-          qrScanLauncher.launch(options)
-        } catch (e: Throwable) {
-          pendingQrRequestId = null
-          dispatchMediaResult(
-            requestId,
-            JSONObject().apply {
-              put("ok", false)
-              put("cancelled", false)
-              put("error", "无法启动原生扫码器: ${e.message ?: "unknown"}")
-            }
-          )
+        val granted = ContextCompat.checkSelfPermission(
+          this@MainActivity,
+          Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+          launchQrScanner(requestId)
+        } else {
+          qrCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
       }
     }
