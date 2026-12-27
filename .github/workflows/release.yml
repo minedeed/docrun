@@ -220,17 +220,9 @@ jobs:
           args: ${{ matrix.args }}
 
   publish-macos:
-    name: Build & Publish Desktop (macos-15, ${{ matrix.label }})
+    name: Build & Publish Desktop (macos-latest)
     needs: create-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            label: Apple Silicon
-          - target: x86_64-apple-darwin
-            label: Intel
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -245,11 +237,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: swatinem/rust-cache@v2
-        with:
-          key: macos-${{ matrix.target }}
 
       - run: pnpm install --frozen-lockfile
 
@@ -288,7 +278,7 @@ jobs:
             echo "No notarization credentials; skipping notarization."
           fi
 
-      - name: Build & Upload macOS (${{ matrix.label }})
+      - name: Build & Upload macOS Apple Silicon (aarch64)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -298,21 +288,25 @@ jobs:
           releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }} --bundles dmg
+          args: --target aarch64-apple-darwin --bundles dmg
+
+      - name: Build & Upload macOS Intel (x86_64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin --bundles dmg
 
   publish-macos-fallback:
-    name: Build & Publish Desktop (macos-latest fallback, ${{ matrix.label }})
+    name: Build & Publish Desktop (macos-15 fallback)
     needs: [create-release, publish-macos]
     if: ${{ always() && needs.create-release.result == 'success' && needs.publish-macos.result != 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            label: Apple Silicon
-          - target: x86_64-apple-darwin
-            label: Intel
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -327,11 +321,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: swatinem/rust-cache@v2
-        with:
-          key: macos-fallback-${{ matrix.target }}
 
       - run: pnpm install --frozen-lockfile
 
@@ -367,7 +359,7 @@ jobs:
             echo "No notarization credentials; skipping notarization."
           fi
 
-      - name: Build & Upload macOS (${{ matrix.label }})
+      - name: Build & Upload macOS Apple Silicon (aarch64)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -377,7 +369,19 @@ jobs:
           releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }} --bundles dmg
+          args: --target aarch64-apple-darwin --bundles dmg
+
+      - name: Build & Upload macOS Intel (x86_64)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "DocRun ${{ needs.create-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin --bundles dmg
 
   publish-release:
     name: Publish Final GitHub Release
